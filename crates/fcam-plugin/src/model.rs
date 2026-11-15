@@ -203,7 +203,7 @@ fn one_mm() -> f64 {
 /// The highest point of every body in the design (model Z), from their exact bounding boxes:
 /// the tool travels above it between cuts, whatever the cut is in. Not just the body or the sketch
 /// being cut: a boss, a clamp or another part may stand higher.
-fn highest_point(host: &mut dyn Host) -> Result<f64, EntryError> {
+pub(crate) fn highest_point(host: &mut dyn Host) -> Result<f64, EntryError> {
     let inspected: Inspected = host_reply(
         "document.inspect",
         host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false, "sketches": false, "joints": false}))?,

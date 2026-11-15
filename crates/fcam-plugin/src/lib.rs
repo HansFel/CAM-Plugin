@@ -7,6 +7,7 @@
 //! Most entries read only their parameters. The `model-*` and `sketch-*` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
 
+mod face;
 mod model;
 
 use fcam_core::{
@@ -22,7 +23,8 @@ use solidcore_record::{Loop2, Region2, Vec2};
 /// so the app's plugin dialog can draw it: the menu lists every entry, and one it can't draw only
 /// says to run it from the CLI. `contour`, `pocket` and `drill` (polygons and points) are the
 /// functions the others build on; [`execute`] runs them, but the manifest leaves them out.
-pub const ENTRIES: &[&str] = &["about", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "sketch-pocket", "sketch-contour"];
+pub const ENTRIES: &[&str] =
+    &["about", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "model-face", "sketch-pocket", "sketch-contour"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -90,6 +92,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         "rect-pocket" => rect_pocket(flat_input(params, RECT_KEYS)?)?,
         "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         "model-holes" => model::holes(host, input(params)?)?,
+        "model-face" => face::face_body(host, input(params)?)?,
         "sketch-pocket" => model::sketch_pocket(host, flat_input(params, model::SKETCH_KEYS)?)?,
         "sketch-contour" => model::sketch_contour(host, flat_input(params, model::SKETCH_KEYS)?)?,
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
