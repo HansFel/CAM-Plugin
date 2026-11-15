@@ -18,9 +18,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Vec2};
 
-/// The entries this plugin exports, as its manifest names them.
-pub const ENTRIES: &[&str] =
-    &["about", "contour", "pocket", "drill", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "sketch-pocket", "sketch-contour"];
+/// The entries this plugin exports, as its manifest names them. Every one takes only flat fields,
+/// so the app's plugin dialog can draw it: the menu lists every entry, and one it can't draw only
+/// says to run it from the CLI. `contour`, `pocket` and `drill` (polygons and points) are the
+/// functions the others build on; [`execute`] runs them, but the manifest leaves them out.
+pub const ENTRIES: &[&str] = &["about", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "sketch-pocket", "sketch-contour"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -827,6 +829,39 @@ mod tests {
             assert!(ok, "`{name}` is not a valid entry name");
         }
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
+    /// property, with only these keywords; an entry with anything else can only run from the CLI.
+    #[test]
+    fn the_plugin_dialog_can_draw_every_entry() {
+        const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
+        const NOTES: &[&str] = &["type", "title", "description", "default", "unit"];
+        let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        for entry in manifest["runtime"]["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            // Without a schema the host gives the entry an empty one.
+            let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
+            assert!(schema.keys().all(|k| ["type", "properties", "required"].contains(&k.as_str())), "{name}: {schema:?}");
+            let properties = schema["properties"].as_object().unwrap();
+            for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
+                assert!(properties.contains_key(required.as_str().unwrap()), "{name}: {required} is required but no field");
+            }
+            for (key, p) in properties {
+                let kind = p["type"].as_str().unwrap_or_default();
+                let allowed: &[&str] = match (kind, p.get("enum").is_some()) {
+                    ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
+                    ("integer", false) => &["minimum", "maximum"],
+                    ("boolean", false) => &[],
+                    ("string", true) => &["enum"],
+                    ("string", false) => &[],
+                    _ => panic!("{name}.{key}: the dialog draws no {kind} field"),
+                };
+                for k in p.as_object().unwrap().keys() {
+                    assert!(NOTES.contains(&k.as_str()) || allowed.contains(&k.as_str()), "{name}.{key}: the dialog can't check `{k}`");
+                }
+            }
+        }
     }
 
     #[test]
