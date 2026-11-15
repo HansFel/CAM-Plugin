@@ -1,7 +1,7 @@
 {
   "id": "fcam",
   "name": "FCam",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "2.5D CAM: contours posted for LinuxCNC and other controls, read back against their toolpaths. Independent, not affiliated with SolidCraft.",
   "capabilities": ["commands@0.1"],
   "runtime": {
@@ -34,6 +34,61 @@
             "name": {"type": "string"}
           },
           "required": ["tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+        }
+      },
+      {
+        "name": "pocket",
+        "effect": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "polygon": {"type": "array", "description": "The area to clear in work XY (mm), three or more [x, y] points", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+            "holes": {"type": "array", "description": "Islands left standing inside polygon, each three or more [x, y] points", "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}}},
+            "regions": {"type": "array", "description": "The area as solidcore Region2 records, instead of polygon and holes"},
+            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}}, "required": ["number", "diameter", "flute_length"]},
+            "stepover": {"type": "number", "description": "mm between passes, at most the tool diameter; default 40 % of it"},
+            "climb": {"type": "boolean"},
+            "stock_to_leave": {"type": "number"},
+            "ramp_angle": {"type": "number", "description": "degrees; 0 plunges straight down"},
+            "top": {"type": "number"},
+            "bottom": {"type": "number"},
+            "stepdown": {"type": "number"},
+            "clearance": {"type": "number"},
+            "retract": {"type": "number"},
+            "feed": {"type": "number", "description": "mm/min"},
+            "plunge": {"type": "number", "description": "mm/min"},
+            "spindle_rpm": {"type": "number"},
+            "coolant": {"type": "boolean"},
+            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
+            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
+            "name": {"type": "string"}
+          },
+          "required": ["tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+        }
+      },
+      {
+        "name": "drill",
+        "effect": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "points": {"type": "array", "description": "Hole centres in work XY (mm), 1 to 10000 [x, y] points", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}, "kind": {"type": "string", "enum": ["drill", "centre_drill", "reamer"]}}, "required": ["number", "diameter", "flute_length"]},
+            "top": {"type": "number"},
+            "bottom": {"type": "number"},
+            "peck": {"type": "number", "description": "mm per peck; without it one feed to the bottom"},
+            "dwell": {"type": "number", "description": "seconds at the bottom"},
+            "clearance": {"type": "number"},
+            "retract": {"type": "number"},
+            "feed": {"type": "number", "description": "mm/min"},
+            "spindle_rpm": {"type": "number"},
+            "coolant": {"type": "boolean"},
+            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
+            "canned_cycles": {"type": "boolean", "description": "each hole as one G81/G82/G83 block; default as the post writes it"},
+            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
+            "name": {"type": "string"}
+          },
+          "required": ["points", "tool", "bottom", "feed", "spindle_rpm"]
         }
       }
     ],

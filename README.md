@@ -13,5 +13,10 @@ project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
 | `fcam-core` | tools, toolpaths, posts, G-code read-back, height-field simulation |
+| `fcam-plugin` | the `craft:plugin@0.1.0` command plugin: entries `about`, `contour`, `pocket` and `drill` |
+
+Every entry takes its shape in work coordinates (mm) and returns the posted G-code, how far the
+program reads back from its toolpath, and its estimated time. `scripts/package.ps1` builds the
+plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.
