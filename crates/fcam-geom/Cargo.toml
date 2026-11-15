@@ -1,0 +1,13 @@
+[package]
+name = "fcam-geom"
+description = "The 2D profile, arc-fitting and vector helpers FCam needs, on solidcore's record types, without the kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore-record = { workspace = true }
+serde = { workspace = true }

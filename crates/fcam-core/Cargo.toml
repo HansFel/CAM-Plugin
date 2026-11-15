@@ -1,0 +1,17 @@
+[package]
+name = "fcam-core"
+description = "FCam: cutting tools, toolpaths, 2D contour and pocket milling, G-code and post processors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+solidcore-record = { workspace = true }
+fcam-geom = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
