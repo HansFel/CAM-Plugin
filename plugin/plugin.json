@@ -1,0 +1,43 @@
+{
+  "id": "fcam",
+  "name": "FCam",
+  "version": "0.1.0",
+  "description": "2.5D CAM: contours posted for LinuxCNC and other controls, read back against their toolpaths. Independent, not affiliated with SolidCraft.",
+  "capabilities": ["commands@0.1"],
+  "runtime": {
+    "module": "fcam.wasm",
+    "entries": [
+      {"name": "about", "effect": "read"},
+      {
+        "name": "contour",
+        "effect": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "polygon": {"type": "array", "description": "The outline in work XY (mm), three or more [x, y] points", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+            "regions": {"type": "array", "description": "The outline as solidcore Region2 records, instead of polygon"},
+            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}}, "required": ["number", "diameter", "flute_length"]},
+            "side": {"type": "string", "enum": ["outside", "inside", "on"]},
+            "climb": {"type": "boolean"},
+            "stock_to_leave": {"type": "number"},
+            "top": {"type": "number"},
+            "bottom": {"type": "number"},
+            "stepdown": {"type": "number"},
+            "clearance": {"type": "number"},
+            "retract": {"type": "number"},
+            "feed": {"type": "number", "description": "mm/min"},
+            "plunge": {"type": "number", "description": "mm/min"},
+            "spindle_rpm": {"type": "number"},
+            "coolant": {"type": "boolean"},
+            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
+            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
+            "name": {"type": "string"}
+          },
+          "required": ["tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+        }
+      }
+    ],
+    "commands": [],
+    "limits": {"fuel": 20000000000, "memory_mib": 128, "deadline_ms": 30000}
+  }
+}

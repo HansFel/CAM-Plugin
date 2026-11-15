@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/fcam-geom", "crates/fcam-core"]
+members = ["crates/fcam-geom", "crates/fcam-core", "crates/fcam-plugin"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,7 +19,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# Deny, not forbid: only the generated WIT bindings in fcam-plugin may allow it.
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 dbg_macro = "warn"
