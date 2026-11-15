@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Vec2};
 
 /// The entries this plugin exports, as its manifest names them.
-pub const ENTRIES: &[&str] = &["about", "contour", "pocket", "drill"];
+pub const ENTRIES: &[&str] = &["about", "contour", "pocket", "drill", "rect-contour", "rect-pocket", "hole-pattern"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -51,6 +51,9 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
+        "rect-contour" => rect_contour(flat_input(params, RECT_KEYS)?)?,
+        "rect-pocket" => rect_pocket(flat_input(params, RECT_KEYS)?)?,
+        "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
     };
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
@@ -349,6 +352,201 @@ fn drill_entry(input: DrillInput) -> Result<Value, EntryError> {
     finish(job, path, &cut.heights)
 }
 
+// The entries below take only flat numbers, choices and checkboxes, so the app's plugin dialog
+// can draw them. Each builds the input of `contour`, `pocket` or `drill` and returns its result
+// with the G-code as a list of lines, readable in the dialog's JSON view.
+
+/// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
+/// of a struct with a flattened part, so [`flat_input`] does.
+const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "feed", "spindle_rpm", "coolant", "post"];
+const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover"];
+const PATTERN_KEYS: &[&str] = &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "peck", "dwell", "canned_cycles"];
+
+fn flat_input<T: DeserializeOwned>(params: Value, keys: &[&str]) -> Result<T, EntryError> {
+    if let Some(map) = params.as_object()
+        && let Some(key) = map.keys().find(|k| !keys.contains(&k.as_str()) && !FLAT_KEYS.contains(&k.as_str()))
+    {
+        return Err(refuse("params", format!("unknown field `{key}`")));
+    }
+    input(params)
+}
+
+/// The tool, depths, feeds and post every flat entry shares.
+#[derive(Deserialize)]
+struct Flat {
+    #[serde(default = "one")]
+    tool_number: u32,
+    tool_diameter: f64,
+    #[serde(default = "twenty")]
+    flute_length: f64,
+    #[serde(default)]
+    top: f64,
+    /// How deep below `top` (mm, positive).
+    depth: f64,
+    #[serde(default)]
+    feed: Option<f64>,
+    #[serde(default)]
+    spindle_rpm: Option<f64>,
+    #[serde(default)]
+    coolant: bool,
+    #[serde(default = "linuxcnc")]
+    post: String,
+}
+
+fn one() -> u32 {
+    1
+}
+fn twenty() -> f64 {
+    20.0
+}
+
+impl Flat {
+    fn check(&self) -> Result<f64, EntryError> {
+        if !(self.depth.is_finite() && self.depth > 0.0) {
+            return Err(refuse("depth", "the depth must be above 0 mm"));
+        }
+        Ok(self.top - self.depth)
+    }
+
+    /// The fields `contour`, `pocket` and `drill` share, as their JSON input.
+    fn common(&self, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
+        let bottom = self.check()?;
+        let Value::Object(map) = json!({
+            "tool": {"number": self.tool_number, "diameter": self.tool_diameter, "flute_length": self.flute_length},
+            "top": self.top,
+            "bottom": bottom,
+            "feed": self.feed.unwrap_or(default_feed),
+            "spindle_rpm": self.spindle_rpm.unwrap_or(default_rpm),
+            "coolant": self.coolant,
+            "post": self.post,
+        }) else {
+            unreachable!("a JSON object literal")
+        };
+        Ok(map)
+    }
+}
+
+/// A rectangle from its corner (`x`, `y`) and its size, with an optional depth per pass.
+#[derive(Deserialize)]
+struct RectInput {
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    length: f64,
+    width: f64,
+    /// Depth of each pass (mm); by default the whole depth in one.
+    stepdown: Option<f64>,
+    /// Contour only: `outside`, `inside` or `on`.
+    side: Option<Side>,
+    /// Pocket only: distance between passes (mm).
+    stepover: Option<f64>,
+    #[serde(flatten)]
+    flat: Flat,
+}
+
+impl RectInput {
+    fn polygon(&self) -> Result<Value, EntryError> {
+        if !(self.length.is_finite() && self.length > 0.0 && self.width.is_finite() && self.width > 0.0) {
+            return Err(refuse("length", "length and width must be above 0 mm"));
+        }
+        let (x0, y0, x1, y1) = (self.x, self.y, self.x + self.length, self.y + self.width);
+        Ok(json!([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]))
+    }
+
+    fn input(&self) -> Result<serde_json::Map<String, Value>, EntryError> {
+        let mut map = self.flat.common(600.0, 12000.0)?;
+        map.insert("polygon".into(), self.polygon()?);
+        map.insert("stepdown".into(), json!(self.stepdown.unwrap_or(self.flat.depth)));
+        Ok(map)
+    }
+}
+
+/// The G-code of a result as a list of lines, for the dialog's JSON view.
+fn as_lines(mut result: Value) -> Value {
+    if let Some(gcode) = result.get("gcode").and_then(Value::as_str) {
+        let lines: Vec<Value> = gcode.lines().map(|l| Value::String(l.to_owned())).collect();
+        result["gcode"] = Value::Array(lines);
+    }
+    result
+}
+
+fn rect_contour(input: RectInput) -> Result<Value, EntryError> {
+    if input.stepover.is_some() {
+        return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
+    }
+    let mut map = input.input()?;
+    map.insert("side".into(), json!(input.side.unwrap_or(Side::Outside)));
+    map.insert("name".into(), json!("Rectangle contour"));
+    Ok(as_lines(contour_entry(self::input(Value::Object(map))?)?))
+}
+
+fn rect_pocket(input: RectInput) -> Result<Value, EntryError> {
+    if input.side.is_some() {
+        return Err(refuse("side", "a pocket has no side; it is a contour's"));
+    }
+    let mut map = input.input()?;
+    if let Some(stepover) = input.stepover {
+        map.insert("stepover".into(), json!(stepover));
+    }
+    map.insert("name".into(), json!("Rectangle pocket"));
+    Ok(as_lines(pocket_entry(self::input(Value::Object(map))?)?))
+}
+
+/// Holes on a grid: `columns` × `rows` from (`x`, `y`), `spacing_x` and `spacing_y` apart.
+#[derive(Deserialize)]
+struct HolePatternInput {
+    #[serde(default)]
+    x: f64,
+    #[serde(default)]
+    y: f64,
+    #[serde(default = "one")]
+    columns: u32,
+    #[serde(default = "one")]
+    rows: u32,
+    #[serde(default)]
+    spacing_x: f64,
+    #[serde(default)]
+    spacing_y: f64,
+    /// Depth of each peck (mm); 0 or none: one feed to the bottom.
+    peck: Option<f64>,
+    #[serde(default)]
+    dwell: f64,
+    #[serde(default)]
+    canned_cycles: bool,
+    #[serde(flatten)]
+    flat: Flat,
+}
+
+/// Most holes of one pattern, as `drill` allows.
+const MAX_PATTERN_HOLES: u64 = 10_000;
+
+fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
+    let (columns, rows) = (u64::from(input.columns), u64::from(input.rows));
+    if columns == 0 || rows == 0 || columns * rows > MAX_PATTERN_HOLES {
+        return Err(refuse("columns", format!("a pattern needs 1 to {MAX_PATTERN_HOLES} holes, columns × rows is {}", columns * rows)));
+    }
+    if !(input.spacing_x.is_finite() && input.spacing_y.is_finite()) {
+        return Err(refuse("spacing_x", "the spacings must be finite numbers"));
+    }
+    if (columns > 1 && input.spacing_x == 0.0) || (rows > 1 && input.spacing_y == 0.0) {
+        return Err(refuse("spacing_x", "holes in more than one column or row need a spacing other than 0, or they fall on each other"));
+    }
+    let points: Vec<[f64; 2]> = (0..rows)
+        .flat_map(|r| (0..columns).map(move |c| (r, c)))
+        .map(|(r, c)| [input.x + c as f64 * input.spacing_x, input.y + r as f64 * input.spacing_y])
+        .collect();
+    let mut map = input.flat.common(150.0, 3000.0)?;
+    map.insert("points".into(), json!(points));
+    if let Some(peck) = input.peck.filter(|p| *p != 0.0) {
+        map.insert("peck".into(), json!(peck));
+    }
+    map.insert("dwell".into(), json!(input.dwell));
+    map.insert("canned_cycles".into(), json!(input.canned_cycles));
+    map.insert("name".into(), json!("Hole pattern"));
+    Ok(as_lines(drill_entry(self::input(Value::Object(map))?)?))
+}
+
 /// The generated `craft:plugin` bindings. Their glue needs `unsafe`; nothing else in FCam does.
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
@@ -500,6 +698,71 @@ mod tests {
         p["peck"] = json!(3);
         let pecked = gcode("drill", p);
         assert!(pecked.contains("G83") && pecked.contains("Q3"), "{pecked}");
+    }
+
+    #[test]
+    fn a_rectangle_pocket_is_the_pocket_of_its_polygon() {
+        let flat = run(
+            "rect-pocket",
+            json!({"length": 40, "width": 30, "depth": 4, "stepdown": 2, "tool_number": 2, "tool_diameter": 6, "feed": 800, "spindle_rpm": 15000}),
+        )
+        .unwrap();
+        let lines: Vec<&str> = flat["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let mut p = pocket_square();
+        p["name"] = json!("Rectangle pocket");
+        assert_eq!(lines.join("\n") + "\n", gcode("pocket", p));
+    }
+
+    #[test]
+    fn a_rectangle_contour_runs_outside_by_default() {
+        let out = run("rect-contour", json!({"x": 10, "y": 5, "length": 20, "width": 10, "depth": 3, "tool_diameter": 4})).unwrap();
+        let gcode: Vec<&str> = out["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        let ends = feed_ends(&gcode.join("\n"));
+        let min_x = ends.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+        assert!((min_x - 8.0).abs() < 1e-6, "outside a rectangle from x 10 with a Ø4 tool: {min_x}");
+        assert!(gcode.contains(&"G1 Z-3"), "one pass to the full depth: {gcode:?}");
+    }
+
+    #[test]
+    fn a_hole_pattern_drills_every_grid_point() {
+        let out = run(
+            "hole-pattern",
+            json!({"x": 5, "y": 5, "columns": 3, "rows": 2, "spacing_x": 10, "spacing_y": 20, "depth": 8, "peck": 0, "tool_diameter": 4}),
+        )
+        .unwrap();
+        let gcode = out["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n");
+        assert_eq!(gcode.matches("G1 Z-8").count(), 6, "{gcode}");
+        // Rows from y 5 to 25, columns from x 5 to 25; Y carries over between holes of a row.
+        assert!(
+            gcode.contains("X5 Y25")
+                && gcode.contains(
+                    "X25
+"
+                ),
+            "{gcode}"
+        );
+        let one = |p: Value| run("hole-pattern", p).unwrap_err().field;
+        assert_eq!(one(json!({"columns": 2, "depth": 8, "tool_diameter": 4})), "spacing_x");
+        assert_eq!(one(json!({"columns": 0, "depth": 8, "tool_diameter": 4})), "columns");
+        assert_eq!(one(json!({"depth": 0, "tool_diameter": 4})), "depth");
+        assert_eq!(one(json!({"depth": 8, "tool_diameter": 4, "length": 3})), "params");
+    }
+
+    #[test]
+    fn the_manifest_names_every_entry_and_fits_the_hosts_limits() {
+        const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
+        // SolidCraft refuses a plugin.json over 16 KiB, and entry names other than lowercase
+        // letters, digits and inner hyphens.
+        assert!(MANIFEST.len() <= 16 * 1024, "plugin.json is {} bytes", MANIFEST.len());
+        let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        let names: Vec<&str> = manifest["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ENTRIES);
+        for name in ENTRIES {
+            let ok =
+                name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !name.starts_with('-') && !name.ends_with('-');
+            assert!(ok, "`{name}` is not a valid entry name");
+        }
+        assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
     }
 
     #[test]

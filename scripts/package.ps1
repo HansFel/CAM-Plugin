@@ -13,5 +13,16 @@ Copy-Item plugin\plugin.json "$dir\plugin.json"
 $version = (Get-Content plugin\plugin.json -Raw | ConvertFrom-Json).version
 $zip = "target\package\fcam-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path $dir -DestinationPath $zip
+# Not Compress-Archive: Windows PowerShell 5.1 writes `fcam\fcam.wasm`, and SolidCraft refuses
+# zip entries with a backslash. The entries are named here, with forward slashes.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$archive = [System.IO.Compression.ZipFile]::Open((Join-Path (Get-Location) $zip), 'Create')
+try {
+    foreach ($name in 'plugin.json', 'fcam.wasm') {
+        $file = Join-Path (Get-Location) "$dir\$name"
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file, "fcam/$name", 'Optimal') | Out-Null
+    }
+} finally {
+    $archive.Dispose()
+}
 "package: $zip"
