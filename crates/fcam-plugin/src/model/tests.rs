@@ -282,6 +282,27 @@ fn a_profile_with_a_hole_is_contoured_outside() {
 }
 
 #[test]
+fn a_grouped_sketch_entry_takes_either_kind_and_ignores_the_other_kinds_field() {
+    let params = json!({"sketch": "CAM_Absatz", "profiles": "0", "depth": 3, "tool_diameter": 6});
+    // Without `kind` it is a contour, exactly the program `sketch-contour` posts; the dialog's
+    // stepover default is ignored instead of refused.
+    let mut contour = params.clone();
+    contour["stepover"] = json!(7);
+    let grouped = run(&mut absatz(), "sketch", contour).unwrap();
+    assert_eq!(gcode(&grouped), gcode(&run(&mut absatz(), "sketch-contour", params.clone()).unwrap()));
+    // Kind pocket, with the dialog's side default sent, is the program `sketch-pocket` posts.
+    let mut pocket = params.clone();
+    pocket["kind"] = json!("pocket");
+    pocket["side"] = json!("outside");
+    let grouped = run(&mut absatz(), "sketch", pocket).unwrap();
+    assert_eq!(gcode(&grouped), gcode(&run(&mut absatz(), "sketch-pocket", params.clone()).unwrap()));
+    assert_eq!(grouped["profiles"], json!([0]));
+    // The old names still refuse the other kind's field, as they always did.
+    let e = run(&mut absatz(), "sketch-contour", json!({"sketch": "S", "stepover": 7, "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert_eq!(e.field, "stepover");
+}
+
+#[test]
 fn arcs_join_into_a_slot_and_a_mirrored_sketch_is_mirrored() {
     for (plane, y) in [
         (json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 5.0),

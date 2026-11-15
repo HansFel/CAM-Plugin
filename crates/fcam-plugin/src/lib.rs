@@ -4,7 +4,7 @@
 //! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
 //! (`wit/plugin.wit`, taken unchanged from SolidCraft), for the app's plugin host to call.
 //!
-//! Most entries read only their parameters. The `model-*` and `sketch-*` entries ([`model`]) read
+//! Most entries read only their parameters. The `model-*` and `sketch` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
 
 mod face;
@@ -21,16 +21,26 @@ use solidcore_record::{Loop2, Region2, Vec2};
 
 /// The entries this plugin exports, as its manifest names them. Every one takes only flat fields,
 /// so the app's plugin dialog can draw it: the menu lists every entry, and one it can't draw only
-/// says to run it from the CLI. `contour`, `pocket` and `drill` (polygons and points) are the
-/// functions the others build on; [`execute`] runs them, but the manifest leaves them out.
-pub const ENTRIES: &[&str] =
-    &["about", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "model-face", "sketch-pocket", "sketch-contour"];
+/// says to run it from the CLI. Entries that share their fields are grouped: `rect` and `sketch`
+/// take a `kind` of `contour` or `pocket`. The functions the others build on leave the manifest
+/// but stay callable: `contour`, `pocket` and `drill` (polygons and points), and the old
+/// one-per-operation names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour`.
+pub const ENTRIES: &[&str] = &["about", "rect", "hole-pattern", "model-holes", "model-face", "sketch"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
 const MAX_HOLES: usize = 1_000;
 /// Chord error allowed on spline boundaries (mm).
 const TOLERANCE: f64 = 0.01;
+
+/// Which of the two ways a grouped entry cuts its shape: the outline as a contour, or the area
+/// inside it cleared as a pocket.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Contour,
+    Pocket,
+}
 
 /// A refused call: the input field at fault and why. The host gets it as `invalid-input`, or as
 /// `command-failed` when `command` names the host command that failed.
@@ -150,14 +160,24 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
-        "rect-contour" => rect_contour(flat_input(params, RECT_KEYS)?)?,
-        "rect-pocket" => rect_pocket(flat_input(params, RECT_KEYS)?)?,
+        "rect" => rect_entry(flat_input(params, RECT_KEYS)?, None)?,
+        "rect-contour" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Contour))?,
+        "rect-pocket" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Pocket))?,
         "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         "model-holes" => model::holes(host, input(params)?)?,
         "model-face" => face::face_body(host, input(params)?)?,
-        "sketch-pocket" => model::sketch_pocket(host, flat_input(params, model::SKETCH_KEYS)?)?,
-        "sketch-contour" => model::sketch_contour(host, flat_input(params, model::SKETCH_KEYS)?)?,
-        other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
+        "sketch" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, None)?,
+        "sketch-pocket" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Pocket))?,
+        "sketch-contour" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Contour))?,
+        other => {
+            return Err(refuse(
+                "entry",
+                format!(
+                    "FCam has no entry `{other}`; it has {}. Scripts may still call `contour`, `pocket`, `drill`, `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour`",
+                    ENTRIES.join(", ")
+                ),
+            ));
+        }
     };
     if let Some(name) = file {
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
@@ -470,7 +490,7 @@ fn drill_entry(input: DrillInput) -> Result<Value, EntryError> {
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
 const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "feed", "spindle_rpm", "coolant", "post"];
-const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover"];
+const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind"];
 const PATTERN_KEYS: &[&str] = &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "peck", "dwell", "canned_cycles"];
 
 fn flat_input<T: DeserializeOwned>(params: Value, keys: &[&str]) -> Result<T, EntryError> {
@@ -550,6 +570,9 @@ struct RectInput {
     width: f64,
     /// Depth of each pass (mm); by default the whole depth in one.
     stepdown: Option<f64>,
+    /// The outline as a contour or the area as a pocket; by default a contour.
+    #[serde(default)]
+    kind: Option<Kind>,
     /// Contour only: `outside`, `inside` or `on`.
     side: Option<Side>,
     /// Pocket only: distance between passes (mm).
@@ -584,8 +607,19 @@ fn as_lines(mut result: Value) -> Value {
     result
 }
 
-fn rect_contour(input: RectInput) -> Result<Value, EntryError> {
-    if input.stepover.is_some() {
+/// `rect`: a rectangle cut as a contour or cleared as a pocket, by `kind` (by default a contour).
+/// `fixed` is the kind an old entry's name gives (`rect-contour`, `rect-pocket`): it wins over
+/// `kind`, and that entry keeps refusing the other kind's field. The grouped entry ignores it,
+/// because the dialog sends the defaults of both kinds.
+fn rect_entry(input: RectInput, fixed: Option<Kind>) -> Result<Value, EntryError> {
+    match fixed.or(input.kind).unwrap_or(Kind::Contour) {
+        Kind::Contour => rect_contour(input, fixed.is_some()),
+        Kind::Pocket => rect_pocket(input, fixed.is_some()),
+    }
+}
+
+fn rect_contour(input: RectInput, strict: bool) -> Result<Value, EntryError> {
+    if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
     let mut map = input.input()?;
@@ -594,8 +628,8 @@ fn rect_contour(input: RectInput) -> Result<Value, EntryError> {
     Ok(as_lines(contour_entry(self::input(Value::Object(map))?)?))
 }
 
-fn rect_pocket(input: RectInput) -> Result<Value, EntryError> {
-    if input.side.is_some() {
+fn rect_pocket(input: RectInput, strict: bool) -> Result<Value, EntryError> {
+    if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
     let mut map = input.input()?;
@@ -725,6 +759,11 @@ mod tests {
 
     fn gcode(entry: &str, params: Value) -> String {
         run(entry, params).unwrap()["gcode"].as_str().unwrap().to_owned()
+    }
+
+    /// A result's G-code as one text, whether it came as a text or as a list of lines.
+    fn lines(out: &Value) -> String {
+        out["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n")
     }
 
     /// The number after `letter` in a G-code line, if it has one.
@@ -872,6 +911,43 @@ mod tests {
     }
 
     #[test]
+    fn a_grouped_rectangle_takes_either_kind() {
+        let params =
+            json!({"length": 40, "width": 30, "depth": 4, "stepdown": 2, "tool_number": 2, "tool_diameter": 6, "feed": 800, "spindle_rpm": 15000});
+        // Without `kind` it is a contour, exactly the program `rect-contour` posts.
+        assert_eq!(lines(&run("rect", params.clone()).unwrap()), lines(&run("rect-contour", params.clone()).unwrap()));
+        let mut pocket = params.clone();
+        pocket["kind"] = json!("pocket");
+        assert_eq!(lines(&run("rect", pocket).unwrap()), lines(&run("rect-pocket", params).unwrap()));
+        // The grouped entry is what the menu lists; the old names stay callable but unlisted.
+        assert!(ENTRIES.contains(&"rect") && !ENTRIES.contains(&"rect-contour") && !ENTRIES.contains(&"rect-pocket"));
+        assert!(execute("rect-contour", &json!({"length": 4, "width": 3, "depth": 1, "tool_diameter": 2}).to_string()).is_ok());
+    }
+
+    #[test]
+    fn a_grouped_rectangle_ignores_the_other_kinds_field() {
+        // The dialog sends the defaults of both kinds: `side` for a contour, `stepover` for a
+        // pocket. The kind that is not asked for ignores its field instead of refusing it.
+        let mut pocket = json!({"length": 40, "width": 30, "depth": 4, "tool_diameter": 6, "kind": "pocket", "side": "outside"});
+        assert_eq!(run("rect", pocket.clone()).unwrap()["readback"]["within"], true);
+        pocket["stepover"] = json!(2);
+        assert_eq!(run("rect", pocket).unwrap()["readback"]["within"], true);
+        let mut contour = json!({"length": 40, "width": 30, "depth": 4, "tool_diameter": 6, "stepover": 2});
+        assert_eq!(run("rect", contour.clone()).unwrap()["readback"]["within"], true);
+        contour["side"] = json!("inside");
+        assert_eq!(run("rect", contour).unwrap()["readback"]["within"], true);
+        // The old one-per-operation names still refuse the other kind's field, as they always did.
+        assert_eq!(
+            run("rect-contour", json!({"length": 4, "width": 3, "depth": 1, "tool_diameter": 2, "stepover": 7})).unwrap_err().field,
+            "stepover"
+        );
+        assert_eq!(
+            run("rect-pocket", json!({"length": 4, "width": 3, "depth": 1, "tool_diameter": 2, "side": "outside"})).unwrap_err().field,
+            "side"
+        );
+    }
+
+    #[test]
     fn a_hole_pattern_drills_every_grid_point() {
         let out = run(
             "hole-pattern",
@@ -911,6 +987,15 @@ mod tests {
             assert!(ok, "`{name}` is not a valid entry name");
         }
         assert_eq!(manifest["version"], env!("CARGO_PKG_VERSION"));
+    }
+
+    #[test]
+    fn the_manifest_leaves_room_for_the_next_entries() {
+        const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
+        // The host refuses a plugin.json over 16 KiB. FCam keeps at least 2,500 bytes free for the
+        // entries still to come (slot, ramp, chamfer, helix), about one more `sketch` each time.
+        let free = 16 * 1024 - MANIFEST.len();
+        assert!(free >= 2_500, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per

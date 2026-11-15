@@ -1,6 +1,6 @@
 //! Entries that read the open design through the host's read-only commands: the holes of a body
-//! (`model-holes`), and pockets and contours of a sketch's profiles (`sketch-pocket`,
-//! `sketch-contour`).
+//! (`model-holes`), and the pockets and contours of a sketch's profiles (`sketch`, whose `kind`
+//! picks one; `sketch-pocket` and `sketch-contour` are its old names).
 //!
 //! Every position is exact. A hole is a body's cylindrical `…:bore:side:…` face: its axis and
 //! radius from `model.faces`, where it starts and ends from the edges round it in `model.edges`
@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use super::{EntryError, Flat, Host, as_lines, contour_entry, input, linuxcnc, one, pocket_entry, post_program, refuse};
+use super::{EntryError, Flat, Host, Kind, as_lines, contour_entry, input, linuxcnc, one, pocket_entry, post_program, refuse};
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -31,7 +31,7 @@ const RETRACT_GAP: f64 = 2.0;
 const SIZE_TOL: f64 = 0.01;
 
 /// The keys of the sketch entries besides [`Flat`]'s.
-pub(crate) const SKETCH_KEYS: &[&str] = &["sketch", "profiles", "stepdown", "stepover", "side", "zero_x", "zero_y", "zero_z"];
+pub(crate) const SKETCH_KEYS: &[&str] = &["sketch", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
 
 fn host_reply<T: serde::de::DeserializeOwned>(command: &str, value: Value) -> Result<T, EntryError> {
     serde_json::from_value(value).map_err(|e| EntryError::host(command, format!("its reply was not what FCam reads: {e}")))
@@ -335,13 +335,16 @@ fn notes(skipped: &[String]) -> String {
 // ---------------------------------------------------------------------------------------------
 // Sketch profiles
 
-/// `sketch-pocket` and `sketch-contour`: a sketch's profiles, cut `depth` below its plane.
+/// `sketch`: a sketch's profiles, cut `depth` below its plane, as a contour or a pocket.
 #[derive(Deserialize)]
 pub(crate) struct SketchInput {
     sketch: String,
     /// Which profiles, by index (`"0, 2"`); by default every one.
     profiles: Option<String>,
     stepdown: Option<f64>,
+    /// The profiles as a contour or the area as a pocket; by default a contour.
+    #[serde(default)]
+    kind: Option<Kind>,
     /// Pocket only.
     stepover: Option<f64>,
     /// Contour only.
@@ -592,8 +595,19 @@ fn sketch_input(host: &mut dyn Host, input: &SketchInput) -> Result<(serde_json:
     Ok((map, used))
 }
 
-pub(crate) fn sketch_pocket(host: &mut dyn Host, input: SketchInput) -> Result<Value, EntryError> {
-    if input.side.is_some() {
+/// `sketch`: a sketch's profiles cut as a contour or cleared as a pocket, by `kind` (by default a
+/// contour). `fixed` is the kind an old entry's name gives (`sketch-pocket`, `sketch-contour`): it
+/// wins over `kind`, and that entry keeps refusing the other kind's field. The grouped entry
+/// ignores it, because the dialog sends the defaults of both kinds.
+pub(crate) fn sketch(host: &mut dyn Host, input: SketchInput, fixed: Option<Kind>) -> Result<Value, EntryError> {
+    match fixed.or(input.kind).unwrap_or(Kind::Contour) {
+        Kind::Contour => sketch_contour(host, input, fixed.is_some()),
+        Kind::Pocket => sketch_pocket(host, input, fixed.is_some()),
+    }
+}
+
+fn sketch_pocket(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Value, EntryError> {
+    if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
     let (mut map, used) = sketch_input(host, &input)?;
@@ -606,8 +620,8 @@ pub(crate) fn sketch_pocket(host: &mut dyn Host, input: SketchInput) -> Result<V
     Ok(result)
 }
 
-pub(crate) fn sketch_contour(host: &mut dyn Host, input: SketchInput) -> Result<Value, EntryError> {
-    if input.stepover.is_some() {
+fn sketch_contour(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Value, EntryError> {
+    if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
     let (mut map, used) = sketch_input(host, &input)?;
