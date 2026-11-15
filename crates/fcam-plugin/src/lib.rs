@@ -4,8 +4,10 @@
 //! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
 //! (`wit/plugin.wit`, taken unchanged from SolidCraft), for the app's plugin host to call.
 //!
-//! Every entry reads only its parameters for now. Entries that query the open design go through
-//! the host's commands once `fcam-host` names what they need.
+//! Most entries read only their parameters. The `model-*` and `sketch-*` entries ([`model`]) read
+//! the open design through the host's read-only commands, behind the [`Host`] trait.
+
+mod model;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,
@@ -17,7 +19,8 @@ use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Vec2};
 
 /// The entries this plugin exports, as its manifest names them.
-pub const ENTRIES: &[&str] = &["about", "contour", "pocket", "drill", "rect-contour", "rect-pocket", "hole-pattern"];
+pub const ENTRIES: &[&str] =
+    &["about", "contour", "pocket", "drill", "rect-contour", "rect-pocket", "hole-pattern", "model-holes", "sketch-pocket", "sketch-contour"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -25,15 +28,40 @@ const MAX_HOLES: usize = 1_000;
 /// Chord error allowed on spline boundaries (mm).
 const TOLERANCE: f64 = 0.01;
 
-/// A refused call: the input field at fault and why. The host gets it as `invalid-input`.
+/// A refused call: the input field at fault and why. The host gets it as `invalid-input`, or as
+/// `command-failed` when `command` names the host command that failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryError {
     pub field: String,
     pub reason: String,
+    pub command: Option<String>,
 }
 
 fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
-    EntryError { field: field.into(), reason: reason.into() }
+    EntryError { field: field.into(), reason: reason.into(), command: None }
+}
+
+/// The app's command surface, as the plugin sees it: `craft:plugin/commands.run` on `wasm32`, a
+/// recorded design in tests. Every command an entry runs is one of the manifest's
+/// `runtime.commands` and read-only.
+pub trait Host {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError>;
+}
+
+impl EntryError {
+    /// A host command that failed.
+    fn host(command: &str, reason: impl Into<String>) -> EntryError {
+        EntryError { field: command.into(), reason: reason.into(), command: Some(command.into()) }
+    }
+}
+
+/// No design: what the entries that read only their parameters run with.
+struct NoHost;
+
+impl Host for NoHost {
+    fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+        Err(EntryError::host(command, "no design is open to this entry"))
+    }
 }
 
 impl From<CamError> for EntryError {
@@ -43,8 +71,13 @@ impl From<CamError> for EntryError {
     }
 }
 
-/// Runs `entry` with `params` (a JSON object) and returns its JSON result.
+/// Runs `entry` with `params` (a JSON object) and no design, and returns its JSON result.
 pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
+    execute_with(&mut NoHost, entry, params)
+}
+
+/// Runs `entry` with `params` (a JSON object), reading the design through `host`.
+pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let result = match entry {
         "about" => about(),
@@ -54,6 +87,9 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
         "rect-contour" => rect_contour(flat_input(params, RECT_KEYS)?)?,
         "rect-pocket" => rect_pocket(flat_input(params, RECT_KEYS)?)?,
         "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
+        "model-holes" => model::holes(host, input(params)?)?,
+        "sketch-pocket" => model::sketch_pocket(host, flat_input(params, model::SKETCH_KEYS)?)?,
+        "sketch-contour" => model::sketch_contour(host, flat_input(params, model::SKETCH_KEYS)?)?,
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
     };
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
@@ -246,14 +282,17 @@ struct Job<'a> {
 
 /// Posts one operation, reads the program back against its toolpath and estimates its time.
 fn finish(job: Job<'_>, path: Toolpath, heights: &Heights) -> Result<Value, EntryError> {
-    let mut post =
-        Post::builtin(job.post).ok_or_else(|| refuse("post", format!("no post `{}`; the posts are {}", job.post, Post::BUILTIN.join(", "))))?;
-    if let Some(canned) = job.canned_cycles {
-        post.canned_cycles = canned;
-    }
     verify(&path, heights)?;
     let operation = Operation { name: job.name.clone(), tool: job.tool, spindle_rpm: job.spindle_rpm, coolant: job.coolant, path };
-    let program = Program { name: job.name, operations: vec![operation], work_offset: job.work_offset };
+    post_program(Program { name: job.name, operations: vec![operation], work_offset: job.work_offset }, job.post, job.canned_cycles)
+}
+
+/// Posts `program` (its toolpaths already verified), reads it back and estimates its time.
+fn post_program(program: Program, post: &str, canned_cycles: Option<bool>) -> Result<Value, EntryError> {
+    let mut post = Post::builtin(post).ok_or_else(|| refuse("post", format!("no post `{post}`; the posts are {}", Post::BUILTIN.join(", "))))?;
+    if let Some(canned) = canned_cycles {
+        post.canned_cycles = canned;
+    }
     let gcode = emit(&program, &post)?;
     let check = readback(&gcode, &program, &post)?;
     if !check.within() {
@@ -379,8 +418,8 @@ struct Flat {
     tool_diameter: f64,
     #[serde(default = "twenty")]
     flute_length: f64,
-    #[serde(default)]
-    top: f64,
+    /// The top of the cut (mm); by default 0, or the entry's own (a sketch's plane).
+    top: Option<f64>,
     /// How deep below `top` (mm, positive).
     depth: f64,
     #[serde(default)]
@@ -401,19 +440,21 @@ fn twenty() -> f64 {
 }
 
 impl Flat {
-    fn check(&self) -> Result<f64, EntryError> {
+    /// The fields `contour`, `pocket` and `drill` share, as their JSON input.
+    fn common(&self, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
+        self.common_at(0.0, default_feed, default_rpm)
+    }
+
+    /// As [`Flat::common`], with the top at `default_top` unless the call gives one.
+    fn common_at(&self, default_top: f64, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
         if !(self.depth.is_finite() && self.depth > 0.0) {
             return Err(refuse("depth", "the depth must be above 0 mm"));
         }
-        Ok(self.top - self.depth)
-    }
-
-    /// The fields `contour`, `pocket` and `drill` share, as their JSON input.
-    fn common(&self, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
-        let bottom = self.check()?;
+        let top = self.top.unwrap_or(default_top);
+        let bottom = top - self.depth;
         let Value::Object(map) = json!({
             "tool": {"number": self.tool_number, "diameter": self.tool_diameter, "flute_length": self.flute_length},
-            "top": self.top,
+            "top": top,
             "bottom": bottom,
             "feed": self.feed.unwrap_or(default_feed),
             "spindle_rpm": self.spindle_rpm.unwrap_or(default_rpm),
@@ -553,14 +594,37 @@ fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
 mod guest {
     wit_bindgen::generate!({ path: "wit", world: "command-plugin" });
 
-    use craft::plugin::types::{FieldFailure, PluginError};
+    use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
     use exports::craft::plugin::entry::Guest;
+    use serde_json::Value;
 
     struct Fcam;
 
+    /// The app's commands, through `craft:plugin/commands.run`.
+    struct AppHost;
+
+    fn describe(e: &PluginError) -> String {
+        match e {
+            PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) => s.clone(),
+            PluginError::CommandFailed(f) => f.reason.clone(),
+            PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
+            PluginError::Cancelled => "cancelled".into(),
+        }
+    }
+
+    impl super::Host for AppHost {
+        fn run(&mut self, command: &str, args: Value) -> Result<Value, super::EntryError> {
+            let text = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| super::EntryError::host(command, describe(&e)))?;
+            serde_json::from_str(&text).map_err(|e| super::EntryError::host(command, format!("its reply is not JSON: {e}")))
+        }
+    }
+
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
-            super::execute(&entry, &params).map_err(|e| PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }))
+            super::execute_with(&mut AppHost, &entry, &params).map_err(|e| match e.command {
+                Some(command) => PluginError::CommandFailed(CommandFailure { command, reason: e.reason }),
+                None => PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }),
+            })
         }
     }
 

@@ -1,0 +1,317 @@
+//! The model entries against a recorded design: the replies have the shape SolidCraft's
+//! `model.faces`, `model.edges`, `document.inspect` and `sketch.inspect` gave for a 120 × 80 × 10
+//! plate with a Ø30 boss 15 high, through holes Ø6, Ø8 and Ø12 (one through the boss), plus a blind
+//! hole and a hole across the plate that FCam must skip.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::{EntryError, Host, execute_with};
+
+struct Recorded {
+    replies: BTreeMap<String, Value>,
+    calls: Vec<(String, Value)>,
+}
+
+impl Host for Recorded {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.calls.push((command.to_owned(), args));
+        self.replies.get(command).cloned().ok_or_else(|| EntryError::host(command, "not recorded"))
+    }
+}
+
+fn plane_face(name: &str, normal: [f64; 3]) -> Value {
+    json!({"index": 0, "name": name, "exact": true, "area": 1.0, "centroid": [0, 0, 0], "plane_normal": normal, "point": null})
+}
+
+fn bore_face(name: &str, at: [f64; 2], radius: f64, axis: [f64; 3]) -> Value {
+    json!({"index": 0, "name": name, "exact": true, "area": 1.0, "centroid": [0, 0, 0], "plane_normal": null, "point": null,
+           "cylinder": {"origin": [at[0], at[1], -283.7], "axis": axis, "radius": radius}})
+}
+
+fn rim(a: &str, b: &str, at: [f64; 2], z: f64) -> Value {
+    json!({"index": 0, "name": format!("{a}|{b}"), "start": [at[0], at[1], z], "end": [at[0], at[1], z], "mid": [at[0], at[1], z], "length": 1.0})
+}
+
+/// A through hole from `top_face` at `top` down to the plate's underside at Z 0.
+fn through(faces: &mut Vec<Value>, edges: &mut Vec<Value>, name: &str, at: [f64; 2], radius: f64, top_face: &str, top: f64) {
+    faces.push(bore_face(name, at, radius, [0.0, 0.0, 1.0]));
+    edges.push(rim(top_face, name, at, top));
+    edges.push(rim("F2:start", name, at, 0.0));
+    // The seam along the wall carries only the face's own name: it is no rim.
+    edges.push(
+        json!({"index": 0, "name": name, "start": [at[0], at[1], 0.0], "end": [at[0], at[1], top], "mid": [at[0], at[1], top / 2.0], "length": top}),
+    );
+}
+
+fn plate() -> Recorded {
+    let mut faces = vec![
+        plane_face("F2:top", [0.0, 0.0, 1.0]),
+        plane_face("F2:start", [0.0, 0.0, -1.0]),
+        plane_face("F2:side:l1", [0.0, -1.0, 0.0]),
+        plane_face("F3:top", [0.0, 0.0, 1.0]),
+        // The boss is a cylinder too, but no bore.
+        bore_face("F3:side", [0.0, 0.0], 15.0, [0.0, 0.0, 1.0]),
+    ];
+    let mut edges = vec![rim("F2:top", "F3:side", [15.0, 0.0], 10.0), rim("F3:side", "F3:top", [15.0, 0.0], 25.0)];
+    through(&mut faces, &mut edges, "F4:bore:side:0", [0.0, 0.0], 6.0, "F3:top", 25.0);
+    through(&mut faces, &mut edges, "F5:bore:side:0", [-50.0, 30.0], 3.0, "F2:top", 10.0);
+    through(&mut faces, &mut edges, "F6:bore:side:0", [-50.0, -30.0], 3.0, "F2:top", 10.0);
+    through(&mut faces, &mut edges, "F7:bore:side:0", [50.0, 30.0], 4.0, "F2:top", 10.0);
+    through(&mut faces, &mut edges, "F8:bore:side:0", [50.0, -30.0], 4.0, "F2:top", 10.0);
+    through(&mut faces, &mut edges, "F9:bore:side:0", [-35.0, 0.0], 6.0, "F2:top", 10.0);
+    // A blind Ø5 hole 6 deep: its wall ends at its own floor, which faces up.
+    faces.push(bore_face("F10:bore:side:0", [20.0, 20.0], 2.5, [0.0, 0.0, 1.0]));
+    faces.push(plane_face("F10:bore:floor", [0.0, 0.0, 1.0]));
+    edges.push(rim("F2:top", "F10:bore:side:0", [20.0, 20.0], 10.0));
+    edges.push(rim("F10:bore:floor", "F10:bore:side:0", [20.0, 20.0], 4.0));
+    // A Ø4 hole drilled into the front face, along Y.
+    faces.push(bore_face("F11:bore:side:0", [10.0, -40.0], 2.0, [0.0, 1.0, 0.0]));
+    edges.push(rim("F2:side:l1", "F11:bore:side:0", [10.0, -40.0], 5.0));
+    let replies = BTreeMap::from([
+        ("model.faces".to_owned(), json!({"body": "Body1", "faces": faces})),
+        ("model.edges".to_owned(), json!({"body": "Body1", "edges": edges})),
+        (
+            "document.inspect".to_owned(),
+            json!({"name": "Platte", "bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 25]}, "volume_mm3": 1.0}]}),
+        ),
+    ]);
+    Recorded { replies, calls: Vec::new() }
+}
+
+fn run(host: &mut Recorded, entry: &str, params: Value) -> Result<Value, EntryError> {
+    execute_with(host, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+}
+
+fn gcode(out: &Value) -> String {
+    out["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n")
+}
+
+fn word(line: &str, letter: char) -> Option<f64> {
+    line.split_whitespace().find_map(|w| w.strip_prefix(letter).and_then(|v| v.parse().ok()))
+}
+
+/// Where each feed move of a program ends, in X and Y, modal values carried over.
+fn feed_ends(gcode: &str) -> Vec<(f64, f64)> {
+    let (mut x, mut y, mut feeding) = (0.0, 0.0, false);
+    let mut ends = Vec::new();
+    for line in gcode.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let (nx, ny) = (word(line, 'X'), word(line, 'Y'));
+        x = nx.unwrap_or(x);
+        y = ny.unwrap_or(y);
+        if feeding && (nx.is_some() || ny.is_some()) {
+            ends.push((x, y));
+        }
+    }
+    ends
+}
+
+#[test]
+fn holes_of_several_sizes_need_a_diameter() {
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1"})).unwrap_err();
+    assert_eq!(e.field, "diameter");
+    assert!(e.reason.contains("Ø5 (1), Ø6 (2), Ø8 (2), Ø12 (2)"), "{}", e.reason);
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 7})).unwrap_err();
+    assert!(e.field == "diameter" && e.reason.contains("no Ø7 hole"), "{e:?}");
+}
+
+#[test]
+fn through_holes_are_drilled_past_the_underside() {
+    let mut host = plate();
+    let out = run(&mut host, "model-holes", json!({"body": "Body1", "diameter": 6})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("X-50 Y30") && g.contains("Y-30"), "{g}");
+    assert!(g.contains("G1 Z-1"), "1 mm past the underside at Z 0: {g}");
+    assert!(g.contains("G0 Z35"), "the tool travels 10 mm over the boss's top at Z 25: {g}");
+    assert!(g.contains("T1 D6 drill"), "{g}");
+    assert_eq!(out["holes"].as_array().unwrap().len(), 2);
+    assert_eq!(out["holes"][0]["through"], true);
+    assert!(out["skipped"][0].as_str().unwrap().contains("F11:bore:side:0: its axis is not along Z"));
+    // Only read-only commands, each once.
+    let called: Vec<&str> = host.calls.iter().map(|(c, _)| c.as_str()).collect();
+    assert_eq!(called, ["model.faces", "model.edges", "document.inspect"]);
+}
+
+#[test]
+fn holes_that_start_at_different_heights_are_two_operations() {
+    let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 12})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("(Holes D12 from Z25: T1 D12 drill)") && g.contains("(Holes D12 from Z10: T1 D12 drill)"), "{g}");
+    assert_eq!(g.matches("T1 M6").count(), 1, "one tool change for both: {g}");
+    // The one through the boss starts at Z 25, the other at Z 10; both end at Z -1.
+    assert!(g.contains("G0 Z27") && g.contains("G0 Z12"), "{g}");
+    assert_eq!(g.matches("G1 Z-1").count(), 2, "{g}");
+    assert_eq!(out["flute_length"], 31.0, "26 mm deep plus 5");
+}
+
+#[test]
+fn a_blind_hole_stops_at_its_floor() {
+    let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 5, "breakthrough": 2})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("G1 Z4") && !g.contains("Z2 ") && !g.contains("Z-"), "{g}");
+    assert_eq!(out["holes"][0]["through"], false);
+}
+
+#[test]
+fn the_work_zero_moves_every_hole() {
+    let out = run(
+        &mut plate(),
+        "model-holes",
+        json!({"body": "Body1", "diameter": 8, "zero_x": -60, "zero_y": -40, "zero_z": 10, "peck": 4, "canned_cycles": true}),
+    )
+    .unwrap();
+    let g = gcode(&out);
+    // Ø8 at (50, ±30) from a zero at the plate's front-left top corner.
+    assert!(g.contains("G83 X110 Y70 Z-11 R2 Q4") && g.contains("X110 Y10"), "{g}");
+    assert_eq!(out["holes"][0]["top"], 0.0);
+}
+
+#[test]
+fn a_host_failure_names_its_command() {
+    let mut host = plate();
+    host.replies.remove("model.edges");
+    let e = run(&mut host, "model-holes", json!({"body": "Body1", "diameter": 6})).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("model.edges"));
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "spare": 1})).unwrap_err();
+    assert_eq!((e.field.as_str(), e.command), ("params", None));
+    // Without a design (the plain `execute`), a model entry says so.
+    let e = crate::execute("model-holes", &json!({"body": "Body1"}).to_string()).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("model.faces"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sketches
+
+fn line(id: &str, a: [f64; 2], b: [f64; 2]) -> Value {
+    json!({"id": id, "type": "line", "construction": false, "start": "p", "end": "q", "start_at": a, "end_at": b})
+}
+
+fn arc(id: &str, c: [f64; 2], a: [f64; 2], b: [f64; 2]) -> Value {
+    json!({"id": id, "type": "arc", "construction": false, "center": "c", "start": "p", "end": "q", "center_at": c, "start_at": a, "end_at": b, "radius": 5.0})
+}
+
+fn sketch(plane: Value, curves: Vec<Value>, profiles: Value) -> Recorded {
+    let reply = json!({"id": 10, "name": "S", "status": "solved", "dof": 0, "plane": plane, "curves": curves, "profiles": profiles, "points": []});
+    // The plate with its boss stands up to Z 25 under the sketch.
+    let bodies = json!({"bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 25]}}]});
+    Recorded { replies: BTreeMap::from([("sketch.inspect".to_owned(), reply), ("document.inspect".to_owned(), bodies)]), calls: Vec::new() }
+}
+
+/// The plate's `CAM_Absatz` sketch: a 134 × 94 rectangle round a Ø30 circle at Z 10. One side is
+/// listed backwards, as a profile may.
+fn absatz() -> Recorded {
+    let plane = json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let curves = vec![
+        line("l1", [-67.0, -47.0], [67.0, -47.0]),
+        line("l2", [67.0, 47.0], [67.0, -47.0]),
+        line("l3", [67.0, 47.0], [-67.0, 47.0]),
+        line("l4", [-67.0, 47.0], [-67.0, -47.0]),
+        json!({"id": "c1", "type": "circle", "construction": false, "center": "c", "center_at": [0, 0], "radius": 15.0}),
+    ];
+    let profiles = json!([
+        {"index": 0, "area_mm2": 1.0, "curves": ["l1", "l2", "l3", "l4"], "holes": [["c1"]]},
+        {"index": 1, "area_mm2": 1.0, "curves": ["c1"], "holes": []},
+    ]);
+    sketch(plane, curves, profiles)
+}
+
+/// A slot 20 long and 10 wide from two lines and two half circles, on `plane`.
+fn slot(plane: Value) -> Recorded {
+    let curves = vec![
+        line("l1", [0.0, 0.0], [20.0, 0.0]),
+        arc("a1", [20.0, 5.0], [20.0, 0.0], [20.0, 10.0]),
+        line("l2", [20.0, 10.0], [0.0, 10.0]),
+        arc("a2", [0.0, 5.0], [0.0, 10.0], [0.0, 0.0]),
+    ];
+    sketch(plane, curves, json!([{"index": 0, "area_mm2": 1.0, "curves": ["l1", "a1", "l2", "a2"], "holes": []}]))
+}
+
+fn dist_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    ((p.0 - a.0 - t * dx).powi(2) + (p.1 - a.1 - t * dy).powi(2)).sqrt()
+}
+
+#[test]
+fn a_circle_profile_is_pocketed_from_the_sketch_plane() {
+    let out = run(&mut absatz(), "sketch-pocket", json!({"sketch": "CAM_Absatz", "profiles": "1", "depth": 2, "tool_diameter": 6})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("Z8"), "2 mm below the sketch at Z 10: {g}");
+    let ends = feed_ends(&g);
+    assert!(!ends.is_empty());
+    for (x, y) in ends {
+        assert!((x * x + y * y).sqrt() <= 12.0 + 1e-6, "the Ø6 tool stays 3 mm inside the Ø30 circle: {x} {y}");
+    }
+    assert_eq!(out["profiles"], json!([1]));
+}
+
+#[test]
+fn the_tool_travels_above_every_body_not_just_the_sketch() {
+    // The pocket round the boss is cut from Z 10, but the boss stands to Z 25.
+    let g = gcode(&run(&mut absatz(), "sketch-pocket", json!({"sketch": "CAM_Absatz", "profiles": "0", "depth": 5, "tool_diameter": 10})).unwrap());
+    assert!(g.contains("G0 Z35") && !g.contains("G0 Z20"), "{g}");
+    // A clamp 40 high next to the plate: the drill travels over it too.
+    let mut host = plate();
+    host.replies.get_mut("document.inspect").unwrap()["bodies"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "Clamp", "bbox": {"min": [70, 0, 0], "max": [90, 20, 40]}}));
+    let g = gcode(&run(&mut host, "model-holes", json!({"body": "Body1", "diameter": 6})).unwrap());
+    assert!(g.contains("G0 Z50") && !g.contains("G0 Z35"), "{g}");
+    // A body without a bounding box: FCam can't tell how high to travel, so it stops.
+    let mut host = absatz();
+    host.replies.insert("document.inspect".into(), json!({"bodies": [{"name": "Mesh"}]}));
+    let e = run(&mut host, "sketch-pocket", json!({"sketch": "S", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("document.inspect"));
+}
+
+#[test]
+fn a_profile_with_a_hole_is_contoured_outside() {
+    let out = run(&mut absatz(), "sketch-contour", json!({"sketch": "CAM_Absatz", "profiles": "0", "depth": 3, "tool_diameter": 6})).unwrap();
+    let ends = feed_ends(&gcode(&out));
+    let min_x = ends.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+    assert!((min_x + 70.0).abs() < 1e-6, "outside the rectangle from x -67 with a Ø6 tool: {min_x}");
+    assert!(gcode(&out).contains("Z7"));
+}
+
+#[test]
+fn arcs_join_into_a_slot_and_a_mirrored_sketch_is_mirrored() {
+    for (plane, y) in [
+        (json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}), 5.0),
+        // Seen from below: the sketch's +Y is the model's −Y.
+        (json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -1, 0]}), -5.0),
+    ] {
+        let out = run(&mut slot(plane), "sketch-pocket", json!({"sketch": "S", "depth": 1, "tool_diameter": 4})).unwrap();
+        let ends = feed_ends(&gcode(&out));
+        assert!(!ends.is_empty());
+        for p in ends {
+            assert!(dist_to_segment(p, (0.0, y), (20.0, y)) <= 3.0 + 1e-6, "the Ø4 tool stays inside the slot round y {y}: {p:?}");
+        }
+    }
+}
+
+#[test]
+fn sketches_fcam_cannot_cut_are_refused() {
+    let tilted = json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+    let e = run(&mut slot(tilted), "sketch-pocket", json!({"sketch": "S", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert!(e.field == "sketch" && e.reason.contains("does not lie flat"), "{e:?}");
+    let mut host = absatz();
+    host.replies.get_mut("sketch.inspect").unwrap()["curves"][4] = json!({"id": "c1", "type": "spline", "points": []});
+    let e = run(&mut host, "sketch-pocket", json!({"sketch": "S", "profiles": "1", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert!(e.reason.contains("curve `c1` is a spline"), "{e:?}");
+    let e = run(&mut absatz(), "sketch-pocket", json!({"sketch": "S", "profiles": "0, 5", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert_eq!(e.field, "profiles");
+    let e = run(&mut absatz(), "sketch-pocket", json!({"sketch": "S", "side": "inside", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert_eq!(e.field, "side");
+    let mut gap = slot(json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}));
+    gap.replies.get_mut("sketch.inspect").unwrap()["curves"][2] = line("l2", [20.0, 10.0], [1.0, 10.0]);
+    let e = run(&mut gap, "sketch-pocket", json!({"sketch": "S", "depth": 1, "tool_diameter": 4})).unwrap_err();
+    assert!(e.reason.contains("do not join end to end"), "{e:?}");
+}
