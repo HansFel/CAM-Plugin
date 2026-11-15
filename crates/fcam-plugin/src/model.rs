@@ -204,10 +204,8 @@ fn one_mm() -> f64 {
 /// the tool travels above it between cuts, whatever the cut is in. Not just the body or the sketch
 /// being cut: a boss, a clamp or another part may stand higher.
 pub(crate) fn highest_point(host: &mut dyn Host) -> Result<f64, EntryError> {
-    let inspected: Inspected = host_reply(
-        "document.inspect",
-        host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false, "sketches": false, "joints": false}))?,
-    )?;
+    let inspected: Inspected =
+        host_reply("document.inspect", host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false}))?)?;
     let mut top: Option<f64> = None;
     for b in &inspected.bodies {
         match b.bbox.as_ref().map(|bb| bb.max[2]) {

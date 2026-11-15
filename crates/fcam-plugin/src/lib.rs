@@ -50,6 +50,64 @@ fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
 /// `runtime.commands` and read-only.
 pub trait Host {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError>;
+
+    /// Writes `data` as `path` in the folder the user granted as `grant` when installing FCam:
+    /// `craft:plugin/files.write-file` on `wasm32`. The app publishes the file only when the entry
+    /// succeeds. A host without folders refuses.
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        let _ = (grant, path, data);
+        Err(EntryError::host(WRITE_FILE, "this host has no folders to write to"))
+    }
+}
+
+/// The folder grant (`runtime.permissions.files`) programs are written to, and its host call.
+const NGC_GRANT: &str = "ngc";
+const WRITE_FILE: &str = "files.write-file";
+/// Endings FCam writes programs with; a name without one gets `.ngc`.
+const PROGRAM_ENDINGS: &[&str] = &["ngc", "nc", "tap", "gcode", "cnc", "txt", "h", "mpf", "eia"];
+/// Names Windows keeps for devices, whatever the ending.
+const DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3"];
+
+/// The file name an entry's `file` field asks for, checked: one plain name in the granted folder,
+/// no folders, at most 96 characters, with a program ending (`.ngc` when it has none).
+fn program_file(value: Value) -> Result<Option<String>, EntryError> {
+    let name = match value {
+        Value::Null => return Ok(None),
+        Value::String(name) => name.trim().to_owned(),
+        _ => return Err(refuse("file", "must be a file name such as part.ngc")),
+    };
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '+'));
+    if name.chars().count() > 96 || !plain || name.starts_with('.') || name.ends_with('.') || name.contains("..") {
+        return Err(refuse("file", "must be one plain file name of at most 96 letters, digits, spaces, `-`, `_`, `+` and `.`, without folders"));
+    }
+    let name = match name.rsplit_once('.') {
+        Some((_, ending)) if PROGRAM_ENDINGS.contains(&ending.to_ascii_lowercase().as_str()) => name,
+        Some((_, ending)) => {
+            return Err(refuse("file", format!("`.{ending}` is not a program ending; use one of .{}", PROGRAM_ENDINGS.join(", ."))));
+        }
+        None => format!("{name}.ngc"),
+    };
+    let stem = name.split('.').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if DEVICE_NAMES.contains(&stem.as_str()) {
+        return Err(refuse("file", format!("`{name}` is a device name on Windows; choose another name")));
+    }
+    Ok(Some(name))
+}
+
+/// The program text of an entry's result, whether its G-code is one text or a list of lines.
+fn program_text(result: &Value) -> Option<String> {
+    match result.get("gcode")? {
+        Value::String(text) => Some(text.clone()),
+        Value::Array(lines) => {
+            let mut text = lines.iter().map(|l| l.as_str()).collect::<Option<Vec<_>>>()?.join("\n");
+            text.push('\n');
+            Some(text)
+        }
+        _ => None,
+    }
 }
 
 impl EntryError {
@@ -82,8 +140,12 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
 
 /// Runs `entry` with `params` (a JSON object), reading the design through `host`.
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
-    let params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
-    let result = match entry {
+    let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
+    let file = match params.as_object_mut() {
+        Some(fields) => program_file(fields.remove("file").unwrap_or(Value::Null))?,
+        None => None,
+    };
+    let mut result = match entry {
         "about" => about(),
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
@@ -97,6 +159,11 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         "sketch-contour" => model::sketch_contour(host, flat_input(params, model::SKETCH_KEYS)?)?,
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
     };
+    if let Some(name) = file {
+        let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
+        host.write_file(NGC_GRANT, &name, text.as_bytes())?;
+        result["file"] = Value::String(name);
+    }
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
 }
 
@@ -622,6 +689,18 @@ mod guest {
             let text = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| super::EntryError::host(command, describe(&e)))?;
             serde_json::from_str(&text).map_err(|e| super::EntryError::host(command, format!("its reply is not JSON: {e}")))
         }
+
+        fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), super::EntryError> {
+            craft::plugin::files::write_file(grant, path, data).map_err(|e| {
+                let reason = describe(&e);
+                let reason = if matches!(e, PluginError::PermissionDenied(_)) {
+                    format!("{reason}; give FCam a folder for programs (grant `{grant}`) when installing it, then try again")
+                } else {
+                    reason
+                };
+                super::EntryError::host(super::WRITE_FILE, reason)
+            })
+        }
     }
 
     impl Guest for Fcam {
@@ -857,7 +936,7 @@ mod tests {
                     ("integer", false) => &["minimum", "maximum"],
                     ("boolean", false) => &[],
                     ("string", true) => &["enum"],
-                    ("string", false) => &[],
+                    ("string", false) => &["minLength", "maxLength"],
                     _ => panic!("{name}.{key}: the dialog draws no {kind} field"),
                 };
                 for k in p.as_object().unwrap().keys() {
@@ -895,5 +974,81 @@ mod tests {
         let mut p = holes();
         p["points"] = json!([]);
         assert_eq!(run("drill", p).unwrap_err().field, "params");
+    }
+
+    /// A host with one granted folder, recording what is written to it.
+    #[derive(Default)]
+    struct Folder {
+        written: Vec<(String, String, String)>,
+    }
+
+    impl Host for Folder {
+        fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+            Err(EntryError::host(command, "no design in this test"))
+        }
+
+        fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+            self.written.push((grant.into(), path.into(), String::from_utf8(data.to_vec()).unwrap()));
+            Ok(())
+        }
+    }
+
+    fn pocket_params(file: Value) -> String {
+        let mut p = json!({"length": 40, "width": 30, "depth": 4, "stepdown": 2, "tool_diameter": 6});
+        p["file"] = file;
+        p.to_string()
+    }
+
+    #[test]
+    fn a_file_name_writes_the_shown_program_to_the_granted_folder() {
+        let mut folder = Folder::default();
+        let shown: Value = serde_json::from_str(&execute_with(&mut folder, "rect-pocket", &pocket_params(json!("Deckel 2"))).unwrap()).unwrap();
+        assert_eq!(shown["file"], "Deckel 2.ngc", "a name without an ending gets .ngc");
+        let [(grant, path, text)] = &folder.written[..] else { panic!("one file, got {:?}", folder.written) };
+        assert_eq!((grant.as_str(), path.as_str()), ("ngc", "Deckel 2.ngc"));
+        let lines: Vec<&str> = shown["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+        assert_eq!(text.lines().collect::<Vec<_>>(), lines, "the file holds exactly the program the dialog shows");
+        assert!(text.ends_with('\n') && text.contains("M30"));
+
+        execute_with(&mut folder, "rect-pocket", &pocket_params(json!("teil.TAP"))).unwrap();
+        assert_eq!(folder.written[1].1, "teil.TAP", "a program ending is kept as typed");
+    }
+
+    #[test]
+    fn no_file_name_writes_nothing() {
+        let mut folder = Folder::default();
+        for file in [Value::Null, json!(""), json!("   ")] {
+            let shown: Value = serde_json::from_str(&execute_with(&mut folder, "rect-pocket", &pocket_params(file)).unwrap()).unwrap();
+            assert!(shown.get("file").is_none());
+        }
+        assert!(folder.written.is_empty());
+    }
+
+    #[test]
+    fn a_file_name_must_be_one_plain_program_name() {
+        for bad in [
+            json!("../x.ngc"),
+            json!("sub/x.ngc"),
+            json!("c:x.ngc"),
+            json!(".ngc"),
+            json!("x.exe"),
+            json!("NUL.ngc"),
+            json!("aux"),
+            json!(3),
+            json!("x".repeat(97)),
+        ] {
+            let mut folder = Folder::default();
+            let e = execute_with(&mut folder, "rect-pocket", &pocket_params(bad.clone())).unwrap_err();
+            assert_eq!((e.field.as_str(), e.command.as_deref()), ("file", None), "{bad}: {}", e.reason);
+            assert!(folder.written.is_empty(), "{bad}");
+        }
+        let e = execute_with(&mut Folder::default(), "about", &json!({"file": "about.ngc"}).to_string()).unwrap_err();
+        assert_eq!(e.field, "file");
+    }
+
+    #[test]
+    fn a_host_without_the_folder_fails_the_entry_as_a_file_write() {
+        let e = execute("rect-pocket", &pocket_params(json!("teil.ngc"))).unwrap_err();
+        assert_eq!(e.command.as_deref(), Some("files.write-file"));
     }
 }
