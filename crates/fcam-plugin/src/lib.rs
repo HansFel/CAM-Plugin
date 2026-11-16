@@ -9,6 +9,7 @@
 
 mod face;
 mod model;
+mod slot;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,
@@ -25,7 +26,7 @@ use solidcore_record::{Loop2, Region2, Vec2};
 /// take a `kind` of `contour` or `pocket`. The functions the others build on leave the manifest
 /// but stay callable: `contour`, `pocket` and `drill` (polygons and points), and the old
 /// one-per-operation names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour`.
-pub const ENTRIES: &[&str] = &["about", "rect", "hole-pattern", "model-holes", "model-face", "sketch"];
+pub const ENTRIES: &[&str] = &["about", "rect", "hole-pattern", "model-holes", "model-face", "sketch", "sketch-slot"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -169,6 +170,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         "sketch" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, None)?,
         "sketch-pocket" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Pocket))?,
         "sketch-contour" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Contour))?,
+        "sketch-slot" => slot::sketch_slot(host, flat_input(params, slot::SLOT_KEYS)?)?,
         other => {
             return Err(refuse(
                 "entry",
