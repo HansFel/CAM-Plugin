@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 
 use crate::{EntryError, Host, execute_with};
 
+use super::{HolesInput, holes_plan};
+
 struct Recorded {
     replies: BTreeMap<String, Value>,
     calls: Vec<(String, Value)>,
@@ -184,6 +186,14 @@ fn a_host_failure_names_its_command() {
     // Without a design (the plain `execute`), a model entry says so.
     let e = crate::execute("model-holes", &json!({"body": "Body1"}).to_string()).unwrap_err();
     assert_eq!(e.command.as_deref(), Some("model.faces"));
+}
+
+#[test]
+fn the_plan_posts_the_same_as_the_holes_entry() {
+    let params = json!({"body": "Body1", "diameter": 6, "canned_cycles": true});
+    let input: HolesInput = serde_json::from_value(params.clone()).unwrap();
+    let posted = crate::post_planned(holes_plan(&mut plate(), input).unwrap()).unwrap();
+    assert_eq!(posted, run(&mut plate(), "model-holes", params).unwrap());
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use super::{EntryError, Flat, Host, Kind, as_lines, contour_entry, input, linuxcnc, one, pocket_entry, post_program, refuse};
+use super::{EntryError, Flat, Host, Kind, Planned, as_lines, contour_entry, input, linuxcnc, one, pocket_entry, post_planned, refuse};
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -162,6 +162,29 @@ pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) 
     (found, skipped)
 }
 
+/// The keys `model-holes` takes: its own fields and the tool, feed, post and work-zero fields it
+/// parses itself (it does not use [`Flat`]). Claude wires this into `entry_keys`; until then it is
+/// unused outside the tests.
+#[allow(dead_code)]
+pub(crate) const HOLES_KEYS: &[&str] = &[
+    "body",
+    "diameter",
+    "breakthrough",
+    "peck",
+    "dwell",
+    "canned_cycles",
+    "tool_number",
+    "tool_diameter",
+    "flute_length",
+    "feed",
+    "spindle_rpm",
+    "coolant",
+    "post",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+];
+
 /// `model-holes`: drill every hole of one size in a body, found in the model.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,7 +249,13 @@ fn mm(v: f64) -> String {
     format!("{r}")
 }
 
+/// `model-holes`: drill every hole of one size in a body, found in the model.
 pub(crate) fn holes(host: &mut dyn Host, input: HolesInput) -> Result<Value, EntryError> {
+    post_planned(holes_plan(host, input)?)
+}
+
+/// [`holes`] before posting: the program and the entry's own result fields.
+pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
@@ -302,17 +331,20 @@ pub(crate) fn holes(host: &mut dyn Host, input: HolesInput) -> Result<Value, Ent
         operations.push(Operation { name, tool: tool.clone(), spindle_rpm: rpm, coolant: input.coolant, path });
     }
     let program = Program { name: format!("{} holes D{}", input.body, mm(diameter)), operations, work_offset: None };
-    let mut result = as_lines(post_program(program, &input.post, Some(input.canned_cycles))?);
-    result["holes"] = chosen
-        .iter()
-        .map(|b| {
-            json!({"face": b.face, "x": b.x - zero[0], "y": b.y - zero[1], "diameter": b.diameter,
-                   "top": b.top - zero[2], "bottom": work_bottom(b), "through": b.through})
-        })
-        .collect();
-    result["skipped"] = json!(skipped);
-    result["flute_length"] = json!(flute_length);
-    Ok(result)
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "holes".into(),
+        chosen
+            .iter()
+            .map(|b| {
+                json!({"face": b.face, "x": b.x - zero[0], "y": b.y - zero[1], "diameter": b.diameter,
+                       "top": b.top - zero[2], "bottom": work_bottom(b), "through": b.through})
+            })
+            .collect(),
+    );
+    extra.insert("skipped".into(), json!(skipped));
+    extra.insert("flute_length".into(), json!(flute_length));
+    Ok(Planned { program, post: input.post, canned_cycles: Some(input.canned_cycles), extra })
 }
 
 /// The hole sizes and how many holes each has, smallest first.
