@@ -8,6 +8,7 @@
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
 
 mod bore;
+mod edge;
 mod face;
 mod model;
 mod slot;

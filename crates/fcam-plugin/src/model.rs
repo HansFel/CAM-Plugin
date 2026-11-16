@@ -540,7 +540,7 @@ fn closed_loop(ids: &[String], curves: &BTreeMap<&str, &Value>, frame: &Frame, o
 }
 
 /// The chosen profiles of a sketch as regions in work XY, and the height of its plane.
-fn sketch_regions(host: &mut dyn Host, input: &SketchInput) -> Result<(Vec<Region2>, Vec<usize>, f64), EntryError> {
+pub(crate) fn sketch_regions(host: &mut dyn Host, input: &SketchInput) -> Result<(Vec<Region2>, Vec<usize>, f64), EntryError> {
     let reply: SketchReply = host_reply("sketch.inspect", host.run("sketch.inspect", json!({"sketch": input.sketch}))?)?;
     if reply.status.as_deref().is_some_and(|s| s != "solved") {
         return Err(refuse("sketch", format!("`{}` is not solved; solve it first", input.sketch)));

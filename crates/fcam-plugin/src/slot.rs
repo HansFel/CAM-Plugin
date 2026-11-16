@@ -118,69 +118,10 @@ pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value
     };
 
     // The sketch, solved and lying flat (parallel to XY), as in `sketch_regions`.
-    let reply: SketchReply = host_reply("sketch.inspect", host.run("sketch.inspect", json!({"sketch": input.sketch}))?)?;
-    if reply.status.as_deref().is_some_and(|s| s != "solved") {
-        return Err(refuse("sketch", format!("`{}` is not solved; solve it first", input.sketch)));
-    }
-    let p = &reply.plane;
-    let normal = [
-        p.x_dir[1] * p.y_dir[2] - p.x_dir[2] * p.y_dir[1],
-        p.x_dir[2] * p.y_dir[0] - p.x_dir[0] * p.y_dir[2],
-        p.x_dir[0] * p.y_dir[1] - p.x_dir[1] * p.y_dir[0],
-    ];
-    if !normal.iter().chain(&p.origin).all(|v| v.is_finite()) || normal[2].abs() < 1.0 - AXIS_TOL {
-        return Err(refuse("sketch", format!("`{}` does not lie flat (parallel to XY); FCam cuts along Z", input.sketch)));
-    }
-    let frame = Frame { origin: p.origin, x: p.x_dir, y: p.y_dir, hand: normal[2].signum(), zero: [input.zero_x, input.zero_y] };
-    let curves: BTreeMap<&str, &Value> = reply.curves.iter().filter_map(|c| Some((c.get("id")?.as_str()?, c))).collect();
-
-    // The chosen curves: the ids given, or every non-construction line, arc and circle.
-    let chosen: Vec<String> = match input.curves.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        None => reply
-            .curves
-            .iter()
-            .filter(|c| {
-                !c.get("construction").and_then(Value::as_bool).unwrap_or(false)
-                    && matches!(c.get("type").and_then(Value::as_str), Some("line") | Some("arc") | Some("circle"))
-            })
-            .filter_map(|c| c.get("id")?.as_str().map(str::to_owned))
-            .collect(),
-        Some(list) => {
-            let mut ids = Vec::new();
-            for part in list.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
-                if !curves.contains_key(part) {
-                    return Err(refuse("curves", format!("`{}` has no curve `{part}`", input.sketch)));
-                }
-                if !ids.iter().any(|id: &String| id == part) {
-                    ids.push(part.to_owned());
-                }
-            }
-            ids
-        }
-    };
-    if chosen.is_empty() {
-        return Err(refuse("curves", format!("`{}` has no line, arc or circle to slot along", input.sketch)));
-    }
-    if chosen.len() > MAX_CURVES {
-        return Err(refuse("curves", format!("a slot runs along at most {MAX_CURVES} curves, there are {}", chosen.len())));
-    }
-
-    // Each chosen curve as one segment in work XY.
-    let mut rest: Vec<(String, Seg2)> = Vec::with_capacity(chosen.len());
-    for id in &chosen {
-        let curve = curves.get(id.as_str()).ok_or_else(|| refuse("curves", format!("`{}` has no curve `{id}`", input.sketch)))?;
-        let kind = curve.get("type").and_then(Value::as_str).unwrap_or("?");
-        if !matches!(kind, "line" | "arc" | "circle") {
-            return Err(refuse("curves", format!("curve `{id}` is a {kind}; a slot runs along lines, arcs and circles only")));
-        }
-        rest.push((id.clone(), frame.seg(segment(curve, id)?)));
-    }
-
-    // Chain the curves end to end into paths.
-    let (paths, used) = chain(rest)?;
+    let (reply, frame, plane_z) = inspect_sketch(host, &input.sketch, zero)?;
+    let (paths, used) = sketch_paths(&reply, &frame, &input.sketch, input.curves.as_deref())?;
 
     // Heights: the cut runs from `top` down to `top - depth`; the tool travels above every body.
-    let plane_z = p.origin[2] - input.zero_z;
     let top = input.flat.top.unwrap_or(plane_z);
     let bottom = top - input.flat.depth;
     let highest = highest_point(host)? - input.zero_z;
@@ -207,10 +148,83 @@ pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value
     Ok(result)
 }
 
+/// Runs `sketch.inspect` for `sketch` and checks the reply solved and its plane flat (±Z).
+/// Returns the reply, the frame from the sketch's plane to work XY, and the plane's height in
+/// work Z. Shared with `edge.rs`.
+pub(crate) fn inspect_sketch(host: &mut dyn Host, sketch: &str, zero: [f64; 3]) -> Result<(SketchReply, Frame, f64), EntryError> {
+    let reply: SketchReply = host_reply("sketch.inspect", host.run("sketch.inspect", json!({"sketch": sketch}))?)?;
+    if reply.status.as_deref().is_some_and(|s| s != "solved") {
+        return Err(refuse("sketch", format!("`{sketch}` is not solved; solve it first")));
+    }
+    let p = &reply.plane;
+    let normal = [
+        p.x_dir[1] * p.y_dir[2] - p.x_dir[2] * p.y_dir[1],
+        p.x_dir[2] * p.y_dir[0] - p.x_dir[0] * p.y_dir[2],
+        p.x_dir[0] * p.y_dir[1] - p.x_dir[1] * p.y_dir[0],
+    ];
+    if !normal.iter().chain(&p.origin).all(|v| v.is_finite()) || normal[2].abs() < 1.0 - AXIS_TOL {
+        return Err(refuse("sketch", format!("`{sketch}` does not lie flat (parallel to XY); FCam cuts along Z")));
+    }
+    let frame = Frame { origin: p.origin, x: p.x_dir, y: p.y_dir, hand: normal[2].signum(), zero: [zero[0], zero[1]] };
+    let plane_z = p.origin[2] - zero[2];
+    Ok((reply, frame, plane_z))
+}
+
+/// The chosen curves of `reply` — the ids listed in `curves` (`"c1, c4"`), or every
+/// non-construction line, arc and circle when it is empty — chained end to end into open paths
+/// in work XY, with the ids used, in order. Shared with `edge.rs`.
+pub(crate) fn sketch_paths(
+    reply: &SketchReply,
+    frame: &Frame,
+    sketch: &str,
+    curves: Option<&str>,
+) -> Result<(Vec<OpenPath>, Vec<String>), EntryError> {
+    let by_id: BTreeMap<&str, &Value> = reply.curves.iter().filter_map(|c| Some((c.get("id")?.as_str()?, c))).collect();
+    let chosen: Vec<String> = match curves.map(str::trim).filter(|s| !s.is_empty()) {
+        None => reply
+            .curves
+            .iter()
+            .filter(|c| {
+                !c.get("construction").and_then(Value::as_bool).unwrap_or(false)
+                    && matches!(c.get("type").and_then(Value::as_str), Some("line") | Some("arc") | Some("circle"))
+            })
+            .filter_map(|c| c.get("id")?.as_str().map(str::to_owned))
+            .collect(),
+        Some(list) => {
+            let mut ids = Vec::new();
+            for part in list.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
+                if !by_id.contains_key(part) {
+                    return Err(refuse("curves", format!("`{sketch}` has no curve `{part}`")));
+                }
+                if !ids.iter().any(|id: &String| id == part) {
+                    ids.push(part.to_owned());
+                }
+            }
+            ids
+        }
+    };
+    if chosen.is_empty() {
+        return Err(refuse("curves", format!("`{sketch}` has no line, arc or circle to run along")));
+    }
+    if chosen.len() > MAX_CURVES {
+        return Err(refuse("curves", format!("at most {MAX_CURVES} curves, there are {}", chosen.len())));
+    }
+    let mut rest: Vec<(String, Seg2)> = Vec::with_capacity(chosen.len());
+    for id in &chosen {
+        let curve = by_id.get(id.as_str()).ok_or_else(|| refuse("curves", format!("`{sketch}` has no curve `{id}`")))?;
+        let kind = curve.get("type").and_then(Value::as_str).unwrap_or("?");
+        if !matches!(kind, "line" | "arc" | "circle") {
+            return Err(refuse("curves", format!("curve `{id}` is a {kind}; FCam runs along lines, arcs and circles only")));
+        }
+        rest.push((id.clone(), frame.seg(segment(curve, id)?)));
+    }
+    chain(rest)
+}
+
 /// Chains `rest` end to end into open paths: curves that touch only at their ends form one
 /// path, curves that don't touch form separate paths. A chain may close into a loop. Three
 /// curves meeting at one point are a branch, which FCam cannot chain, and refused.
-fn chain(mut rest: Vec<(String, Seg2)>) -> Result<(Vec<OpenPath>, Vec<String>), EntryError> {
+pub(crate) fn chain(mut rest: Vec<(String, Seg2)>) -> Result<(Vec<OpenPath>, Vec<String>), EntryError> {
     let mut paths = Vec::new();
     let mut used = Vec::new();
     while !rest.is_empty() {
@@ -289,7 +303,7 @@ fn wrap(a: f64) -> f64 {
 }
 
 /// A number rounded to µm, for messages.
-fn mm(v: f64) -> String {
+pub(crate) fn mm(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     format!("{r}")
 }
