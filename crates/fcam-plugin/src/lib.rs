@@ -7,6 +7,7 @@
 //! Most entries read only their parameters. The `model-*` and `sketch` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
 
+mod edge;
 mod face;
 mod model;
 mod slot;
