@@ -41,37 +41,37 @@ pub(crate) fn host_reply<T: serde::de::DeserializeOwned>(command: &str, value: V
 // Holes
 
 #[derive(Deserialize)]
-struct FaceList {
-    faces: Vec<Face>,
+pub(crate) struct FaceList {
+    pub(crate) faces: Vec<Face>,
 }
 
 #[derive(Deserialize)]
-struct Face {
+pub(crate) struct Face {
     #[serde(default)]
-    name: Option<String>,
+    pub(crate) name: Option<String>,
     #[serde(default)]
-    plane_normal: Option<[f64; 3]>,
+    pub(crate) plane_normal: Option<[f64; 3]>,
     #[serde(default)]
-    cylinder: Option<Cylinder>,
+    pub(crate) cylinder: Option<Cylinder>,
 }
 
 #[derive(Deserialize)]
-struct Cylinder {
-    origin: [f64; 3],
-    axis: [f64; 3],
-    radius: f64,
+pub(crate) struct Cylinder {
+    pub(crate) origin: [f64; 3],
+    pub(crate) axis: [f64; 3],
+    pub(crate) radius: f64,
 }
 
 #[derive(Deserialize)]
-struct EdgeList {
-    edges: Vec<Edge>,
+pub(crate) struct EdgeList {
+    pub(crate) edges: Vec<Edge>,
 }
 
 #[derive(Deserialize)]
-struct Edge {
+pub(crate) struct Edge {
     #[serde(default)]
-    name: Option<String>,
-    mid: [f64; 3],
+    pub(crate) name: Option<String>,
+    pub(crate) mid: [f64; 3],
 }
 
 #[derive(Deserialize)]
@@ -94,20 +94,20 @@ struct BBox {
 
 /// One hole found in the model, in model coordinates.
 #[derive(Clone, Debug, PartialEq)]
-struct Bore {
-    face: String,
-    x: f64,
-    y: f64,
-    diameter: f64,
+pub(crate) struct Bore {
+    pub(crate) face: String,
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+    pub(crate) diameter: f64,
     /// Where it opens at the top, and where its wall ends at the bottom (mm).
-    top: f64,
-    bottom: f64,
+    pub(crate) top: f64,
+    pub(crate) bottom: f64,
     /// It comes out of the body at the bottom.
-    through: bool,
+    pub(crate) through: bool,
 }
 
 /// The holes of a body the tool (along Z, from above) can drill, and why the others can't be.
-fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) {
+pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) {
     let by_name: BTreeMap<&str, &Face> = faces.iter().filter_map(|f| Some((f.name.as_deref()?, f))).collect();
     let normal_z = |name: &str| by_name.get(name).and_then(|f| f.plane_normal).map(|n| n[2]);
     let (mut found, mut skipped) = (Vec::new(), Vec::new());
