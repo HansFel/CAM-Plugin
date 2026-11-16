@@ -14,13 +14,13 @@
 //! clamp cannot be hit between paths. Work coordinates are model coordinates less the work
 //! zero (`zero_x`, `zero_y`, `zero_z`); the tool axis is Z.
 
-use fcam_core::{ContourParams, Cut, Feeds, Heights, Operation, Program, Side, SlotParams, Tool, ToolKind, contour, slot, verify};
+use fcam_core::{ContourParams, Cut, Feeds, Heights, Side, SlotParams, Tool, ToolKind, contour, slot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::model::{SketchInput, highest_point, sketch_regions};
 use super::slot::{inspect_sketch, mm, sketch_paths};
-use super::{EntryError, Flat, Host, TOLERANCE, as_lines, post_program, refuse};
+use super::{EntryError, Flat, Host, Job, Planned, TOLERANCE, plan_one, post_planned, refuse};
 
 /// Above the highest point of the design, the height the tool travels at (mm).
 const CLEARANCE_GAP: f64 = 10.0;
@@ -96,9 +96,15 @@ pub(crate) struct EdgeInput {
 /// `sketch-edge`: chamfer the chosen closed profiles of the sketch, or engrave along its
 /// curves, by `kind` (by default a chamfer). The grouped entry ignores the other kind's fields.
 pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value, EntryError> {
+    post_planned(sketch_edge_plan(host, input)?)
+}
+
+/// [`sketch_edge`] before posting.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sketch_edge_plan(host: &mut dyn Host, input: EdgeInput) -> Result<Planned, EntryError> {
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
-        EdgeKind::Chamfer => chamfer(host, &input),
-        EdgeKind::Engrave => engrave(host, &input),
+        EdgeKind::Chamfer => chamfer_plan(host, &input),
+        EdgeKind::Engrave => engrave_plan(host, &input),
     }
 }
 
@@ -179,7 +185,7 @@ fn cut_heights(host: &mut dyn Host, top: f64, bottom: f64, zero_z: f64) -> Resul
 
 /// `chamfer`: a chamfer `width` wide on the top face around the chosen profiles, cut in one pass
 /// by the cone cutter, whose tip runs `width / tan(half angle) + tip_offset` below the top.
-fn chamfer(host: &mut dyn Host, input: &EdgeInput) -> Result<Value, EntryError> {
+fn chamfer_plan(host: &mut dyn Host, input: &EdgeInput) -> Result<Planned, EntryError> {
     let (tool, feed, rpm) = common(input, EdgeKind::Chamfer)?;
     let width = match input.width {
         None => return Err(refuse("width", "a chamfer needs its width on the top face (mm)")),
@@ -234,19 +240,17 @@ fn chamfer(host: &mut dyn Host, input: &EdgeInput) -> Result<Value, EntryError> 
     let contact_tool = Tool::new(input.flat.tool_number, ToolKind::FlatEndmill, 2.0 * contact, tool.flute_length);
     let params = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0 };
     let path = contour(&regions, &contact_tool, &params, &cut)?;
-    verify(&path, &heights)?;
     let name = format!("{} chamfer", input.sketch);
-    let operation = Operation { name: name.clone(), tool, spindle_rpm: rpm, coolant: input.flat.coolant, path };
-    let program = Program { name, operations: vec![operation], work_offset: None };
-    let mut result = as_lines(post_program(program, &input.flat.post, None)?);
-    result["profiles"] = json!(used);
-    result["depth"] = json!(depth);
-    Ok(result)
+    let job = Job { name, tool, spindle_rpm: rpm, coolant: input.flat.coolant, post: &input.flat.post, canned_cycles: None, work_offset: None };
+    let mut planned = plan_one(job, path, &heights)?;
+    planned.extra.insert("profiles".into(), json!(used));
+    planned.extra.insert("depth".into(), json!(depth));
+    Ok(planned)
 }
 
 /// `engrave`: the engraving cutter's tip on the chosen curves at `top - depth`: one pass of a
 /// slot as wide as the tool, as the fork's engrave does.
-fn engrave(host: &mut dyn Host, input: &EdgeInput) -> Result<Value, EntryError> {
+fn engrave_plan(host: &mut dyn Host, input: &EdgeInput) -> Result<Planned, EntryError> {
     let (tool, feed, rpm) = common(input, EdgeKind::Engrave)?;
     let depth = input.flat.depth;
     if !(depth.is_finite() && depth > 0.0) {
@@ -274,14 +278,12 @@ fn engrave(host: &mut dyn Host, input: &EdgeInput) -> Result<Value, EntryError> 
     let cut = Cut { heights, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown: depth };
     let params = SlotParams { width: None, stepover: tool.diameter, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0 };
     let path = slot(&paths, &tool, &params, &cut)?;
-    verify(&path, &heights)?;
     let name = format!("{} engrave", input.sketch);
-    let operation = Operation { name: name.clone(), tool, spindle_rpm: rpm, coolant: input.flat.coolant, path };
-    let program = Program { name, operations: vec![operation], work_offset: None };
-    let mut result = as_lines(post_program(program, &input.flat.post, None)?);
-    result["paths"] = json!(paths.len());
-    result["curves"] = json!(used);
-    Ok(result)
+    let job = Job { name, tool, spindle_rpm: rpm, coolant: input.flat.coolant, post: &input.flat.post, canned_cycles: None, work_offset: None };
+    let mut planned = plan_one(job, path, &heights)?;
+    planned.extra.insert("paths".into(), json!(paths.len()));
+    planned.extra.insert("curves".into(), json!(used));
+    Ok(planned)
 }
 
 #[cfg(test)]

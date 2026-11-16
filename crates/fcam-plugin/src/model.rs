@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use super::{EntryError, Flat, Host, Kind, Planned, as_lines, contour_entry, input, linuxcnc, one, pocket_entry, post_planned, refuse};
+use super::{EntryError, Flat, Host, Kind, Planned, contour_plan, input, linuxcnc, one, pocket_plan, post_planned, refuse};
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -632,13 +632,19 @@ fn sketch_input(host: &mut dyn Host, input: &SketchInput) -> Result<(serde_json:
 /// wins over `kind`, and that entry keeps refusing the other kind's field. The grouped entry
 /// ignores it, because the dialog sends the defaults of both kinds.
 pub(crate) fn sketch(host: &mut dyn Host, input: SketchInput, fixed: Option<Kind>) -> Result<Value, EntryError> {
+    post_planned(sketch_plan(host, input, fixed)?)
+}
+
+/// [`sketch`] before posting.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sketch_plan(host: &mut dyn Host, input: SketchInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
     match fixed.or(input.kind).unwrap_or(Kind::Contour) {
-        Kind::Contour => sketch_contour(host, input, fixed.is_some()),
-        Kind::Pocket => sketch_pocket(host, input, fixed.is_some()),
+        Kind::Contour => sketch_contour_plan(host, input, fixed.is_some()),
+        Kind::Pocket => sketch_pocket_plan(host, input, fixed.is_some()),
     }
 }
 
-fn sketch_pocket(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Value, EntryError> {
+fn sketch_pocket_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
@@ -647,21 +653,21 @@ fn sketch_pocket(host: &mut dyn Host, input: SketchInput, strict: bool) -> Resul
         map.insert("stepover".into(), json!(stepover));
     }
     map.insert("name".into(), json!(format!("{} pocket", input.sketch)));
-    let mut result = as_lines(pocket_entry(self::input(Value::Object(map))?)?);
-    result["profiles"] = json!(used);
-    Ok(result)
+    let mut planned = pocket_plan(self::input(Value::Object(map))?)?;
+    planned.extra.insert("profiles".into(), json!(used));
+    Ok(planned)
 }
 
-fn sketch_contour(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Value, EntryError> {
+fn sketch_contour_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
     let (mut map, used) = sketch_input(host, &input)?;
     map.insert("side".into(), json!(input.side.unwrap_or(Side::Outside)));
     map.insert("name".into(), json!(format!("{} contour", input.sketch)));
-    let mut result = as_lines(contour_entry(self::input(Value::Object(map))?)?);
-    result["profiles"] = json!(used);
-    Ok(result)
+    let mut planned = contour_plan(self::input(Value::Object(map))?)?;
+    planned.extra.insert("profiles".into(), json!(used));
+    Ok(planned)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{EntryError, Host};
 
-use super::{EDGE_KEYS, EdgeInput, sketch_edge};
+use super::{EDGE_KEYS, EdgeInput, sketch_edge, sketch_edge_plan};
 
 struct Recorded {
     replies: BTreeMap<String, Value>,
@@ -214,6 +214,21 @@ fn the_grouped_entry_ignores_the_other_kinds_fields() {
     )
     .unwrap();
     assert_eq!(out["paths"], 1);
+}
+
+#[test]
+fn the_plan_posts_to_the_same_result_as_the_entry() {
+    let cases: Vec<(fn() -> Recorded, Value)> = vec![
+        (rect, json!({"sketch": "S", "depth": 1, "tool_diameter": 12, "tip_angle": 90, "tip_diameter": 2, "width": 1})),
+        (one_line, json!({"sketch": "S", "kind": "engrave", "depth": 0.3, "tool_diameter": 3})),
+    ];
+    for (make_host, params) in cases {
+        let entry = run(&mut make_host(), params.clone()).unwrap();
+        let input: EdgeInput = crate::flat_input(params, EDGE_KEYS).unwrap();
+        let planned = sketch_edge_plan(&mut make_host(), input).unwrap();
+        let posted = crate::post_planned(planned).unwrap();
+        assert_eq!(serde_json::to_string(&posted).unwrap(), serde_json::to_string(&entry).unwrap());
+    }
 }
 
 #[test]

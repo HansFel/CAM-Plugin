@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use fcam_core::{Cut, Feeds, Heights, OpenPath, Operation, Program, SlotParams, Tool, ToolKind, slot, verify};
+use fcam_core::{Cut, Feeds, Heights, OpenPath, SlotParams, Tool, ToolKind, slot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2};
 
 use super::model::{Frame, SketchReply, ends, highest_point, host_reply, near, reversed, segment};
-use super::{EntryError, Flat, Host, TOLERANCE, as_lines, post_program, refuse};
+use super::{EntryError, Flat, Host, Job, Planned, TOLERANCE, plan_one, post_planned, refuse};
 
 /// A unit vector counts as ±Z when its Z component is within this of 1.
 const AXIS_TOL: f64 = 1e-6;
@@ -63,6 +63,12 @@ pub(crate) struct SlotInput {
 /// `sketch-slot`: mill a slot along the chosen curves of the sketch, from `top` down to
 /// `top - depth`.
 pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value, EntryError> {
+    post_planned(sketch_slot_plan(host, input)?)
+}
+
+/// [`sketch_slot`] before posting.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
@@ -138,14 +144,12 @@ pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value
         ramp_angle: input.ramp_angle.to_radians(),
     };
     let path = slot(&paths, &tool, &params, &cut)?;
-    verify(&path, &heights)?;
     let name = format!("{} slot", input.sketch);
-    let operation = Operation { name: name.clone(), tool, spindle_rpm: rpm, coolant: input.flat.coolant, path };
-    let program = Program { name, operations: vec![operation], work_offset: None };
-    let mut result = as_lines(post_program(program, &input.flat.post, None)?);
-    result["paths"] = json!(paths.len());
-    result["curves"] = json!(used);
-    Ok(result)
+    let job = Job { name, tool, spindle_rpm: rpm, coolant: input.flat.coolant, post: &input.flat.post, canned_cycles: None, work_offset: None };
+    let mut planned = plan_one(job, path, &heights)?;
+    planned.extra.insert("paths".into(), json!(paths.len()));
+    planned.extra.insert("curves".into(), json!(used));
+    Ok(planned)
 }
 
 /// Runs `sketch.inspect` for `sketch` and checks the reply solved and its plane flat (±Z).
