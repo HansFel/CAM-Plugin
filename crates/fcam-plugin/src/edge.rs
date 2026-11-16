@@ -100,7 +100,6 @@ pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value
 }
 
 /// [`sketch_edge`] before posting.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sketch_edge_plan(host: &mut dyn Host, input: EdgeInput) -> Result<Planned, EntryError> {
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
         EdgeKind::Chamfer => chamfer_plan(host, &input),

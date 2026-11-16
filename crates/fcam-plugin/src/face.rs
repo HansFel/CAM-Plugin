@@ -52,7 +52,6 @@ fn body_bbox(host: &mut dyn Host, name: &str) -> Result<BBox, EntryError> {
 /// The keys `model-face` takes: its own fields and the tool, feed, post and work-zero fields it
 /// parses itself (it does not use [`super::Flat`]). Claude wires this into `entry_keys`; until
 /// then it is unused outside the tests.
-#[allow(dead_code)]
 pub(crate) const FACE_KEYS: &[&str] = &[
     "body",
     "stock_top",

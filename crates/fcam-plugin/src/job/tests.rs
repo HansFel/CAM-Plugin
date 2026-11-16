@@ -256,3 +256,20 @@ fn a_job_name_is_one_plain_name() {
         assert_eq!(e.field, "job", "{bad}");
     }
 }
+
+#[test]
+fn a_material_fills_only_the_empty_cutting_data() {
+    let mut folder = platte();
+    // Ø6 two-flute end mill in aluminium: vc 250 m/min, fz 0.06 mm (cutting.rs tests):
+    // rpm = 250 000 / (π · 6) = 13 262.9, feed = 13 262.9 · 2 · 0.06 = 1 591.5.
+    let tool = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "material": "aluminium"});
+    run(&mut folder, "tool", tool.clone()).unwrap();
+    let t3 = &folder.job("Platte")["tools"][2];
+    assert_eq!((t3["feed"].as_f64(), t3["spindle_rpm"].as_f64()), (Some(1592.0), Some(13263.0)), "{t3}");
+    // A feed given by hand stays; only the speed is filled.
+    run(&mut folder, "tool", with(tool.clone(), json!({"feed": 500}))).unwrap();
+    let t3 = &folder.job("Platte")["tools"][2];
+    assert_eq!((t3["feed"].as_f64(), t3["spindle_rpm"].as_f64()), (Some(500.0), Some(13263.0)), "{t3}");
+    let e = run(&mut folder, "tool", with(tool, json!({"material": "titanium"}))).unwrap_err();
+    assert_eq!(e.field, "material");
+}

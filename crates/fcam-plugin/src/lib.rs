@@ -8,6 +8,7 @@
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
 
 mod bore;
+mod cutting;
 mod edge;
 mod face;
 mod job;
@@ -218,6 +219,8 @@ pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
     let own: &[&str] = match entry {
         "rect" => RECT_KEYS,
         "hole-pattern" => PATTERN_KEYS,
+        "model-holes" => model::HOLES_KEYS,
+        "model-face" => face::FACE_KEYS,
         "model-bore" => bore::BORE_KEYS,
         "sketch" => model::SKETCH_KEYS,
         "sketch-slot" => slot::SLOT_KEYS,
@@ -229,12 +232,17 @@ pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
 
 /// Plans one operation entry with its filled fields, for the dialog and for the job's post.
 pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::Map<String, Value>) -> Result<Planned, EntryError> {
-    let _ = &host;
     let params = Value::Object(fields);
     match entry {
         "rect" => rect_plan(flat_input(params, RECT_KEYS)?, None),
         "hole-pattern" => hole_pattern_plan(flat_input(params, PATTERN_KEYS)?),
-        other => Err(refuse("job", format!("`{other}` kann noch nicht in einen Job; das kommt mit FCam 0.6"))),
+        "model-holes" => model::holes_plan(host, input(params)?),
+        "model-bore" => bore::model_bore_plan(host, flat_input(params, bore::BORE_KEYS)?),
+        "model-face" => face::face_plan(host, input(params)?),
+        "sketch" => model::sketch_plan(host, flat_input(params, model::SKETCH_KEYS)?, None),
+        "sketch-slot" => slot::sketch_slot_plan(host, flat_input(params, slot::SLOT_KEYS)?),
+        "sketch-edge" => edge::sketch_edge_plan(host, flat_input(params, edge::EDGE_KEYS)?),
+        other => Err(refuse("job", format!("`{other}` plant keine Bearbeitung für einen Job"))),
     }
 }
 

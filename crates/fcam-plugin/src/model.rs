@@ -165,7 +165,6 @@ pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) 
 /// The keys `model-holes` takes: its own fields and the tool, feed, post and work-zero fields it
 /// parses itself (it does not use [`Flat`]). Claude wires this into `entry_keys`; until then it is
 /// unused outside the tests.
-#[allow(dead_code)]
 pub(crate) const HOLES_KEYS: &[&str] = &[
     "body",
     "diameter",
@@ -636,7 +635,6 @@ pub(crate) fn sketch(host: &mut dyn Host, input: SketchInput, fixed: Option<Kind
 }
 
 /// [`sketch`] before posting.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sketch_plan(host: &mut dyn Host, input: SketchInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
     match fixed.or(input.kind).unwrap_or(Kind::Contour) {
         Kind::Contour => sketch_contour_plan(host, input, fixed.is_some()),

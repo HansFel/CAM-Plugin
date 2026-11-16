@@ -67,7 +67,6 @@ pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value
 }
 
 /// [`sketch_slot`] before posting.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {

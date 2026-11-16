@@ -300,6 +300,8 @@ pub(crate) struct ToolEntryInput {
     flutes: Option<u32>,
     feed: Option<f64>,
     spindle_rpm: Option<f64>,
+    /// Fills an empty feed and spindle speed with starting values for this material.
+    material: Option<String>,
     #[serde(default)]
     remove: bool,
 }
@@ -338,6 +340,13 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
         }
         tool.feed = input.feed;
         tool.spindle_rpm = input.spindle_rpm;
+        if let Some(material) = input.material.as_deref().filter(|m| !m.is_empty())
+            && (tool.feed.is_none() || tool.spindle_rpm.is_none())
+        {
+            let (feed, rpm) = crate::cutting::starting_speeds(&tool, material, None)?;
+            tool.feed = tool.feed.or(Some(feed));
+            tool.spindle_rpm = tool.spindle_rpm.or(Some(rpm));
+        }
         for (field, value) in [("feed", tool.feed), ("spindle_rpm", tool.spindle_rpm)] {
             if let Some(v) = value
                 && !(v.is_finite() && v > 0.0)

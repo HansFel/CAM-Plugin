@@ -10,7 +10,6 @@ use super::{EntryError, refuse};
 /// Starting feed (mm/min) and spindle speed (1/min) for `tool` in `material`, capped at
 /// `max_rpm`. Refuses with field `material` for an unknown material (listing the known ones),
 /// and with `tool_kind` for a kind without cutting data.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn starting_speeds(tool: &Tool, material: &str, max_rpm: Option<f64>) -> Result<(f64, f64), EntryError> {
     if !valid_material(material) || !MATERIALS.contains(&material) {
         return Err(refuse("material", format!("unknown material `{material}`; the known ones are {}", MATERIALS.join(", "))));
