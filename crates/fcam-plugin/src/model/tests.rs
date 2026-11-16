@@ -336,3 +336,17 @@ fn sketches_fcam_cannot_cut_are_refused() {
     let e = run(&mut gap, "sketch-pocket", json!({"sketch": "S", "depth": 1, "tool_diameter": 4})).unwrap_err();
     assert!(e.reason.contains("do not join end to end"), "{e:?}");
 }
+
+#[test]
+fn the_sketch_plan_posts_to_the_same_result_as_the_entry() {
+    for params in [
+        json!({"sketch": "CAM_Absatz", "profiles": "1", "depth": 2, "tool_diameter": 6}),
+        json!({"sketch": "CAM_Absatz", "kind": "pocket", "depth": 5, "tool_diameter": 10}),
+    ] {
+        let entry = run(&mut absatz(), "sketch", params.clone()).unwrap();
+        let input: crate::model::SketchInput = crate::flat_input(params, crate::model::SKETCH_KEYS).unwrap();
+        let planned = crate::model::sketch_plan(&mut absatz(), input, None).unwrap();
+        let posted = crate::post_planned(planned).unwrap();
+        assert_eq!(serde_json::to_string(&posted).unwrap(), serde_json::to_string(&entry).unwrap());
+    }
+}

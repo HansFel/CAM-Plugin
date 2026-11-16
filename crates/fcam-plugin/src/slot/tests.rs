@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{EntryError, Host};
 
-use super::{SLOT_KEYS, SlotInput, sketch_slot};
+use super::{SLOT_KEYS, SlotInput, sketch_slot, sketch_slot_plan};
 
 struct Recorded {
     replies: BTreeMap<String, Value>,
@@ -197,6 +197,16 @@ fn top_and_the_work_zero_move_the_cut() {
     let g = gcode(&out);
     assert!(g.contains("G1 Z3"), "from top Z 5 down 2 mm to Z 3: {g}");
     assert!(g.contains("Z15"), "the clearance is 10 above the top: {g}");
+}
+
+#[test]
+fn the_plan_posts_to_the_same_result_as_the_entry() {
+    let params = json!({"sketch": "S", "depth": 5, "stepdown": 2, "tool_diameter": 6});
+    let entry = run(&mut one_line(), params.clone()).unwrap();
+    let input: SlotInput = crate::flat_input(params, SLOT_KEYS).unwrap();
+    let planned = sketch_slot_plan(&mut one_line(), input).unwrap();
+    let posted = crate::post_planned(planned).unwrap();
+    assert_eq!(serde_json::to_string(&posted).unwrap(), serde_json::to_string(&entry).unwrap());
 }
 
 #[test]
