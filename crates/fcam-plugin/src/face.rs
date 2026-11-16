@@ -6,13 +6,13 @@
 //! hit between lanes. Work coordinates are model coordinates less the work zero (`zero_x`,
 //! `zero_y`, `zero_z`); the tool axis is Z.
 
-use fcam_core::{Cut, FaceParams, Feeds, Heights, Operation, Program, Tool, ToolKind, face, verify};
+use fcam_core::{Cut, FaceParams, Feeds, Heights, Tool, ToolKind, face};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 
 use super::model::highest_point;
-use super::{EntryError, Host, as_lines, linuxcnc, one, post_program, refuse};
+use super::{EntryError, Host, Job, Planned, linuxcnc, one, plan_one, post_planned, refuse};
 
 /// Above the highest body, the height the tool travels at between lanes (mm).
 const CLEARANCE_GAP: f64 = 10.0;
@@ -48,6 +48,29 @@ fn body_bbox(host: &mut dyn Host, name: &str) -> Result<BBox, EntryError> {
     let body = inspected.bodies.iter().find(|b| b.name == name).ok_or_else(|| refuse("body", format!("there is no body `{name}`")))?;
     body.bbox.clone().ok_or_else(|| EntryError::host("document.inspect", format!("it gave no bounding box for `{name}`, so FCam can't face it")))
 }
+
+/// The keys `model-face` takes: its own fields and the tool, feed, post and work-zero fields it
+/// parses itself (it does not use [`super::Flat`]). Claude wires this into `entry_keys`; until
+/// then it is unused outside the tests.
+#[allow(dead_code)]
+pub(crate) const FACE_KEYS: &[&str] = &[
+    "body",
+    "stock_top",
+    "depth",
+    "margin",
+    "tool_number",
+    "tool_diameter",
+    "stepover",
+    "overrun",
+    "stepdown",
+    "feed",
+    "spindle_rpm",
+    "coolant",
+    "post",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+];
 
 /// `model-face`: face the stock over `body` from `stock_top` above its top down to `depth` below.
 #[derive(Deserialize)]
@@ -113,6 +136,11 @@ fn at_least_zero(field: &str, value: Option<f64>, fallback: f64) -> Result<f64, 
 }
 
 pub(crate) fn face_body(host: &mut dyn Host, input: FaceInput) -> Result<Value, EntryError> {
+    post_planned(face_plan(host, input)?)
+}
+
+/// [`face_body`] before posting: the program and the entry's own result fields.
+pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned, EntryError> {
     if input.body.trim().is_empty() || input.body.len() > 128 {
         return Err(refuse("body", "the body needs 1 to 128 characters"));
     }
@@ -164,16 +192,14 @@ pub(crate) fn face_body(host: &mut dyn Host, input: FaceInput) -> Result<Value, 
     let cut = Cut { heights: Heights { clearance, retract, top, bottom }, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
     let params = FaceParams { stepover, overrun };
     let path = face(lo, hi, &tool, &params, &cut)?;
-    verify(&path, &cut.heights)?;
-    let operation = Operation { name: "Face".into(), tool, spindle_rpm: rpm, coolant: input.coolant, path };
-    let program = Program { name: "Face".into(), operations: vec![operation], work_offset: None };
-    let mut result = as_lines(post_program(program, &input.post, None)?);
-    result["body"] = json!(input.body);
-    result["stock"] = json!({"min": [lo.x, lo.y], "max": [hi.x, hi.y]});
-    result["top"] = json!(top);
-    result["bottom"] = json!(bottom);
-    result["clearance"] = json!(clearance);
-    Ok(result)
+    let job = Job { name: "Face".into(), tool, spindle_rpm: rpm, coolant: input.coolant, post: &input.post, canned_cycles: None, work_offset: None };
+    let mut planned = plan_one(job, path, &cut.heights)?;
+    planned.extra.insert("body".into(), json!(input.body));
+    planned.extra.insert("stock".into(), json!({"min": [lo.x, lo.y], "max": [hi.x, hi.y]}));
+    planned.extra.insert("top".into(), json!(top));
+    planned.extra.insert("bottom".into(), json!(bottom));
+    planned.extra.insert("clearance".into(), json!(clearance));
+    Ok(planned)
 }
 
 #[cfg(test)]

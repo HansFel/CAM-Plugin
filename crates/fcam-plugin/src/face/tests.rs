@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use super::{FaceInput, face_plan};
 use crate::{EntryError, Host, execute_with};
 
 struct Recorded {
@@ -139,4 +140,12 @@ fn a_missing_body_names_the_body() {
     let e = run(&mut plate(false), json!({"body": "Nope", "tool_diameter": 6})).unwrap_err();
     assert_eq!((e.field.as_str(), e.command.as_deref()), ("body", None));
     assert!(e.reason.contains("Nope"), "{e:?}");
+}
+
+#[test]
+fn the_plan_posts_the_same_as_the_face_entry() {
+    let params = json!({"body": "Body1", "stock_top": 1, "depth": 2, "margin": 1, "tool_diameter": 6});
+    let input: FaceInput = serde_json::from_value(params.clone()).unwrap();
+    let posted = crate::post_planned(face_plan(&mut plate(false), input).unwrap()).unwrap();
+    assert_eq!(posted, run(&mut plate(false), params).unwrap());
 }

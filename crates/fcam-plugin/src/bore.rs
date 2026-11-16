@@ -2,22 +2,43 @@
 //!
 //! The holes are the ones [`crate::model`] finds from `model.faces` and `model.edges`, so every
 //! centre and every top and bottom is exact. A hole is milled with a tool smaller than it: a
-//! helix down and one turn at the bottom (`fcam_core::helical_bore`), or a thread of its pitch
-//! (`fcam_core::thread_mill`). Work coordinates are model coordinates less the work zero
-//! (`zero_x`, `zero_y`, `zero_z`); the tool axis is Z.
+//! helix down and one turn at the bottom (`fcam_core::helical_bore`), a thread of its pitch
+//! (`fcam_core::thread_mill`), or tapped with a rigid tapping cycle (`fcam_core::tap`). Work
+//! coordinates are model coordinates less the work zero (`zero_x`, `zero_y`, `zero_z`); the tool
+//! axis is Z.
 
-use fcam_core::{Cut, Feeds, Heights, HelixParams, Operation, Program, ThreadParams, Tool, ToolKind, helical_bore, thread_mill};
+use fcam_core::{Cut, Feeds, Heights, HelixParams, Operation, Post, Program, Tapping, ThreadParams, Tool, ToolKind, helical_bore, tap, thread_mill};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
 
-use super::{EntryError, Host, as_lines, linuxcnc, one, post_program, refuse};
+use super::{EntryError, Host, Planned, linuxcnc, one, post_planned, refuse};
 use crate::model::{self, Bore};
 
-/// The keys the entry takes besides [`super::FLAT_KEYS`]'s.
-pub(crate) const BORE_KEYS: &[&str] =
-    &["body", "diameter", "kind", "pitch", "climb", "thread_diameter", "left_hand", "stepdown", "breakthrough", "zero_x", "zero_y", "zero_z"];
+/// The keys `model-bore` takes: its own fields and the tool, feed, post and work-zero fields it
+/// parses itself (it does not use [`super::Flat`]).
+pub(crate) const BORE_KEYS: &[&str] = &[
+    "body",
+    "diameter",
+    "kind",
+    "pitch",
+    "climb",
+    "thread_diameter",
+    "left_hand",
+    "stepdown",
+    "breakthrough",
+    "tool_number",
+    "tool_diameter",
+    "flute_length",
+    "feed",
+    "spindle_rpm",
+    "coolant",
+    "post",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+];
 
 /// Points or heights closer than this are the same (mm).
 const SAME: f64 = 1e-5;
@@ -28,12 +49,13 @@ const CLEARANCE_GAP: f64 = 10.0;
 /// Above a hole's top, where the tool starts cutting (mm).
 const RETRACT_GAP: f64 = 2.0;
 
-/// Whether the entry bores a plain hole or mills a thread into it.
+/// Whether the entry bores a plain hole, mills a thread into it, or taps it.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum BoreKind {
     Helix,
     Thread,
+    Tap,
 }
 
 /// What every bore of one selection is machined with.
@@ -42,6 +64,8 @@ enum BoreOp {
     Helix { stepdown: f64, pitch: Option<f64> },
     /// A thread: its nominal diameter and pitch (mm).
     Thread { thread_diameter: f64, pitch: f64 },
+    /// A tapped thread: its nominal diameter and pitch (mm).
+    Tap { thread_diameter: f64, pitch: f64 },
 }
 
 fn one_mm() -> f64 {
@@ -100,8 +124,43 @@ fn selected_diameter(input: &BoreInput, bores: &[Bore]) -> Result<f64, EntryErro
     }
 }
 
+/// The thread's nominal diameter and pitch, checked, and the model hole checked against the
+/// thread's ISO metric core hole (`thread_diameter - 1.0825 * pitch`): a hole more than 0.2 mm
+/// off that, or larger than the nominal diameter, is refused on `thread_diameter`.
+fn thread_spec(input: &BoreInput, hole: f64) -> Result<(f64, f64), EntryError> {
+    let pitch = match input.pitch {
+        Some(p) if p.is_finite() && (0.05..=20.0).contains(&p) => p,
+        Some(_) => return Err(refuse("pitch", "a thread pitch is from 0.05 to 20 mm")),
+        None => return Err(refuse("pitch", "a thread needs its pitch in mm, for example 1.5")),
+    };
+    let thread_diameter = match input.thread_diameter {
+        Some(d) if d.is_finite() && d > 0.0 && d <= 2000.0 => d,
+        Some(_) => return Err(refuse("thread_diameter", "the thread diameter is above 0 and at most 2000 mm")),
+        None => return Err(refuse("thread_diameter", "a thread needs its nominal diameter in mm, for example 10")),
+    };
+    let core = thread_diameter - 1.0825 * pitch;
+    if hole > thread_diameter + 1e-6 || (hole - core).abs() > 0.2 + 1e-9 {
+        return Err(refuse(
+            "thread_diameter",
+            format!(
+                "the model hole Ø{} does not fit the M{}×{} thread, whose core hole is Ø{} (within 0.2 mm); drill the core hole first",
+                mm(hole),
+                mm(thread_diameter),
+                mm(pitch),
+                mm(core)
+            ),
+        ));
+    }
+    Ok((thread_diameter, pitch))
+}
+
 /// `model-bore`: helical boring or thread milling of one size of a body's holes, found in the model.
 pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value, EntryError> {
+    post_planned(model_bore_plan(host, input)?)
+}
+
+/// [`model_bore`] before posting: the program and the entry's own result fields.
+pub(crate) fn model_bore_plan(host: &mut dyn Host, input: BoreInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
@@ -162,19 +221,10 @@ pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value,
             (BoreOp::Helix { stepdown, pitch }, input.climb)
         }
         BoreKind::Thread => {
-            let pitch = match input.pitch {
-                Some(p) if p.is_finite() && (0.05..=20.0).contains(&p) => p,
-                Some(_) => return Err(refuse("pitch", "a thread pitch is from 0.05 to 20 mm")),
-                None => return Err(refuse("pitch", "a thread needs its pitch in mm, for example 1.5")),
-            };
-            let thread_diameter = match input.thread_diameter {
-                Some(d) if d.is_finite() && d > 0.0 && d <= 2000.0 => d,
-                Some(_) => return Err(refuse("thread_diameter", "the thread diameter is above 0 and at most 2000 mm")),
-                None => return Err(refuse("thread_diameter", "a thread needs its nominal diameter in mm, for example 10")),
-            };
+            let (thread_diameter, pitch) = thread_spec(&input, diameter)?;
             // ISO metric minor diameter: the core hole the thread mill has to fit in.
-            let minor = thread_diameter - 1.0825 * pitch;
-            if !(input.tool_diameter < minor - 1e-6) {
+            let core = thread_diameter - 1.0825 * pitch;
+            if !(input.tool_diameter < core - 1e-6) {
                 return Err(refuse(
                     "tool_diameter",
                     format!(
@@ -182,16 +232,26 @@ pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value,
                         mm(input.tool_diameter),
                         mm(thread_diameter),
                         mm(pitch),
-                        mm(minor)
+                        mm(core)
                     ),
                 ));
             }
             (BoreOp::Thread { thread_diameter, pitch }, true)
         }
+        BoreKind::Tap => {
+            let (thread_diameter, pitch) = thread_spec(&input, diameter)?;
+            // A post without a rigid tapping cycle cannot tap: refuse with the field to change.
+            let post = Post::builtin(&input.post)
+                .ok_or_else(|| refuse("post", format!("no post `{}`; the posts are {}", input.post, Post::BUILTIN.join(", "))))?;
+            if post.tapping == Tapping::None {
+                return Err(refuse("post", format!("post `{}` has no rigid tapping cycle, so it cannot tap", input.post)));
+            }
+            (BoreOp::Tap { thread_diameter, pitch }, true)
+        }
     };
     let stepdown = match &op {
         BoreOp::Helix { stepdown, .. } => *stepdown,
-        BoreOp::Thread { pitch, .. } => *pitch,
+        BoreOp::Thread { pitch, .. } | BoreOp::Tap { pitch, .. } => *pitch,
     };
 
     // Work coordinates; a through hole is machined `breakthrough` past its bottom.
@@ -202,6 +262,11 @@ pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value,
         BoreOp::Helix { .. } => Tool::new(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length),
         BoreOp::Thread { pitch, .. } => {
             let mut tool = Tool::new(input.tool_number, ToolKind::ThreadMill, input.tool_diameter, flute_length);
+            tool.pitch = Some(*pitch);
+            tool
+        }
+        BoreOp::Tap { pitch, .. } => {
+            let mut tool = Tool::new(input.tool_number, ToolKind::Tap, input.tool_diameter, flute_length);
             tool.pitch = Some(*pitch);
             tool
         }
@@ -234,6 +299,7 @@ pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value,
                 &ThreadParams { diameter: *thread_diameter, pitch: *pitch, internal: true, left_hand: input.left_hand },
                 &cut,
             )?,
+            BoreOp::Tap { .. } => tap(points, &tool, &cut, rpm)?,
         };
         // G-code comments take neither `Ø` nor brackets.
         let one_group = groups.len() == 1;
@@ -242,25 +308,31 @@ pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value,
             BoreOp::Helix { .. } => format!("Helix D{} from Z{}", mm(diameter), mm(*top)),
             BoreOp::Thread { thread_diameter, pitch } if one_group => format!("Thread M{}x{}", mm(*thread_diameter), mm(*pitch)),
             BoreOp::Thread { thread_diameter, pitch } => format!("Thread M{}x{} from Z{}", mm(*thread_diameter), mm(*pitch), mm(*top)),
+            BoreOp::Tap { thread_diameter, pitch } if one_group => format!("Tap M{}x{}", mm(*thread_diameter), mm(*pitch)),
+            BoreOp::Tap { thread_diameter, pitch } => format!("Tap M{}x{} from Z{}", mm(*thread_diameter), mm(*pitch), mm(*top)),
         };
         operations.push(Operation { name, tool: tool.clone(), spindle_rpm: rpm, coolant: input.coolant, path });
     }
     let name = match &op {
         BoreOp::Helix { .. } => format!("{} bores D{}", input.body, mm(diameter)),
         BoreOp::Thread { thread_diameter, pitch } => format!("{} threads M{}x{}", input.body, mm(*thread_diameter), mm(*pitch)),
+        BoreOp::Tap { thread_diameter, pitch } => format!("{} taps M{}x{}", input.body, mm(*thread_diameter), mm(*pitch)),
     };
     let program = Program { name, operations, work_offset: None };
-    let mut result = as_lines(post_program(program, &input.post, None)?);
-    result["holes"] = chosen
-        .iter()
-        .map(|b| {
-            json!({"face": b.face, "x": b.x - zero[0], "y": b.y - zero[1], "diameter": b.diameter,
-                   "top": b.top - zero[2], "bottom": work_bottom(b), "through": b.through})
-        })
-        .collect();
-    result["skipped"] = json!(skipped);
-    result["flute_length"] = json!(flute_length);
-    Ok(result)
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "holes".into(),
+        chosen
+            .iter()
+            .map(|b| {
+                json!({"face": b.face, "x": b.x - zero[0], "y": b.y - zero[1], "diameter": b.diameter,
+                       "top": b.top - zero[2], "bottom": work_bottom(b), "through": b.through})
+            })
+            .collect(),
+    );
+    extra.insert("skipped".into(), json!(skipped));
+    extra.insert("flute_length".into(), json!(flute_length));
+    Ok(Planned { program, post: input.post, canned_cycles: None, extra })
 }
 
 /// The fields of `model-bore`: a body and one of its hole sizes, and the tool, feeds, work zero
@@ -271,16 +343,16 @@ pub(crate) struct BoreInput {
     body: String,
     /// Only holes of this diameter (mm); needed when the body has holes of several sizes.
     diameter: Option<f64>,
-    /// `helix` (a plain bore, the default) or `thread` (a milled thread).
+    /// `helix` (a plain bore, the default), `thread` (a milled thread) or `tap` (a tapped thread).
     #[serde(default)]
     kind: Option<BoreKind>,
-    /// The rise per turn (mm): a thread's pitch (required there) or, for a helix, empty means
-    /// the stepdown.
+    /// The rise per turn (mm): a thread's or tap's pitch (required there) or, for a helix, empty
+    /// means the stepdown.
     pitch: Option<f64>,
     /// Helix only: climb milling (counter-clockwise in a hole).
     #[serde(default = "yes")]
     climb: bool,
-    /// Thread only: the thread's nominal (major) diameter (mm).
+    /// Thread and tap only: the thread's nominal (major) diameter (mm).
     thread_diameter: Option<f64>,
     /// Thread only: a left-hand thread.
     #[serde(default)]

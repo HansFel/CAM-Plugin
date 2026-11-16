@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::{BORE_KEYS, BoreInput, model_bore};
+use super::{BORE_KEYS, BoreInput, model_bore, model_bore_plan};
 use crate::{EntryError, Host};
 
 struct Recorded {
@@ -62,6 +62,26 @@ fn plate() -> Recorded {
         (
             "document.inspect".to_owned(),
             json!({"name": "Platte", "bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 10]}, "volume_mm3": 1.0}]}),
+        ),
+    ]);
+    Recorded { replies, calls: Vec::new() }
+}
+
+/// A plate with one blind hole of `diameter` at (30, 0) from Z 10 down to `bottom`.
+fn blind_plate(diameter: f64, bottom: f64) -> Recorded {
+    let at = [30.0, 0.0];
+    let mut faces = vec![plane_face("F2:top", [0.0, 0.0, 1.0]), plane_face("F2:start", [0.0, 0.0, -1.0])];
+    let mut edges = Vec::new();
+    faces.push(bore_face("F6:bore:side:0", at, diameter / 2.0, [0.0, 0.0, 1.0]));
+    faces.push(plane_face("F6:bore:floor", [0.0, 0.0, 1.0]));
+    edges.push(rim("F2:top", "F6:bore:side:0", at, 10.0));
+    edges.push(rim("F6:bore:floor", "F6:bore:side:0", at, bottom));
+    let replies = BTreeMap::from([
+        ("model.faces".to_owned(), json!({"body": "Body1", "faces": faces})),
+        ("model.edges".to_owned(), json!({"body": "Body1", "edges": edges})),
+        (
+            "document.inspect".to_owned(),
+            json!({"name": "Platte", "bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 10]}}]}),
         ),
     ]);
     Recorded { replies, calls: Vec::new() }
@@ -147,14 +167,14 @@ fn a_blind_hole_keeps_its_floor() {
 #[test]
 fn a_thread_rises_one_pitch_a_turn_in_its_hand() {
     let out = run(
-        &mut plate(),
-        json!({"body": "Body1", "diameter": 10, "kind": "thread", "pitch": 1.5, "thread_diameter": 10, "tool_diameter": 8, "tool_number": 7}),
+        &mut blind_plate(8.5, 4.0),
+        json!({"body": "Body1", "kind": "thread", "pitch": 1.5, "thread_diameter": 10, "tool_diameter": 8, "tool_number": 7}),
     )
     .unwrap();
     let g = gcode(&out);
     let turns = arcs(&g);
-    // M10×1.5 from the floor at Z 4 up over the top at Z 10: 8 half turns, 0.75 mm each, on
-    // radius (10 - 8) / 2 = 1.
+    // M10×1.5 in a Ø8.5 core hole, from the floor at Z 4 up over the top at Z 10: 8 half turns,
+    // 0.75 mm each, on radius (10 - 8) / 2 = 1.
     assert_eq!(turns.len(), 8, "{g}");
     for (i, (ccw, x, y, z)) in turns.iter().enumerate() {
         assert!(*ccw, "a right-hand thread turns counter-clockwise: {g}");
@@ -167,8 +187,8 @@ fn a_thread_rises_one_pitch_a_turn_in_its_hand() {
 
     let left = gcode(
         &run(
-            &mut plate(),
-            json!({"body": "Body1", "diameter": 10, "kind": "thread", "pitch": 1.5, "thread_diameter": 10,
+            &mut blind_plate(8.5, 4.0),
+            json!({"body": "Body1", "kind": "thread", "pitch": 1.5, "thread_diameter": 10,
                    "tool_diameter": 8, "left_hand": true}),
         )
         .unwrap(),
@@ -237,11 +257,52 @@ fn a_grouped_bore_ignores_the_other_kinds_fields() {
     helix["left_hand"] = json!(true);
     assert_eq!(gcode(&run(&mut plate(), helix).unwrap()), gcode(&run(&mut plate(), base).unwrap()));
 
-    let thread = json!({"body": "Body1", "diameter": 10, "kind": "thread", "pitch": 1.5, "thread_diameter": 10, "tool_diameter": 8});
+    let thread = json!({"body": "Body1", "kind": "thread", "pitch": 1.5, "thread_diameter": 10, "tool_diameter": 8});
     let mut threaded = thread.clone();
     threaded["climb"] = json!(false);
     threaded["stepdown"] = json!(2);
-    assert_eq!(gcode(&run(&mut plate(), threaded).unwrap()), gcode(&run(&mut plate(), thread).unwrap()));
+    assert_eq!(gcode(&run(&mut blind_plate(8.5, 4.0), threaded).unwrap()), gcode(&run(&mut blind_plate(8.5, 4.0), thread).unwrap()));
+}
+
+#[test]
+fn a_thread_must_fit_the_model_hole() {
+    // M10×1.5 has an ISO metric core hole of Ø8.376; a Ø8.5 hole is within 0.2 mm, Ø10 and
+    // Ø7.5 are not.
+    let m10 = json!({"body": "Body1", "kind": "thread", "pitch": 1.5, "thread_diameter": 10, "tool_diameter": 6});
+    assert!(run(&mut blind_plate(8.5, 4.0), m10.clone()).is_ok());
+    for hole in [10.0, 7.5] {
+        let e = run(&mut blind_plate(hole, 4.0), m10.clone()).unwrap_err();
+        assert_eq!(e.field, "thread_diameter");
+        assert!(e.reason.contains("M10×1.5") && e.reason.contains("8.376"), "{}", e.reason);
+        assert!(e.reason.contains(&format!("Ø{hole}")), "{}", e.reason);
+    }
+}
+
+#[test]
+fn a_tap_runs_a_rigid_tapping_cycle() {
+    // M8×1.25 in a Ø6.8 core hole 10 deep, tapped at 500 rpm: the LinuxCNC post writes G33.1
+    // with the pitch as K, from the clearance down to the floor at Z 0.
+    let params = json!({"body": "Body1", "kind": "tap", "pitch": 1.25, "thread_diameter": 8, "tool_diameter": 8,
+                        "tool_number": 5, "spindle_rpm": 500});
+    let out = run(&mut blind_plate(6.8, 0.0), params.clone()).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("G33.1 Z0 K1.25"), "{g}");
+    assert!(g.contains("S500"), "{g}");
+    assert!(g.contains("(Tap M8x1.25: T5 D8 tap)"), "{g}");
+    assert_eq!(out["holes"][0]["bottom"], 0.0);
+    // A post without a rigid tapping cycle cannot tap: the field to change is the post.
+    let mut grbl = params;
+    grbl["post"] = json!("grbl");
+    let e = run(&mut blind_plate(6.8, 0.0), grbl).unwrap_err();
+    assert_eq!(e.field, "post");
+}
+
+#[test]
+fn the_plan_posts_the_same_as_the_bore_entry() {
+    let params = json!({"body": "Body1", "diameter": 12, "tool_diameter": 8});
+    let input: BoreInput = crate::flat_input(params.clone(), BORE_KEYS).unwrap();
+    let posted = crate::post_planned(model_bore_plan(&mut plate(), input).unwrap()).unwrap();
+    assert_eq!(posted, run(&mut plate(), params).unwrap());
 }
 
 #[test]
