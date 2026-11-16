@@ -13,6 +13,7 @@ mod edge;
 mod face;
 mod job;
 mod model;
+mod selection;
 mod slot;
 
 use fcam_core::{
@@ -170,6 +171,12 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         Some(fields) => {
             let file = program_file(fields.remove("file").unwrap_or(Value::Null))?;
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
+            if OPERATION_ENTRIES.contains(&entry) {
+                selection::fill(host, entry, fields)?;
+            }
+            if entry == "setup" {
+                zero_from_selection(host, fields)?;
+            }
             (file, job_name, add)
         }
         None => (None, None, None),
@@ -191,6 +198,24 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         result["file"] = Value::String(name);
     }
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
+}
+
+/// `setup` with `zero_from_selection`: the work zero is the one selected vertex or sketch point.
+fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String, Value>) -> Result<(), EntryError> {
+    let wanted = match fields.remove("zero_from_selection") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| refuse("zero_from_selection", "ist ja oder nein"))?,
+    };
+    if !wanted {
+        return Ok(());
+    }
+    let items = selection::picked(host)?;
+    let p = selection::zero_point(&items)?
+        .ok_or_else(|| refuse("zero_from_selection", "vorher einen Eckpunkt des Körpers oder einen Skizzenpunkt im Modell auswählen"))?;
+    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(p) {
+        fields.insert(key.into(), json!(value));
+    }
+    Ok(())
 }
 
 /// Runs an operation entry with the job's setup and tools, shows its program and, with `add`,

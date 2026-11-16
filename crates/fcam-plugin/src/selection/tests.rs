@@ -1,0 +1,182 @@
+use super::{Item, Surface, body, curves, cylinders, fill, picked, positions, profiles, sketch, zero_point};
+use crate::{EntryError, Host, execute_with};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+/// A host whose model has `selection` selected; it counts how often the selection was read and
+/// keeps written files, so `setup` can be run against it.
+#[derive(Default)]
+struct Picks {
+    selection: Vec<Value>,
+    reads: usize,
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Host for Picks {
+    fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+        match command {
+            "selection.get" => {
+                self.reads += 1;
+                Ok(json!({"count": self.selection.len(), "items": self.selection}))
+            }
+            other => Err(EntryError::host(other, "no design in this test")),
+        }
+    }
+
+    fn write_file(&mut self, _: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        self.files.insert(path.into(), data.to_vec());
+        Ok(())
+    }
+}
+
+fn picks(selection: Value) -> Picks {
+    Picks { selection: selection.as_array().cloned().unwrap_or_default(), ..Default::default() }
+}
+
+/// The top face of a 40 × 30 × 20 block, the wall of a Ø10 hole in it, and a body item, as
+/// `selection.get` gives them.
+fn top_face() -> Value {
+    json!({"kind": "face", "type": "face", "body": "Body1", "index": 0, "point": [10, 10, 20], "name": "Extrude1.end",
+           "surface": {"type": "plane", "point": [0, 0, 20], "normal": [0, 0, 1]}, "planar": true})
+}
+fn hole_wall() -> Value {
+    json!({"kind": "face", "body": "Body1", "index": 6, "point": [25, 15, 10],
+           "surface": {"type": "cylinder", "origin": [20, 15, 0], "axis": [0, 0, 1], "radius": 5}, "diameter": 10})
+}
+
+fn fields(v: Value) -> Map<String, Value> {
+    v.as_object().cloned().unwrap()
+}
+
+#[test]
+fn the_reply_is_read_into_faces_curves_points_and_bodies() {
+    let mut host = picks(json!([
+        top_face(),
+        hole_wall(),
+        {"kind": "edge", "body": "Body1", "index": 3, "name": "a|b", "curve": "line"},
+        {"kind": "vertex", "body": "Body1", "index": 2, "point": [0, 0, 20]},
+        {"kind": "sketch_curve", "id": "c4", "sketch": 10, "sketch_name": "CAM_Absatz", "entity": "line"},
+        {"kind": "profile", "sketch": 10, "index": 1},
+        {"kind": "plane", "name": "XY"}
+    ]));
+    let items = picked(&mut host).unwrap();
+    assert_eq!(
+        items[0],
+        Item::Face {
+            body: "Body1".into(),
+            name: Some("Extrude1.end".into()),
+            surface: Surface::Plane { point: [0.0, 0.0, 20.0], normal: [0.0, 0.0, 1.0] }
+        }
+    );
+    assert_eq!(cylinders(&items), vec![([20.0, 15.0, 0.0], [0.0, 0.0, 1.0], 5.0)]);
+    assert_eq!(items[4], Item::SketchCurve { sketch: "CAM_Absatz".into(), id: "c4".into() });
+    // A profile without its sketch's name falls back to the sketch id.
+    assert_eq!(items[5], Item::Profile { sketch: "10".into(), index: Some(1) });
+    assert_eq!(profiles(&items), vec![1]);
+    assert_eq!(items[6], Item::Other);
+    assert_eq!(body(&items).unwrap().as_deref(), Some("Body1"));
+    assert_eq!(zero_point(&items).unwrap(), Some([0.0, 0.0, 20.0]));
+}
+
+#[test]
+fn two_bodies_or_two_sketches_or_two_points_are_refused_by_field() {
+    let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), name: None }];
+    let e = body(&items).unwrap_err();
+    assert_eq!(e.field, "body");
+    assert!(e.reason.contains("Body1") && e.reason.contains("Body2"), "{e:?}");
+    let items = vec![Item::SketchCurve { sketch: "A".into(), id: "c1".into() }, Item::Profile { sketch: "B".into(), index: Some(0) }];
+    assert_eq!(sketch(&items).unwrap_err().field, "sketch");
+    let items = vec![Item::SketchPoint { position: Some([0.0; 3]) }, Item::Vertex { body: "Body1".into(), point: Some([1.0; 3]) }];
+    assert_eq!(zero_point(&items).unwrap_err().field, "zero_from_selection");
+    assert_eq!(zero_point(&[]).unwrap(), None);
+}
+
+#[test]
+fn an_empty_body_is_taken_from_the_selection_and_a_typed_one_wins_without_reading_it() {
+    let mut host = picks(json!([hole_wall()]));
+    let mut f = fields(json!({"body": "", "depth": 5}));
+    fill(&mut host, "model-holes", &mut f).unwrap();
+    assert_eq!(f["body"], "Body1");
+    assert_eq!(host.reads, 1);
+
+    let mut f = fields(json!({"body": "Platte"}));
+    fill(&mut host, "model-face", &mut f).unwrap();
+    assert_eq!(f["body"], "Platte");
+    assert_eq!(host.reads, 1, "a typed body does not read the selection");
+
+    // Rectangles and hole patterns have no model geometry: nothing is read.
+    let mut f = fields(json!({"length": 40}));
+    fill(&mut host, "rect", &mut f).unwrap();
+    assert_eq!(host.reads, 1);
+}
+
+#[test]
+fn nothing_selected_says_what_to_type_or_select() {
+    let mut host = picks(json!([]));
+    let e = fill(&mut host, "model-bore", &mut fields(json!({}))).unwrap_err();
+    assert_eq!(e.field, "body");
+    assert!(e.reason.contains("auswählen"), "{e:?}");
+    let e = fill(&mut host, "sketch", &mut fields(json!({"depth": 2}))).unwrap_err();
+    assert_eq!(e.field, "sketch");
+}
+
+#[test]
+fn selected_sketch_curves_fill_the_sketch_and_the_curve_ids_in_order() {
+    let curve = |id: &str| json!({"kind": "sketch_curve", "id": id, "sketch": 10, "sketch_name": "CAM_Absatz"});
+    let mut host = picks(json!([curve("c4"), curve("c1"), curve("c4")]));
+    let mut f = fields(json!({"depth": 2}));
+    fill(&mut host, "sketch-slot", &mut f).unwrap();
+    assert_eq!((f["sketch"].as_str(), f["curves"].as_str()), (Some("CAM_Absatz"), Some("c4, c1")));
+    // `sketch` (pocket or contour of profiles) takes the sketch only; typed curves stay.
+    let mut f = fields(json!({}));
+    fill(&mut host, "sketch", &mut f).unwrap();
+    assert_eq!(f.get("curves"), None);
+    let mut f = fields(json!({"curves": "c2"}));
+    fill(&mut host, "sketch-edge", &mut f).unwrap();
+    assert_eq!(f["curves"], "c2");
+    assert_eq!(curves(&[]), Vec::<String>::new());
+}
+
+#[test]
+fn the_setup_takes_its_work_zero_from_the_selected_corner() {
+    let mut host = picks(json!([{"kind": "vertex", "body": "Body1", "index": 2, "point": [-60, -40, 10]}]));
+    let shown: Value =
+        serde_json::from_str(&execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap()).unwrap();
+    let job: Value = serde_json::from_slice(&host.files["Platte.fcam.json"]).unwrap();
+    assert_eq!(job["setup"]["zero"], json!([-60.0, -40.0, 10.0]), "{shown}");
+
+    let mut host = picks(json!([]));
+    let e = execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap_err();
+    assert_eq!(e.field, "zero_from_selection");
+    // Without the option the selection is not read.
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    assert_eq!(host.reads, 1);
+}
+
+#[test]
+fn selected_profiles_fill_the_profile_numbers_of_a_pocket_or_contour() {
+    let profile = |i: u64| json!({"kind": "profile", "sketch": 10, "sketch_name": "CAM_Absatz", "index": i});
+    let mut host = picks(json!([profile(1), profile(0), profile(1)]));
+    let mut f = fields(json!({"depth": 2, "kind": "pocket"}));
+    fill(&mut host, "sketch", &mut f).unwrap();
+    assert_eq!((f["sketch"].as_str(), f["profiles"].as_str()), (Some("CAM_Absatz"), Some("1, 0")));
+    // A slot follows curves, not profiles.
+    let mut f = fields(json!({"depth": 2}));
+    fill(&mut host, "sketch-slot", &mut f).unwrap();
+    assert_eq!(f.get("profiles"), None);
+}
+
+#[test]
+fn selected_hole_walls_become_positions_once_each() {
+    let wall = |x: f64, y: f64, index: u64| json!({"kind": "face", "body": "Body1", "index": index, "surface": {"type": "cylinder", "origin": [x, y, -1], "axis": [0, 0, -1], "radius": 4}});
+    // Two walls of the hole at X50 Y30 (a hole's wall may be two half cylinders), one at Y-30.
+    let mut host = picks(json!([wall(50.0, 30.0, 6), wall(50.0, 30.0, 7), wall(49.999_999_999_99, -30.000_000_000_01, 8), top_face()]));
+    let items = picked(&mut host).unwrap();
+    assert_eq!(positions(&items).unwrap().as_deref(), Some("50, 30; 50, -30"));
+    assert_eq!(positions(&[]).unwrap(), None);
+    let tilted =
+        Item::Face { body: "Body1".into(), name: None, surface: Surface::Cylinder { origin: [1.25, 0.0, 0.0], axis: [1.0, 0.0, 0.0], radius: 3.0 } };
+    let e = positions(&[tilted]).unwrap_err();
+    assert_eq!(e.field, "at");
+    assert!(e.reason.contains("X1.25 Y0"), "{e:?}");
+}
