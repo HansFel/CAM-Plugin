@@ -7,7 +7,10 @@
 //! coordinates are model coordinates less the work zero (`zero_x`, `zero_y`, `zero_z`); the tool
 //! axis is Z.
 
-use fcam_core::{Cut, Feeds, Heights, HelixParams, Operation, Post, Program, Tapping, ThreadParams, Tool, ToolKind, helical_bore, tap, thread_mill};
+use fcam_core::{
+    Cut, CuttingData, Feeds, Heights, HelixParams, MATERIALS, Operation, Post, Program, Tapping, ThreadParams, Tool, ToolKind, helical_bore, tap,
+    thread_mill,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -48,6 +51,10 @@ const SIZE_TOL: f64 = 0.01;
 const CLEARANCE_GAP: f64 = 10.0;
 /// Above a hole's top, where the tool starts cutting (mm).
 const RETRACT_GAP: f64 = 2.0;
+/// Fallback tap speed ceiling (1/min) when no material in [`MATERIALS`] gives a tap cutting data
+/// (cannot happen with the current tables, which have an entry for every material): a
+/// conservative 1000 1/min, below twice any current table speed for taps up to Ø20.
+const FALLBACK_TAP_RPM_CEILING: u64 = 1000;
 
 /// Whether the entry bores a plain hole, mills a thread into it, or taps it.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -79,6 +86,31 @@ fn host_reply<T: DeserializeOwned>(command: &str, value: Value) -> Result<T, Ent
 fn mm(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     format!("{r}")
+}
+
+/// `v` as a German number (comma decimals), for the tapping message.
+fn de(v: f64) -> String {
+    mm(v).replace('.', ",")
+}
+
+/// A whole number with a space as the thousands separator, for the tapping message.
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    if s.len() <= 3 { s } else { format!("{} {:03}", &s[..s.len() - 3], &s[s.len() - 3..]) }
+}
+
+/// A tap's spindle-speed ceiling (1/min): twice the highest starting speed any material in
+/// [`MATERIALS`] gives a tap of this tool's diameter ([`CuttingData::starting`] and its
+/// [`CuttingData::speeds`], as the plugin's `cutting.rs` does), or the fallback when no material
+/// gives data.
+fn tap_rpm_ceiling(tool: &Tool) -> Result<u64, EntryError> {
+    let mut best = 0.0_f64;
+    for material in MATERIALS {
+        let Some(data) = CuttingData::starting(ToolKind::Tap, material, tool.diameter) else { continue };
+        let speeds = data.speeds(tool, None)?;
+        best = best.max(speeds.spindle_rpm);
+    }
+    Ok(if best > 0.0 { (best * 2.0).round() as u64 } else { FALLBACK_TAP_RPM_CEILING })
 }
 
 fn notes(skipped: &[String]) -> String {
@@ -275,6 +307,22 @@ pub(crate) fn model_bore_plan(host: &mut dyn Host, input: BoreInput) -> Result<P
 
     let feed = input.feed.unwrap_or(600.0);
     let rpm = input.spindle_rpm.unwrap_or(12000.0);
+    // A tap never runs at a milling speed: its feed is rpm × pitch, so cap the spindle speed at
+    // twice the highest starting speed the cutting tables give a tap of this tool's diameter.
+    if let BoreOp::Tap { thread_diameter, pitch } = &op {
+        let ceiling = tap_rpm_ceiling(&tool)?;
+        if rpm > ceiling as f64 + 1e-9 {
+            return Err(refuse(
+                "spindle_rpm",
+                format!(
+                    "Gewindeschneiden M{}x{}: höchstens {} 1/min; trag die Drehzahl des Gewindebohrers ein",
+                    de(*thread_diameter),
+                    de(*pitch),
+                    group(ceiling)
+                ),
+            ));
+        }
+    }
     let clearance = chosen.iter().map(|b| b.top).fold(part_top, f64::max) - zero[2] + CLEARANCE_GAP;
 
     // One operation per pair of heights, in the order the holes are first met.

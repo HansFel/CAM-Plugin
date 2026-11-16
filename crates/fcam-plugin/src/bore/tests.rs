@@ -298,6 +298,32 @@ fn a_tap_runs_a_rigid_tapping_cycle() {
 }
 
 #[test]
+fn a_tap_never_runs_at_a_milling_speed() {
+    // The ceiling is 2 × the highest starting spindle speed over MATERIALS for a tap of the
+    // tool's diameter. M8 tap (Ø8): aluminium vc 80 × 0.3 = 24 m/min → rpm 24·1000/(π·8) = 954.93
+    // → 955, the highest of all materials (steel 298, stainless 143, brass 597, plastic 477,
+    // wood 716); ceiling 2 × 955 = 1910 1/min.
+    let m8 = json!({"body": "Body1", "kind": "tap", "pitch": 1.25, "thread_diameter": 8, "tool_diameter": 8});
+    // The dialog default 12000 1/min would feed 12000 × 1.25 = 15000 mm/min: refused, and the
+    // reason names the thread and the ceiling.
+    let e = run(&mut blind_plate(6.8, 0.0), m8.clone()).unwrap_err();
+    assert_eq!(e.field, "spindle_rpm");
+    assert!(e.reason.contains("M8x1,25") && e.reason.contains("1 910"), "{}", e.reason);
+    // At 500 1/min (feed 500 × 1.25 = 625 mm/min) it posts as before.
+    let mut ok = m8;
+    ok["spindle_rpm"] = json!(500);
+    let out = run(&mut blind_plate(6.8, 0.0), ok).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("G33.1 Z0 K1.25") && g.contains("S500"), "{g}");
+    // M3 tap (Ø3): aluminium rpm 24·1000/(π·3) = 2546.48 → 2546, ceiling 2 × 2546 = 5092 1/min.
+    // The Ø2.5 hole fits the M3×0.5 core hole Ø2.459 within 0.2 mm.
+    let m3 = json!({"body": "Body1", "kind": "tap", "pitch": 0.5, "thread_diameter": 3, "tool_diameter": 3});
+    let e = run(&mut blind_plate(2.5, 0.0), m3).unwrap_err();
+    assert_eq!(e.field, "spindle_rpm");
+    assert!(e.reason.contains("M3x0,5") && e.reason.contains("5 092"), "{}", e.reason);
+}
+
+#[test]
 fn the_plan_posts_the_same_as_the_bore_entry() {
     let params = json!({"body": "Body1", "diameter": 12, "tool_diameter": 8});
     let input: BoreInput = crate::flat_input(params.clone(), BORE_KEYS).unwrap();
