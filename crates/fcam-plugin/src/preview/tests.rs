@@ -1,0 +1,176 @@
+//! `preview` against a fake host: a job file in the `cam` grant, and the host commands the entry
+//! runs recorded. Expected points are derived by hand from the toolpath.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::{EntryError, Host};
+
+use super::{PreviewInput, preview};
+
+/// A host with a granted `cam` folder and a design whose timeline the sketch creates extend.
+struct Fake {
+    files: BTreeMap<(String, String), Vec<u8>>,
+    calls: Vec<(String, Value)>,
+    timeline: Vec<Value>,
+    next_id: u64,
+}
+
+impl Host for Fake {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.calls.push((command.to_owned(), args.clone()));
+        match command {
+            "document.inspect" => Ok(json!({"name": "T", "bodies": [], "timeline": self.timeline})),
+            "sketch.create" => {
+                self.next_id += 1;
+                let id = self.next_id;
+                self.timeline.push(json!({"id": id, "name": args["name"], "type": "Sketch"}));
+                Ok(json!({"feature": id, "name": args["name"], "bodies": []}))
+            }
+            "timeline.delete" | "sketch.options" | "sketch.line3d" | "sketch.arc3d" => Ok(json!({})),
+            other => Err(EntryError::host(other, "not recorded")),
+        }
+    }
+
+    fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.files.get(&(grant.to_owned(), path.to_owned())).cloned().ok_or_else(|| EntryError::host("files.read-file", format!("{path} not found")))
+    }
+
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        self.files.insert((grant.to_owned(), path.to_owned()), data.to_vec());
+        Ok(())
+    }
+}
+
+/// A job "Platte" with the zero (10, 20, 5), T1 a Ø6 end mill, and the given operations.
+fn job_bytes(operations: Value) -> Vec<u8> {
+    let mut text = serde_json::to_string_pretty(&json!({
+        "format": "fcam-job",
+        "version": 1,
+        "name": "Platte",
+        "setup": {"zero": [10.0, 20.0, 5.0], "post": "linuxcnc", "coolant": false},
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "operations": operations,
+    }))
+    .unwrap();
+    text.push('\n');
+    text.into_bytes()
+}
+
+/// A `rect` contour operation of a 40 × 30 rectangle, `depth` 5 in passes of `stepdown`.
+fn rect_op(name: &str, skip: bool, stepdown: f64) -> Value {
+    json!({"name": name, "entry": "rect", "skip": skip, "params": {"kind": "contour", "length": 40, "width": 30, "depth": 5, "stepdown": stepdown, "tool_number": 1}})
+}
+
+fn host_with(operations: Value) -> Fake {
+    let mut host = Fake { files: BTreeMap::new(), calls: Vec::new(), timeline: Vec::new(), next_id: 0 };
+    host.files.insert(("cam".to_owned(), "Platte.fcam.json".to_owned()), job_bytes(operations));
+    host
+}
+
+fn preview_call(host: &mut Fake, params: Value) -> Result<Value, EntryError> {
+    let input: PreviewInput = serde_json::from_value(params).unwrap();
+    preview(host, input)
+}
+
+/// Every point of every `sketch.line3d` call, as [x, y, z] in model mm.
+fn line3d_points(host: &Fake) -> Vec<[f64; 3]> {
+    host.calls
+        .iter()
+        .filter(|(c, _)| c == "sketch.line3d")
+        .flat_map(|(_, a)| {
+            a["points"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()])
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[test]
+fn a_rect_contour_is_drawn_at_the_zero_in_model_coordinates() {
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)]));
+    let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    assert_eq!(out["sketch"], "FCam Platte");
+    assert_eq!(out["operations"], 1);
+    assert!(out["chains"].as_u64().unwrap() >= 1);
+    assert!(out["points"].as_u64().unwrap() > 4);
+    assert!(host.calls.iter().any(|(c, a)| c == "sketch.create" && a["name"] == "FCam Platte"));
+    assert!(host.calls.iter().any(|(c, a)| c == "sketch.options" && a["sketch"] == "FCam Platte" && a["sketch_3d"] == true));
+    let pts = line3d_points(&host);
+    assert!(!pts.is_empty());
+    // The Ø6 contour runs 3 mm outside the 40 × 30 rectangle: work x -3..43, y -3..33; with the
+    // zero (10, 20, 5) the model points span x 7..53, y 17..53.
+    let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_x = pts.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = pts.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+    let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (min_x - 7.0).abs() < 1e-9 && (max_x - 53.0).abs() < 1e-9 && (min_y - 17.0).abs() < 1e-9 && (max_y - 53.0).abs() < 1e-9,
+        "{min_x} {max_x} {min_y} {max_y}"
+    );
+    // The two depth passes run at work Z -2.5 and -5, model Z 2.5 and 0.
+    assert!(
+        pts.iter().any(|p| (p[2] - 2.5).abs() < 1e-9) && pts.iter().any(|p| p[2].abs() < 1e-9),
+        "zs: {:?}",
+        pts.iter().map(|p| p[2]).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn arcs_are_drawn_as_polylines_within_001_mm() {
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)]));
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let pts = line3d_points(&host);
+    // The corner arcs of the Ø6 offset have radius 3 around the rectangle's corners; the corner
+    // at work (0, 0) is at model (10, 20). Points strictly inside that quadrant lie on the arc.
+    let arc_pts: Vec<[f64; 3]> = pts.into_iter().filter(|p| p[0] < 10.0 && p[1] < 20.0).collect();
+    assert!(arc_pts.len() >= 2, "the corner arc has intermediate polyline points: {arc_pts:?}");
+    for p in &arc_pts {
+        let off = ((p[0] - 10.0).hypot(p[1] - 20.0) - 3.0).abs();
+        assert!(off <= 0.01 + 1e-9, "point {p:?} is {off} off the arc of radius 3");
+    }
+}
+
+#[test]
+fn a_second_call_deletes_the_first_sketch_first() {
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)]));
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let deletes: Vec<&Value> = host.calls.iter().filter(|(c, _)| c == "timeline.delete").map(|(_, a)| a).collect();
+    assert_eq!(deletes.len(), 1, "one older sketch deleted: {:?}", host.calls);
+    assert_eq!(deletes[0]["feature"], json!(1), "the first preview sketch's id");
+    let create_at: Vec<usize> = host.calls.iter().enumerate().filter(|(_, (c, _))| c == "sketch.create").map(|(i, _)| i).collect();
+    let delete_at = host.calls.iter().position(|(c, _)| c == "timeline.delete").unwrap();
+    assert_eq!(create_at.len(), 2);
+    assert!(delete_at > create_at[0] && delete_at < create_at[1], "delete between the two creates");
+}
+
+#[test]
+fn a_skipped_operation_is_not_drawn_and_number_picks_one() {
+    let mut host = host_with(json!([rect_op("Erste", false, 2.5), rect_op("Zweite", true, 2.5)]));
+    let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    assert_eq!(out["operations"], 1, "the skipped operation is not drawn");
+    // number 2 is the skipped one, number 9 does not exist: both refused on `number`.
+    let e = preview_call(&mut host, json!({"job": "Platte", "number": 2})).unwrap_err();
+    assert_eq!(e.field, "number");
+    let e = preview_call(&mut host, json!({"job": "Platte", "number": 9})).unwrap_err();
+    assert_eq!(e.field, "number");
+    // number 1 draws one operation into its own sketch.
+    let out = preview_call(&mut host, json!({"job": "Platte", "number": 1})).unwrap();
+    assert_eq!(out["sketch"], "FCam Platte 1");
+    assert_eq!(out["operations"], 1);
+}
+
+#[test]
+fn too_many_points_are_refused() {
+    // depth 5 in passes of 0.01 mm gives 500 levels; each offset loop is 4 lines plus 4 corner
+    // arcs of radius 3 (about 10 polyline points each within 0.01 mm): well over 20 000 points.
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 0.01)]));
+    let e = preview_call(&mut host, json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.field, "number");
+    assert!(e.reason.contains("zu viele Punkte"), "{}", e.reason);
+}
