@@ -26,8 +26,10 @@ pub(crate) enum Item {
         name: Option<String>,
         surface: Surface,
     },
+    /// An edge of `body`: its index in `model.edges` when the app gives it, and its name.
     Edge {
         body: String,
+        index: Option<u64>,
         name: Option<String>,
     },
     /// A vertex of `body` at `point` (model mm).
@@ -75,7 +77,7 @@ fn item(v: &Value) -> Item {
     match v.get("kind").or_else(|| v.get("type")).and_then(Value::as_str) {
         Some("body") => text("name").map_or(Item::Other, |name| Item::Body { name }),
         Some("face") => body.map_or(Item::Other, |body| Item::Face { body, name: text("name"), surface: surface(v.get("surface")) }),
-        Some("edge") => body.map_or(Item::Other, |body| Item::Edge { body, name: text("name") }),
+        Some("edge") => body.map_or(Item::Other, |body| Item::Edge { body, index: v.get("index").and_then(Value::as_u64), name: text("name") }),
         Some("vertex") => body.map_or(Item::Other, |body| Item::Vertex { body, point: point(v.get("position").or_else(|| v.get("point"))) }),
         Some("sketch_curve") => match (sketch_name(v), text("id")) {
             (Some(sketch), Some(id)) => Item::SketchCurve { sketch, id },
@@ -180,6 +182,37 @@ pub(crate) fn profiles(items: &[Item]) -> Vec<u64> {
     found
 }
 
+/// The selected model edges' indices, in the order they were selected, without repeats.
+pub(crate) fn edge_indices(items: &[Item]) -> Vec<u64> {
+    let mut found: Vec<u64> = Vec::new();
+    for it in items {
+        if let Item::Edge { index: Some(i), .. } = it
+            && !found.contains(i)
+        {
+            found.push(*i);
+        }
+    }
+    found
+}
+
+/// The name of the one selected planar face, or `None` when no planar face is selected. Two
+/// planar faces, or one the app gives no name, are refused: pick its edges instead.
+pub(crate) fn plane_face(items: &[Item]) -> Result<Option<String>, EntryError> {
+    let faces: Vec<&Option<String>> = items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Face { name, surface: Surface::Plane { .. }, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    match faces.as_slice() {
+        [] => Ok(None),
+        [Some(name)] if !name.is_empty() => Ok(Some(name.clone())),
+        [_] => Err(refuse("face", "die ausgewählte Fläche hat keinen Namen; wähle ihre Kanten")),
+        _ => Err(refuse("face", format!("{} Flächen ausgewählt; wähle eine Fläche oder ihre Kanten", faces.len()))),
+    }
+}
+
 /// The selected point for a work zero: a model vertex or a sketch point. More than one is refused.
 pub(crate) fn zero_point(items: &[Item]) -> Result<Option<[f64; 3]>, EntryError> {
     let points: Vec<[f64; 3]> = items
@@ -251,6 +284,9 @@ const BODY_ENTRIES: &[&str] = &["model-holes", "model-bore", "model-face"];
 const SKETCH_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 const CURVE_ENTRIES: &[&str] = &["sketch-slot", "sketch-edge"];
 const PROFILE_ENTRIES: &[&str] = &["sketch", "sketch-edge"];
+/// The sketch entries that also machine model edges or a model face (`edges`, `face`) when no
+/// sketch is given: `sketch` once it reads them.
+const MODEL_EDGE_ENTRIES: &[&str] = &[];
 /// The entries that take hole positions (`at`): `model-holes` and `model-bore` once they read it.
 const AT_ENTRIES: &[&str] = &[];
 
@@ -258,9 +294,12 @@ const AT_ENTRIES: &[&str] = &[];
 /// `sketch` (and `curves` or `profiles`) for the sketch entries. Reads the selection only when such a field is
 /// empty, and says which field it could not fill.
 pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<(), EntryError> {
-    let wants_body = BODY_ENTRIES.contains(&entry) && empty(fields, "body");
+    let model_edges = MODEL_EDGE_ENTRIES.contains(&entry);
+    let typed_edges = model_edges && !(empty(fields, "edges") && empty(fields, "face"));
+    let wants_body = (BODY_ENTRIES.contains(&entry) || typed_edges) && empty(fields, "body");
     let wants_at = AT_ENTRIES.contains(&entry) && empty(fields, "at");
-    let wants_sketch = SKETCH_ENTRIES.contains(&entry) && empty(fields, "sketch");
+    // Typed edges or a typed face stand for the sketch.
+    let wants_sketch = SKETCH_ENTRIES.contains(&entry) && empty(fields, "sketch") && !typed_edges;
     if !wants_body && !wants_sketch && !wants_at {
         return Ok(());
     }
@@ -272,6 +311,9 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
     }
     if wants_at && let Some(at) = positions(&items)? {
         fields.insert("at".into(), Value::String(at));
+    }
+    if wants_sketch && model_edges && sketch(&items)?.is_none() {
+        return fill_model_edges(&items, fields);
     }
     if wants_sketch {
         let name =
@@ -287,6 +329,26 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
             fields.insert("profiles".into(), Value::String(numbers.join(", ")));
         }
     }
+    Ok(())
+}
+
+/// For an entry that machines a sketch or model edges, with nothing typed and no sketch curve
+/// selected: the selected edges of one body fill `body` and `edges`, else one selected planar
+/// face fills `body` and `face`.
+fn fill_model_edges(items: &[Item], fields: &mut Map<String, Value>) -> Result<(), EntryError> {
+    let edges = edge_indices(items);
+    let face = plane_face(items)?;
+    let Some(body) = body(items)?.filter(|_| !edges.is_empty() || face.is_some()) else {
+        return Err(refuse("sketch", "Skizze eintragen oder vorher Skizzenkurven, Modellkanten oder eine ebene Fläche auswählen"));
+    };
+    if !edges.is_empty() && face.is_some() {
+        return Err(refuse("edges", "Kanten und eine Fläche ausgewählt; wähle nur die Kanten oder nur die Fläche"));
+    }
+    fields.insert("body".into(), Value::String(body));
+    match face {
+        Some(face) => fields.insert("face".into(), Value::String(face)),
+        None => fields.insert("edges".into(), Value::String(edges.iter().map(u64::to_string).collect::<Vec<_>>().join(", "))),
+    };
     Ok(())
 }
 

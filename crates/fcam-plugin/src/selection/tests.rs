@@ -1,4 +1,6 @@
-use super::{Item, Surface, body, curves, cylinders, fill, picked, positions, profiles, sketch, zero_point};
+use super::{
+    Item, Surface, body, curves, cylinders, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch, zero_point,
+};
 use crate::{EntryError, Host, execute_with};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -80,7 +82,7 @@ fn the_reply_is_read_into_faces_curves_points_and_bodies() {
 
 #[test]
 fn two_bodies_or_two_sketches_or_two_points_are_refused_by_field() {
-    let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), name: None }];
+    let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), index: None, name: None }];
     let e = body(&items).unwrap_err();
     assert_eq!(e.field, "body");
     assert!(e.reason.contains("Body1") && e.reason.contains("Body2"), "{e:?}");
@@ -179,4 +181,33 @@ fn selected_hole_walls_become_positions_once_each() {
     let e = positions(&[tilted]).unwrap_err();
     assert_eq!(e.field, "at");
     assert!(e.reason.contains("X1.25 Y0"), "{e:?}");
+}
+
+#[test]
+fn selected_model_edges_or_one_planar_face_stand_for_the_sketch() {
+    let edge = |i: u64| json!({"kind": "edge", "body": "Body1", "index": i, "name": "a|b"});
+    let mut host = picks(json!([edge(4), edge(2), edge(4), {"kind": "vertex", "body": "Body1", "point": [0, 0, 0]}]));
+    let items = picked(&mut host).unwrap();
+    assert_eq!(edge_indices(&items), vec![4, 2]);
+    let mut f = fields(json!({"depth": 2}));
+    fill_model_edges(&items, &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f["edges"].as_str(), f.get("face")), (Some("Body1"), Some("4, 2"), None));
+
+    let items = picked(&mut picks(json!([top_face()]))).unwrap();
+    assert_eq!(plane_face(&items).unwrap().as_deref(), Some("Extrude1.end"));
+    let mut f = fields(json!({}));
+    fill_model_edges(&items, &mut f).unwrap();
+    assert_eq!((f["face"].as_str(), f.get("edges")), (Some("Extrude1.end"), None));
+
+    // A hole wall is no planar face; edges and a face together, two faces, or a face without a
+    // name are refused by field; nothing usable says what to pick.
+    let items = picked(&mut picks(json!([hole_wall()]))).unwrap();
+    assert_eq!(fill_model_edges(&items, &mut fields(json!({}))).unwrap_err().field, "sketch");
+    let items = picked(&mut picks(json!([top_face(), edge(1)]))).unwrap();
+    assert_eq!(fill_model_edges(&items, &mut fields(json!({}))).unwrap_err().field, "edges");
+    let items = picked(&mut picks(json!([top_face(), top_face()]))).unwrap();
+    assert_eq!(plane_face(&items).unwrap_err().field, "face");
+    let unnamed = json!({"kind": "face", "body": "Body1", "surface": {"type": "plane", "point": [0, 0, 0], "normal": [0, 0, 1]}});
+    let items = picked(&mut picks(json!([unnamed]))).unwrap();
+    assert!(plane_face(&items).unwrap_err().reason.contains("Kanten"));
 }
