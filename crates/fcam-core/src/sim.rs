@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::{Vec2, Vec3};
 
 use crate::path::{Move, Toolpath, arc_sweep};
-use crate::tool::{Tool, ToolKind};
+use crate::tool::{DRILL_TIP_TAN, Tool, ToolKind};
 use crate::{CamError, Result, invalid};
 
 /// Most cells one height field may have.
@@ -22,8 +22,6 @@ const MAX_MOVE_SAMPLES: f64 = 4_000_000.0;
 const MAX_TOTAL_SAMPLES: f64 = 40_000_000.0;
 /// How many move indices a report list keeps.
 const MAX_REPORTS: usize = 100;
-/// Tangent of the half angle of a 118 degree drill point (59 degrees).
-const DRILL_TIP_TAN: f64 = 1.664_279_482_350_9;
 
 /// Stock as a height field over work XY, cells of `cell` mm. Heights in f32 (mm).
 #[derive(Clone, Debug)]

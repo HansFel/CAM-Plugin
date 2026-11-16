@@ -130,7 +130,7 @@ fn through_holes_are_drilled_past_the_underside() {
     let out = run(&mut host, "model-holes", json!({"body": "Body1", "diameter": 6})).unwrap();
     let g = gcode(&out);
     assert!(g.contains("X-50 Y30") && g.contains("Y-30"), "{g}");
-    assert!(g.contains("G1 Z-1"), "1 mm past the underside at Z 0: {g}");
+    assert!(g.contains("G1 Z-2.8026"), "1 mm past the underside at Z 0 plus the Ø6 point's 1.803: {g}");
     assert!(g.contains("G0 Z35"), "the tool travels 10 mm over the boss's top at Z 25: {g}");
     assert!(g.contains("T1 D6 drill"), "{g}");
     assert_eq!(out["holes"].as_array().unwrap().len(), 2);
@@ -142,15 +142,35 @@ fn through_holes_are_drilled_past_the_underside() {
 }
 
 #[test]
+fn a_through_hole_is_drilled_to_full_diameter_before_the_point() {
+    // The app's case: a 10 mm plate, a Ø8 drill, breakthrough 1. G81's Z is the point, so the
+    // point ends at -(1 + 4 / tan 59°) = -3.403 and the full Ø8 reaches Z -1.
+    let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "canned_cycles": true})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("G98 G81") && g.contains("Z-3.4034"), "{g}");
+    let bottom = out["holes"][0]["bottom"].as_f64().unwrap();
+    assert!((bottom + 3.4034).abs() < 1e-3, "the reply shows the drilled point depth: {bottom}");
+}
+
+#[test]
+fn a_through_hole_that_needs_more_flute_is_refused_by_name() {
+    // Ø8 through: 10 mm plate + 1 mm breakthrough + 2.403 mm point = 13.403 mm of flute.
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "flute_length": 12})).unwrap_err();
+    assert_eq!(e.field, "flute_length");
+    assert!(e.reason.contains("F7:bore:side:0") && e.reason.contains("13.403"), "{}", e.reason);
+}
+
+#[test]
 fn holes_that_start_at_different_heights_are_two_operations() {
     let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 12})).unwrap();
     let g = gcode(&out);
     assert!(g.contains("(Holes D12 from Z25: T1 D12 drill)") && g.contains("(Holes D12 from Z10: T1 D12 drill)"), "{g}");
     assert_eq!(g.matches("T1 M6").count(), 1, "one tool change for both: {g}");
-    // The one through the boss starts at Z 25, the other at Z 10; both end at Z -1.
+    // The one through the boss starts at Z 25, the other at Z 10; both end at Z -4.605, 1 mm past
+    // the underside plus the Ø12 point's 3.605.
     assert!(g.contains("G0 Z27") && g.contains("G0 Z12"), "{g}");
-    assert_eq!(g.matches("G1 Z-1").count(), 2, "{g}");
-    assert_eq!(out["flute_length"], 31.0, "26 mm deep plus 5");
+    assert_eq!(g.matches("G1 Z-4.6052").count(), 2, "{g}");
+    assert_eq!(out["flute_length"], 35.0, "29.605 mm deep plus 5");
 }
 
 #[test]
@@ -170,8 +190,9 @@ fn the_work_zero_moves_every_hole() {
     )
     .unwrap();
     let g = gcode(&out);
-    // Ø8 at (50, ±30) from a zero at the plate's front-left top corner.
-    assert!(g.contains("G83 X110 Y70 Z-11 R2 Q4") && g.contains("X110 Y10"), "{g}");
+    // Ø8 at (50, ±30) from a zero at the plate's front-left top corner; the point ends at
+    // -(1 + 2.403) below the underside at work Z 0.
+    assert!(g.contains("G83 X110 Y70 Z-13.4034 R2 Q4") && g.contains("X110 Y10"), "{g}");
     assert_eq!(out["holes"][0]["top"], 0.0);
 }
 

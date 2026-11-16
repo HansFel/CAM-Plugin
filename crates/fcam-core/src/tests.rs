@@ -196,6 +196,29 @@ fn drilling_rejects_invalid_tools_depths_and_unbounded_work() {
 }
 
 #[test]
+fn a_drill_point_is_as_long_as_its_cone() {
+    let drill = Tool::new(1, ToolKind::Drill, 8.0, 30.0);
+    // 118 degrees: r / tan(59) = 4 / 1.664279 = 2.4034.
+    close(drill.point_length(), 2.4034, 1e-3);
+    let mut steep = drill.clone();
+    steep.tip_angle = Some(140.0);
+    close(steep.point_length(), 4.0 / 70f64.to_radians().tan(), 1e-9);
+    let mut flat = drill.clone();
+    flat.tip_angle = Some(180.0);
+    assert_eq!(flat.point_length(), 0.0);
+    // A flat end mill, a reamer and a tap have no point at all.
+    assert_eq!(tool(8.0).point_length(), 0.0);
+    assert_eq!(Tool::new(1, ToolKind::Reamer, 8.0, 30.0).point_length(), 0.0);
+    assert_eq!(Tool::new(1, ToolKind::Tap, 8.0, 30.0).point_length(), 0.0);
+    // A centre drill's own default is 90 degrees included, so its point is its radius; a
+    // non-finite angle gives no point.
+    close(Tool::new(1, ToolKind::CentreDrill, 10.0, 10.0).point_length(), 5.0, 1e-9);
+    let mut nan = drill;
+    nan.tip_angle = Some(f64::NAN);
+    assert_eq!(nan.point_length(), 0.0);
+}
+
+#[test]
 fn arc_preview_is_bounded_before_allocation() {
     let path = Toolpath::new(vec![
         Move::Rapid { to: Vec3::new(100.0, 0.0, 0.0) },

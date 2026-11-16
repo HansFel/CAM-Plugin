@@ -300,10 +300,24 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
         return Err(refuse("diameter", format!("`{}` has no Ø{} hole; it has {}", input.body, mm(diameter), list.join(", "))));
     }
 
-    // Work coordinates; a through hole is drilled `breakthrough` past its bottom.
-    let work_bottom = |b: &Bore| b.bottom - zero[2] - if b.through { input.breakthrough } else { 0.0 };
+    // The drill's point: a through hole is drilled until its full diameter is `breakthrough`
+    // below the wall's bottom, so the point goes one point length further. A blind hole keeps the
+    // point depth the user asked for, and the reply's `bottom` is the point depth either way.
+    let point = Tool::new(input.tool_number, ToolKind::Drill, diameter, 1.0).point_length();
+    let work_bottom = |b: &Bore| b.bottom - zero[2] - if b.through { input.breakthrough + point } else { 0.0 };
     let deepest = chosen.iter().map(|b| (b.top - zero[2]) - work_bottom(b)).fold(0.0, f64::max);
     let flute_length = input.flute_length.unwrap_or((deepest + 5.0).ceil());
+    if let Some(short) = chosen.iter().find(|b| (b.top - zero[2]) - work_bottom(b) > flute_length + 1e-9) {
+        return Err(refuse(
+            "flute_length",
+            format!(
+                "the drill's flute is {:.3} mm long, but hole {} needs {:.3} mm with its point",
+                flute_length,
+                short.face,
+                (short.top - zero[2]) - work_bottom(short)
+            ),
+        ));
+    }
     let tool = Tool::new(input.tool_number, ToolKind::Drill, diameter, flute_length);
     let feed = input.feed.unwrap_or(150.0);
     let clearance = chosen.iter().map(|b| b.top).fold(part_top, f64::max) - zero[2] + CLEARANCE_GAP;
