@@ -9,6 +9,7 @@
 
 mod face;
 mod model;
+mod slot;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,

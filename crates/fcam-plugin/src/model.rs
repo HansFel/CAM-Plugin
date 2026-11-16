@@ -33,7 +33,7 @@ const SIZE_TOL: f64 = 0.01;
 /// The keys of the sketch entries besides [`Flat`]'s.
 pub(crate) const SKETCH_KEYS: &[&str] = &["sketch", "profiles", "stepdown", "stepover", "side", "zero_x", "zero_y", "zero_z"];
 
-fn host_reply<T: serde::de::DeserializeOwned>(command: &str, value: Value) -> Result<T, EntryError> {
+pub(crate) fn host_reply<T: serde::de::DeserializeOwned>(command: &str, value: Value) -> Result<T, EntryError> {
     serde_json::from_value(value).map_err(|e| EntryError::host(command, format!("its reply was not what FCam reads: {e}")))
 }
 
@@ -357,19 +357,19 @@ pub(crate) struct SketchInput {
 }
 
 #[derive(Deserialize)]
-struct SketchReply {
+pub(crate) struct SketchReply {
     #[serde(default)]
-    status: Option<String>,
-    plane: SketchPlane,
-    curves: Vec<Value>,
+    pub(crate) status: Option<String>,
+    pub(crate) plane: SketchPlane,
+    pub(crate) curves: Vec<Value>,
     profiles: Vec<Profile>,
 }
 
 #[derive(Deserialize)]
-struct SketchPlane {
-    origin: [f64; 3],
-    x_dir: [f64; 3],
-    y_dir: [f64; 3],
+pub(crate) struct SketchPlane {
+    pub(crate) origin: [f64; 3],
+    pub(crate) x_dir: [f64; 3],
+    pub(crate) y_dir: [f64; 3],
 }
 
 #[derive(Deserialize)]
@@ -381,13 +381,13 @@ struct Profile {
 }
 
 /// From the sketch's plane to work XY.
-struct Frame {
-    origin: [f64; 3],
-    x: [f64; 3],
-    y: [f64; 3],
+pub(crate) struct Frame {
+    pub(crate) origin: [f64; 3],
+    pub(crate) x: [f64; 3],
+    pub(crate) y: [f64; 3],
     /// +1 when the sketch's normal is +Z, −1 when it is −Z (the sketch is seen mirrored).
-    hand: f64,
-    zero: [f64; 2],
+    pub(crate) hand: f64,
+    pub(crate) zero: [f64; 2],
 }
 
 impl Frame {
@@ -403,7 +403,7 @@ impl Frame {
         (c * self.x[1] + s * self.y[1]).atan2(c * self.x[0] + s * self.y[0])
     }
 
-    fn seg(&self, s: Seg2) -> Seg2 {
+    pub(crate) fn seg(&self, s: Seg2) -> Seg2 {
         match s {
             Seg2::Line { a, b } => Seg2::Line { a: self.point(a), b: self.point(b) },
             Seg2::Arc { center, radius, start, sweep } => {
@@ -424,7 +424,7 @@ fn at(curve: &Value, key: &str, id: &str) -> Result<Vec2, EntryError> {
 }
 
 /// A sketch curve as one segment in the sketch's own coordinates.
-fn segment(curve: &Value, id: &str) -> Result<Seg2, EntryError> {
+pub(crate) fn segment(curve: &Value, id: &str) -> Result<Seg2, EntryError> {
     let kind = curve.get("type").and_then(Value::as_str).unwrap_or("?");
     match kind {
         "line" => Ok(Seg2::Line { a: at(curve, "start_at", id)?, b: at(curve, "end_at", id)? }),
@@ -453,7 +453,7 @@ fn segment(curve: &Value, id: &str) -> Result<Seg2, EntryError> {
     }
 }
 
-fn ends(s: &Seg2) -> (Vec2, Vec2) {
+pub(crate) fn ends(s: &Seg2) -> (Vec2, Vec2) {
     match *s {
         Seg2::Line { a, b } => (a, b),
         Seg2::Arc { center, radius, start, sweep } => {
@@ -466,7 +466,7 @@ fn ends(s: &Seg2) -> (Vec2, Vec2) {
     }
 }
 
-fn reversed(s: Seg2) -> Seg2 {
+pub(crate) fn reversed(s: Seg2) -> Seg2 {
     match s {
         Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
         Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
@@ -474,7 +474,7 @@ fn reversed(s: Seg2) -> Seg2 {
     }
 }
 
-fn near(a: Vec2, b: Vec2) -> bool {
+pub(crate) fn near(a: Vec2, b: Vec2) -> bool {
     (a.x - b.x).abs() <= SAME && (a.y - b.y).abs() <= SAME
 }
 
