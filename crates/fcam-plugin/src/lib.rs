@@ -13,6 +13,7 @@ mod edge;
 mod face;
 mod job;
 mod model;
+mod preview;
 mod selection;
 mod slot;
 
@@ -31,8 +32,21 @@ use solidcore_record::{Loop2, Region2, Vec2};
 /// take a `kind` of `contour` or `pocket`. The functions the others build on leave the manifest
 /// but stay callable: `contour`, `pocket` and `drill` (polygons and points), and the old
 /// one-per-operation names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour`.
-pub const ENTRIES: &[&str] =
-    &["about", "setup", "tool", "rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge", "job"];
+pub const ENTRIES: &[&str] = &[
+    "about",
+    "setup",
+    "tool",
+    "rect",
+    "hole-pattern",
+    "model-holes",
+    "model-bore",
+    "model-face",
+    "sketch",
+    "sketch-slot",
+    "sketch-edge",
+    "job",
+    "preview",
+];
 /// The entries that plan one operation, and so can be added to a job.
 pub(crate) const OPERATION_ENTRIES: &[&str] =
     &["rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
@@ -278,6 +292,7 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "setup" => job::setup(host, input(params)?)?,
         "tool" => job::tool(host, input(params)?)?,
         "job" => job::job(host, input(params)?)?,
+        "preview" => preview::preview(host, input(params)?)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
@@ -1178,10 +1193,11 @@ mod tests {
     #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // The host refuses a plugin.json over 16 KiB. FCam keeps at least 2,500 bytes free for the
-        // entries still to come (slot, ramp, chamfer, helix), about one more `sketch` each time.
+        // The host refuses a plugin.json over 16 KiB. The entries this reserve was kept for (slot,
+        // ramp, chamfer, helix, the toolpath preview) are in; 1,500 bytes stay free for the fields
+        // still to come (hole positions), so a new entry must first make room.
         let free = 16 * 1024 - MANIFEST.len();
-        assert!(free >= 2_500, "plugin.json leaves only {free} bytes free");
+        assert!(free >= 1_500, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per

@@ -28,7 +28,7 @@ impl Host for Fake {
                 self.timeline.push(json!({"id": id, "name": args["name"], "type": "Sketch"}));
                 Ok(json!({"feature": id, "name": args["name"], "bodies": []}))
             }
-            "timeline.delete" | "sketch.options" | "sketch.line3d" | "sketch.arc3d" => Ok(json!({})),
+            "timeline.delete" | "sketch.options" | "sketch.line3d" | "sketch.arc3d" | "sketch.finish" => Ok(json!({})),
             other => Err(EntryError::host(other, "not recorded")),
         }
     }
@@ -98,8 +98,9 @@ fn a_rect_contour_is_drawn_at_the_zero_in_model_coordinates() {
     assert_eq!(out["operations"], 1);
     assert!(out["chains"].as_u64().unwrap() >= 1);
     assert!(out["points"].as_u64().unwrap() > 4);
-    assert!(host.calls.iter().any(|(c, a)| c == "sketch.create" && a["name"] == "FCam Platte"));
-    assert!(host.calls.iter().any(|(c, a)| c == "sketch.options" && a["sketch"] == "FCam Platte" && a["sketch_3d"] == true));
+    assert!(host.calls.iter().any(|(c, a)| c == "sketch.create" && a["name"] == "FCam Platte" && a["plane"] == "XY" && a["project_edges"] == false));
+    assert!(host.calls.iter().any(|(c, a)| c == "sketch.options" && a == &json!({"sketch_3d": true})));
+    assert_eq!(host.calls.last().map(|(c, _)| c.as_str()), Some("sketch.finish"));
     let pts = line3d_points(&host);
     assert!(!pts.is_empty());
     // The Ø6 contour runs 3 mm outside the 40 × 30 rectangle: work x -3..43, y -3..33; with the

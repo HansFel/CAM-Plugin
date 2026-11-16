@@ -103,8 +103,9 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
             }
         }
     }
-    host.run("sketch.create", json!({"name": name}))?;
-    host.run("sketch.options", json!({"sketch": name, "sketch_3d": true}))?;
+    host.run("sketch.create", json!({"plane": "XY", "name": name, "project_edges": false}))?;
+    // `sketch.options` acts on the sketch just created and takes no sketch field.
+    host.run("sketch.options", json!({"sketch_3d": true}))?;
     for chain in &chains {
         let mut start = 0;
         while start + 1 < chain.len() {
@@ -114,6 +115,7 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
             start = end - 1;
         }
     }
+    host.run("sketch.finish", json!({}))?;
     Ok(json!({"sketch": name, "operations": chosen.len(), "chains": chains.len(), "points": points}))
 }
 
