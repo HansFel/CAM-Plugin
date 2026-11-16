@@ -16,7 +16,6 @@ use super::{EntryError, Host, as_lines, linuxcnc, one, post_program, refuse};
 use crate::model::{self, Bore};
 
 /// The keys the entry takes besides [`super::FLAT_KEYS`]'s.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const BORE_KEYS: &[&str] =
     &["body", "diameter", "kind", "pitch", "climb", "thread_diameter", "left_hand", "stepdown", "breakthrough", "zero_x", "zero_y", "zero_z"];
 
@@ -102,7 +101,6 @@ fn selected_diameter(input: &BoreInput, bores: &[Bore]) -> Result<f64, EntryErro
 }
 
 /// `model-bore`: helical boring or thread milling of one size of a body's holes, found in the model.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn model_bore(host: &mut dyn Host, input: BoreInput) -> Result<Value, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {

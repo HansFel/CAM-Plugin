@@ -32,7 +32,6 @@ const DEFAULT_TIP_OFFSET: f64 = 0.5;
 const MAX_CHAMFER: f64 = 1000.0;
 
 /// The keys of [`EdgeInput`] besides [`Flat`]'s, for `flat_input`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const EDGE_KEYS: &[&str] = &[
     "sketch",
     "kind",
@@ -96,7 +95,6 @@ pub(crate) struct EdgeInput {
 
 /// `sketch-edge`: chamfer the chosen closed profiles of the sketch, or engrave along its
 /// curves, by `kind` (by default a chamfer). The grouped entry ignores the other kind's fields.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value, EntryError> {
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
         EdgeKind::Chamfer => chamfer(host, &input),

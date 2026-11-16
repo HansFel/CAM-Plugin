@@ -10,6 +10,7 @@
 mod bore;
 mod edge;
 mod face;
+mod job;
 mod model;
 mod slot;
 
@@ -28,7 +29,11 @@ use solidcore_record::{Loop2, Region2, Vec2};
 /// take a `kind` of `contour` or `pocket`. The functions the others build on leave the manifest
 /// but stay callable: `contour`, `pocket` and `drill` (polygons and points), and the old
 /// one-per-operation names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour`.
-pub const ENTRIES: &[&str] = &["about", "rect", "hole-pattern", "model-holes", "model-face", "sketch", "sketch-slot"];
+pub const ENTRIES: &[&str] =
+    &["about", "setup", "tool", "rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge", "job"];
+/// The entries that plan one operation, and so can be added to a job.
+pub(crate) const OPERATION_ENTRIES: &[&str] =
+    &["rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -54,7 +59,7 @@ pub struct EntryError {
     pub command: Option<String>,
 }
 
-fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
+pub(crate) fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
     EntryError { field: field.into(), reason: reason.into(), command: None }
 }
 
@@ -71,15 +76,21 @@ pub trait Host {
         let _ = (grant, path, data);
         Err(EntryError::host(WRITE_FILE, "this host has no folders to write to"))
     }
+
+    /// Reads `path` from the folder granted as `grant`: `craft:plugin/files.read-file` on
+    /// `wasm32`. In the app a file that isn't there fails the whole call.
+    fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        let _ = (grant, path);
+        Err(EntryError::host(job::READ_FILE, "this host has no folders to read from"))
+    }
 }
 
-/// The folder grant (`runtime.permissions.files`) programs are written to, and its host call.
-const NGC_GRANT: &str = "ngc";
+/// The host call that writes into the granted folder (`job::CAM_GRANT`).
 const WRITE_FILE: &str = "files.write-file";
 /// Endings FCam writes programs with; a name without one gets `.ngc`.
 const PROGRAM_ENDINGS: &[&str] = &["ngc", "nc", "tap", "gcode", "cnc", "txt", "h", "mpf", "eia"];
 /// Names Windows keeps for devices, whatever the ending.
-const DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3"];
+pub(crate) const DEVICE_NAMES: &[&str] = &["con", "prn", "aux", "nul", "com1", "com2", "com3", "com4", "lpt1", "lpt2", "lpt3"];
 
 /// The file name an entry's `file` field asks for, checked: one plain name in the granted folder,
 /// no folders, at most 96 characters, with a program ending (`.ngc` when it has none).
@@ -154,12 +165,86 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
 /// Runs `entry` with `params` (a JSON object), reading the design through `host`.
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
-    let file = match params.as_object_mut() {
-        Some(fields) => program_file(fields.remove("file").unwrap_or(Value::Null))?,
-        None => None,
+    let (file, job_name, add) = match params.as_object_mut() {
+        Some(fields) => {
+            let file = program_file(fields.remove("file").unwrap_or(Value::Null))?;
+            let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
+            (file, job_name, add)
+        }
+        None => (None, None, None),
     };
-    let mut result = match entry {
+    let mut result = match job_name {
+        Some(name) => {
+            let name = name.as_str().map(str::to_owned).ok_or_else(|| refuse("job", "der Jobname ist ein Text"))?;
+            let add = match add {
+                None => true,
+                Some(v) => v.as_bool().ok_or_else(|| refuse("add", "ist ja oder nein"))?,
+            };
+            in_job(host, entry, &name, add, params)?
+        }
+        None => run_entry(host, entry, params)?,
+    };
+    if let Some(name) = file {
+        let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
+        host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
+        result["file"] = Value::String(name);
+    }
+    serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
+}
+
+/// Runs an operation entry with the job's setup and tools, shows its program and, with `add`,
+/// appends it to the job.
+fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value) -> Result<Value, EntryError> {
+    let mut job = job::load(host, name)?;
+    let Value::Object(recorded) = params else {
+        return Err(refuse("params", "the fields must be a JSON object"));
+    };
+    let mut fields = recorded.clone();
+    job::fill(&job, entry, &entry_keys(entry), &mut fields)?;
+    let mut planned = plan_entry(host, entry, fields)?;
+    planned.program.work_offset = job.setup.work_offset;
+    let op_name = planned.program.name.clone();
+    let mut result = post_planned(planned)?;
+    if add {
+        job.operations.push(job::OperationRecord { name: op_name, entry: entry.into(), skip: false, params: recorded });
+        job::save(host, &job)?;
+        result["job"] = json!({"name": job.name, "number": job.operations.len()});
+    }
+    Ok(result)
+}
+
+/// Every field an operation entry accepts, for [`job::fill`].
+pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
+    let own: &[&str] = match entry {
+        "rect" => RECT_KEYS,
+        "hole-pattern" => PATTERN_KEYS,
+        "model-bore" => bore::BORE_KEYS,
+        "sketch" => model::SKETCH_KEYS,
+        "sketch-slot" => slot::SLOT_KEYS,
+        "sketch-edge" => edge::EDGE_KEYS,
+        _ => &[],
+    };
+    own.iter().chain(FLAT_KEYS).copied().collect()
+}
+
+/// Plans one operation entry with its filled fields, for the dialog and for the job's post.
+pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::Map<String, Value>) -> Result<Planned, EntryError> {
+    let _ = &host;
+    let params = Value::Object(fields);
+    match entry {
+        "rect" => rect_plan(flat_input(params, RECT_KEYS)?, None),
+        "hole-pattern" => hole_pattern_plan(flat_input(params, PATTERN_KEYS)?),
+        other => Err(refuse("job", format!("`{other}` kann noch nicht in einen Job; das kommt mit FCam 0.6"))),
+    }
+}
+
+/// Runs an entry on its own, without a job.
+fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, EntryError> {
+    Ok(match entry {
         "about" => about(),
+        "setup" => job::setup(host, input(params)?)?,
+        "tool" => job::tool(host, input(params)?)?,
+        "job" => job::job(host, input(params)?)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
@@ -173,6 +258,8 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         "sketch-pocket" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Pocket))?,
         "sketch-contour" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Contour))?,
         "sketch-slot" => slot::sketch_slot(host, flat_input(params, slot::SLOT_KEYS)?)?,
+        "model-bore" => bore::model_bore(host, flat_input(params, bore::BORE_KEYS)?)?,
+        "sketch-edge" => edge::sketch_edge(host, flat_input(params, edge::EDGE_KEYS)?)?,
         other => {
             return Err(refuse(
                 "entry",
@@ -182,13 +269,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 ),
             ));
         }
-    };
-    if let Some(name) = file {
-        let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
-        host.write_file(NGC_GRANT, &name, text.as_bytes())?;
-        result["file"] = Value::String(name);
-    }
-    serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
+    })
 }
 
 fn input<T: DeserializeOwned>(params: Value) -> Result<T, EntryError> {
@@ -206,7 +287,7 @@ fn about() -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ToolInput {
+pub(crate) struct ToolInput {
     number: u32,
     diameter: f64,
     flute_length: f64,
@@ -223,7 +304,7 @@ impl ToolInput {
 /// A contour in work coordinates (mm): the part's outline as a polygon or as regions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ContourInput {
+pub(crate) struct ContourInput {
     #[serde(default)]
     polygon: Vec<[f64; 2]>,
     #[serde(default)]
@@ -255,7 +336,7 @@ struct ContourInput {
 /// A pocket in work coordinates (mm): the area to clear as a polygon with islands, or as regions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PocketInput {
+pub(crate) struct PocketInput {
     #[serde(default)]
     polygon: Vec<[f64; 2]>,
     /// Islands left standing inside `polygon`.
@@ -293,7 +374,7 @@ struct PocketInput {
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DrillInput {
+pub(crate) struct DrillInput {
     points: Vec<[f64; 2]>,
     tool: ToolInput,
     #[serde(default)]
@@ -326,7 +407,7 @@ fn outside() -> Side {
 fn yes() -> bool {
     true
 }
-fn linuxcnc() -> String {
+pub(crate) fn linuxcnc() -> String {
     "linuxcnc".into()
 }
 
@@ -365,26 +446,19 @@ fn heights(top: f64, bottom: f64, clearance: Option<f64>, retract: Option<f64>) 
 }
 
 /// What every entry hands on to [`finish`]: the operation and how to post it.
-struct Job<'a> {
-    name: String,
-    tool: Tool,
-    spindle_rpm: f64,
-    coolant: bool,
-    post: &'a str,
+pub(crate) struct Job<'a> {
+    pub(crate) name: String,
+    pub(crate) tool: Tool,
+    pub(crate) spindle_rpm: f64,
+    pub(crate) coolant: bool,
+    pub(crate) post: &'a str,
     /// Overrides the post's choice of canned drilling cycles.
-    canned_cycles: Option<bool>,
-    work_offset: Option<u8>,
-}
-
-/// Posts one operation, reads the program back against its toolpath and estimates its time.
-fn finish(job: Job<'_>, path: Toolpath, heights: &Heights) -> Result<Value, EntryError> {
-    verify(&path, heights)?;
-    let operation = Operation { name: job.name.clone(), tool: job.tool, spindle_rpm: job.spindle_rpm, coolant: job.coolant, path };
-    post_program(Program { name: job.name, operations: vec![operation], work_offset: job.work_offset }, job.post, job.canned_cycles)
+    pub(crate) canned_cycles: Option<bool>,
+    pub(crate) work_offset: Option<u8>,
 }
 
 /// Posts `program` (its toolpaths already verified), reads it back and estimates its time.
-fn post_program(program: Program, post: &str, canned_cycles: Option<bool>) -> Result<Value, EntryError> {
+pub(crate) fn post_program(program: Program, post: &str, canned_cycles: Option<bool>) -> Result<Value, EntryError> {
     let mut post = Post::builtin(post).ok_or_else(|| refuse("post", format!("no post `{post}`; the posts are {}", Post::BUILTIN.join(", "))))?;
     if let Some(canned) = canned_cycles {
         post.canned_cycles = canned;
@@ -406,7 +480,50 @@ fn post_program(program: Program, post: &str, canned_cycles: Option<bool>) -> Re
     }))
 }
 
+/// An entry's planned work, before posting: what a job collects from each operation and posts as
+/// one program. `extra` holds the entry's own result fields (`holes`, `profiles`, ...), merged
+/// into the result next to the G-code.
+pub(crate) struct Planned {
+    pub(crate) program: Program,
+    pub(crate) post: String,
+    /// Overrides the post's choice of canned drilling cycles.
+    pub(crate) canned_cycles: Option<bool>,
+    pub(crate) extra: serde_json::Map<String, Value>,
+}
+
+/// Verifies one operation's toolpath against its heights and wraps it as a one-operation plan.
+pub(crate) fn plan_one(job: Job<'_>, path: Toolpath, heights: &Heights) -> Result<Planned, EntryError> {
+    verify(&path, heights)?;
+    let operation = Operation { name: job.name.clone(), tool: job.tool, spindle_rpm: job.spindle_rpm, coolant: job.coolant, path };
+    Ok(Planned {
+        program: Program { name: job.name, operations: vec![operation], work_offset: job.work_offset },
+        post: job.post.to_owned(),
+        canned_cycles: job.canned_cycles,
+        extra: serde_json::Map::new(),
+    })
+}
+
+/// Posts a plan as the polygon entries return it: the G-code as one text.
+fn post_program_plan(planned: Planned) -> Result<Value, EntryError> {
+    let mut result = post_program(planned.program, &planned.post, planned.canned_cycles)?;
+    if let Value::Object(map) = &mut result {
+        map.extend(planned.extra);
+    }
+    Ok(result)
+}
+
+/// Posts a plan, reads it back, and returns the result with the G-code as a list of lines and the
+/// plan's own fields.
+pub(crate) fn post_planned(planned: Planned) -> Result<Value, EntryError> {
+    Ok(as_lines(post_program_plan(planned)?))
+}
+
 fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
+    post_program_plan(contour_plan(input)?)
+}
+
+/// [`contour_entry`] before posting.
+pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &[], &input.regions)?;
     let tool = input.tool.tool(ToolKind::FlatEndmill);
     let cut = Cut {
@@ -426,10 +543,15 @@ fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
         canned_cycles: None,
         work_offset: input.work_offset,
     };
-    finish(job, path, &cut.heights)
+    plan_one(job, path, &cut.heights)
 }
 
 fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
+    post_program_plan(pocket_plan(input)?)
+}
+
+/// [`pocket_entry`] before posting.
+pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &input.holes, &input.regions)?;
     let tool = input.tool.tool(ToolKind::FlatEndmill);
     let cut = Cut {
@@ -458,10 +580,15 @@ fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
         canned_cycles: None,
         work_offset: input.work_offset,
     };
-    finish(job, path, &cut.heights)
+    plan_one(job, path, &cut.heights)
 }
 
 fn drill_entry(input: DrillInput) -> Result<Value, EntryError> {
+    post_program_plan(drill_plan(input)?)
+}
+
+/// [`drill_entry`] before posting.
+pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
     if input.points.iter().flatten().any(|c| !c.is_finite()) {
         return Err(refuse("points", "every point must be two finite numbers"));
     }
@@ -484,7 +611,7 @@ fn drill_entry(input: DrillInput) -> Result<Value, EntryError> {
         canned_cycles: input.canned_cycles,
         work_offset: input.work_offset,
     };
-    finish(job, path, &cut.heights)
+    plan_one(job, path, &cut.heights)
 }
 
 // The entries below take only flat numbers, choices and checkboxes, so the app's plugin dialog
@@ -528,7 +655,7 @@ struct Flat {
     post: String,
 }
 
-fn one() -> u32 {
+pub(crate) fn one() -> u32 {
     1
 }
 fn twenty() -> f64 {
@@ -565,7 +692,7 @@ impl Flat {
 
 /// A rectangle from its corner (`x`, `y`) and its size, with an optional depth per pass.
 #[derive(Deserialize)]
-struct RectInput {
+pub(crate) struct RectInput {
     #[serde(default)]
     x: f64,
     #[serde(default)]
@@ -603,7 +730,7 @@ impl RectInput {
 }
 
 /// The G-code of a result as a list of lines, for the dialog's JSON view.
-fn as_lines(mut result: Value) -> Value {
+pub(crate) fn as_lines(mut result: Value) -> Value {
     if let Some(gcode) = result.get("gcode").and_then(Value::as_str) {
         let lines: Vec<Value> = gcode.lines().map(|l| Value::String(l.to_owned())).collect();
         result["gcode"] = Value::Array(lines);
@@ -616,23 +743,28 @@ fn as_lines(mut result: Value) -> Value {
 /// `kind`, and that entry keeps refusing the other kind's field. The grouped entry ignores it,
 /// because the dialog sends the defaults of both kinds.
 fn rect_entry(input: RectInput, fixed: Option<Kind>) -> Result<Value, EntryError> {
+    post_planned(rect_plan(input, fixed)?)
+}
+
+/// [`rect_entry`] before posting.
+pub(crate) fn rect_plan(input: RectInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
     match fixed.or(input.kind).unwrap_or(Kind::Contour) {
         Kind::Contour => rect_contour(input, fixed.is_some()),
         Kind::Pocket => rect_pocket(input, fixed.is_some()),
     }
 }
 
-fn rect_contour(input: RectInput, strict: bool) -> Result<Value, EntryError> {
+fn rect_contour(input: RectInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
     let mut map = input.input()?;
     map.insert("side".into(), json!(input.side.unwrap_or(Side::Outside)));
     map.insert("name".into(), json!("Rectangle contour"));
-    Ok(as_lines(contour_entry(self::input(Value::Object(map))?)?))
+    contour_plan(self::input(Value::Object(map))?)
 }
 
-fn rect_pocket(input: RectInput, strict: bool) -> Result<Value, EntryError> {
+fn rect_pocket(input: RectInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
@@ -641,12 +773,12 @@ fn rect_pocket(input: RectInput, strict: bool) -> Result<Value, EntryError> {
         map.insert("stepover".into(), json!(stepover));
     }
     map.insert("name".into(), json!("Rectangle pocket"));
-    Ok(as_lines(pocket_entry(self::input(Value::Object(map))?)?))
+    pocket_plan(self::input(Value::Object(map))?)
 }
 
 /// Holes on a grid: `columns` × `rows` from (`x`, `y`), `spacing_x` and `spacing_y` apart.
 #[derive(Deserialize)]
-struct HolePatternInput {
+pub(crate) struct HolePatternInput {
     #[serde(default)]
     x: f64,
     #[serde(default)]
@@ -673,6 +805,11 @@ struct HolePatternInput {
 const MAX_PATTERN_HOLES: u64 = 10_000;
 
 fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
+    post_planned(hole_pattern_plan(input)?)
+}
+
+/// [`hole_pattern`] before posting.
+pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, EntryError> {
     let (columns, rows) = (u64::from(input.columns), u64::from(input.rows));
     if columns == 0 || rows == 0 || columns * rows > MAX_PATTERN_HOLES {
         return Err(refuse("columns", format!("a pattern needs 1 to {MAX_PATTERN_HOLES} holes, columns × rows is {}", columns * rows)));
@@ -695,7 +832,7 @@ fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
     map.insert("dwell".into(), json!(input.dwell));
     map.insert("canned_cycles".into(), json!(input.canned_cycles));
     map.insert("name".into(), json!("Hole pattern"));
-    Ok(as_lines(drill_entry(self::input(Value::Object(map))?)?))
+    drill_plan(self::input(Value::Object(map))?)
 }
 
 /// The generated `craft:plugin` bindings. Their glue needs `unsafe`; nothing else in FCam does.
@@ -726,6 +863,18 @@ mod guest {
         fn run(&mut self, command: &str, args: Value) -> Result<Value, super::EntryError> {
             let text = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| super::EntryError::host(command, describe(&e)))?;
             serde_json::from_str(&text).map_err(|e| super::EntryError::host(command, format!("its reply is not JSON: {e}")))
+        }
+
+        fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, super::EntryError> {
+            craft::plugin::files::read_file(grant, path).map_err(|e| {
+                let reason = describe(&e);
+                let reason = if matches!(e, PluginError::PermissionDenied(_)) {
+                    format!("{reason}; is there a job of this name? Start one with „Aufspannung“ and „Neuer Job“, and give FCam its folder (grant `{grant}`) when installing it")
+                } else {
+                    reason
+                };
+                super::EntryError::host(super::job::READ_FILE, reason)
+            })
         }
 
         fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), super::EntryError> {
@@ -1094,7 +1243,7 @@ mod tests {
         let shown: Value = serde_json::from_str(&execute_with(&mut folder, "rect-pocket", &pocket_params(json!("Deckel 2"))).unwrap()).unwrap();
         assert_eq!(shown["file"], "Deckel 2.ngc", "a name without an ending gets .ngc");
         let [(grant, path, text)] = &folder.written[..] else { panic!("one file, got {:?}", folder.written) };
-        assert_eq!((grant.as_str(), path.as_str()), ("ngc", "Deckel 2.ngc"));
+        assert_eq!((grant.as_str(), path.as_str()), ("cam", "Deckel 2.ngc"));
         let lines: Vec<&str> = shown["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
         assert_eq!(text.lines().collect::<Vec<_>>(), lines, "the file holds exactly the program the dialog shows");
         assert!(text.ends_with('\n') && text.contains("M30"));
@@ -1139,5 +1288,18 @@ mod tests {
     fn a_host_without_the_folder_fails_the_entry_as_a_file_write() {
         let e = execute("rect-pocket", &pocket_params(json!("teil.ngc"))).unwrap_err();
         assert_eq!(e.command.as_deref(), Some("files.write-file"));
+    }
+
+    #[test]
+    fn a_plan_posts_to_the_same_program_as_its_entry_with_its_own_fields() {
+        let params = json!({"polygon": [[0, 0], [40, 0], [40, 30], [0, 30]], "tool": {"number": 1, "diameter": 6, "flute_length": 20}, "bottom": -5, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000});
+        let entry = run("contour", params.clone()).unwrap();
+        let mut planned = contour_plan(serde_json::from_value(params).unwrap()).unwrap();
+        planned.extra.insert("profiles".into(), json!([0]));
+        let posted = post_planned(planned).unwrap();
+        let lines: Vec<&str> = entry["gcode"].as_str().unwrap().lines().collect();
+        assert_eq!(posted["gcode"], json!(lines));
+        assert_eq!(posted["profiles"], json!([0]));
+        assert_eq!(posted["seconds"], entry["seconds"]);
     }
 }
