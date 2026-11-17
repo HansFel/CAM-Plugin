@@ -332,6 +332,30 @@ fn the_plan_posts_the_same_as_the_bore_entry() {
 }
 
 #[test]
+fn the_positions_name_the_bores_to_machine() {
+    let one = run(&mut plate(), json!({"body": "Body1", "diameter": 12, "tool_diameter": 8, "at": "0, 0"})).unwrap();
+    assert_eq!(one["holes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["holes"][0]["x"], 0.0);
+    assert_eq!(one["holes"][0]["y"], 0.0);
+    let both = run(&mut plate(), json!({"body": "Body1", "diameter": 12, "tool_diameter": 8, "at": "0, 0; 0, 30"})).unwrap();
+    assert_eq!(both["holes"].as_array().unwrap().len(), 2);
+    // A point that hits no hole names itself; two sizes among the listed holes need a diameter.
+    let e = run(&mut plate(), json!({"body": "Body1", "diameter": 12, "tool_diameter": 8, "at": "10, 10"})).unwrap_err();
+    assert_eq!(e.field, "at");
+    assert!(e.reason.contains("X10 Y10"), "{}", e.reason);
+    let e = run(&mut plate(), json!({"body": "Body1", "tool_diameter": 8, "at": "0, 0; 30, 0"})).unwrap_err();
+    assert_eq!(e.field, "diameter");
+    // The same positions plan the same program twice.
+    fn planned(params: &Value) -> String {
+        let input: BoreInput = crate::flat_input(params.clone(), BORE_KEYS).unwrap();
+        serde_json::to_string(&crate::post_planned(model_bore_plan(&mut plate(), input).unwrap()).unwrap()).unwrap()
+    }
+    let params = json!({"body": "Body1", "diameter": 12, "tool_diameter": 8, "at": "0, 0; 0, 30"});
+    assert_eq!(planned(&params), planned(&params));
+    assert_eq!(planned(&params), serde_json::to_string(&run(&mut plate(), params).unwrap()).unwrap());
+}
+
+#[test]
 fn the_model_gives_the_depth_and_the_dialog_gives_the_rest() {
     // `top` and `depth` come from each bore, not from the call.
     let e = run(&mut plate(), json!({"body": "Body1", "tool_diameter": 8, "top": 0})).unwrap_err();

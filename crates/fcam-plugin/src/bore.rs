@@ -24,6 +24,7 @@ use crate::model::{self, Bore};
 pub(crate) const BORE_KEYS: &[&str] = &[
     "body",
     "diameter",
+    "at",
     "kind",
     "pitch",
     "climb",
@@ -209,11 +210,14 @@ pub(crate) fn model_bore_plan(host: &mut dyn Host, input: BoreInput) -> Result<P
     if all.is_empty() {
         return Err(refuse("body", format!("`{}` has no hole FCam can machine from above{}", input.body, notes(&skipped))));
     }
-    let diameter = selected_diameter(&input, &all)?;
-    let chosen: Vec<&Bore> = all.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
+    let points = model::positions(input.at.as_deref())?;
+    let candidates = model::selected_holes(&all, points.as_deref())?;
+    let diameter = selected_diameter(&input, &candidates)?;
+    let chosen: Vec<&Bore> = candidates.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
     if chosen.is_empty() {
-        let list: Vec<String> = sizes(&all).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
-        return Err(refuse("diameter", format!("`{}` has no Ø{} hole; it has {}", input.body, mm(diameter), list.join(", "))));
+        let list: Vec<String> = sizes(&candidates).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
+        let place = if points.is_some() { " at the listed positions" } else { "" };
+        return Err(refuse("diameter", format!("`{}` has no Ø{} hole{place}; it has {}", input.body, mm(diameter), list.join(", "))));
     }
 
     // The kind's own checks and settings. The other kind's fields are ignored, because the dialog
@@ -391,6 +395,9 @@ pub(crate) struct BoreInput {
     body: String,
     /// Only holes of this diameter (mm); needed when the body has holes of several sizes.
     diameter: Option<f64>,
+    /// The holes to machine, as X, Y positions in model mm: `"50, 30; 50, -30"`. Empty or none:
+    /// every hole of `diameter` (or the body's only size).
+    at: Option<String>,
     /// `helix` (a plain bore, the default), `thread` (a milled thread) or `tap` (a tapped thread).
     #[serde(default)]
     kind: Option<BoreKind>,

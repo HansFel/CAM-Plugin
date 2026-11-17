@@ -162,12 +162,53 @@ pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) 
     (found, skipped)
 }
 
+/// A listed hole position must hit a hole's axis within this (mm, model XY).
+pub(crate) const AT_TOL: f64 = 0.05;
+/// Most positions one call may list.
+const MAX_AT: usize = 500;
+
+/// The hole positions of an entry's `at` field, in model XY (mm): pairs split by `;`, X and Y by
+/// `,` (`.` as the decimal point, spaces ignored). Empty text is no list.
+pub(crate) fn positions(text: Option<&str>) -> Result<Option<Vec<Vec2>>, EntryError> {
+    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+    let mut points = Vec::new();
+    for pair in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let mut parts = pair.split(',');
+        let (Some(x), Some(y), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(refuse("at", format!("`{pair}` ist kein Punkt aus X und Y, z. B. `50, 30`")));
+        };
+        let number = |value: &str| value.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        let (Some(x), Some(y)) = (number(x), number(y)) else {
+            return Err(refuse("at", format!("`{pair}` hat keine zwei endlichen Zahlen")));
+        };
+        points.push(Vec2 { x, y });
+        if points.len() > MAX_AT {
+            return Err(refuse("at", format!("höchstens {MAX_AT} Positionen")));
+        }
+    }
+    Ok((!points.is_empty()).then_some(points))
+}
+
+/// The holes whose axis passes within [`AT_TOL`] of one of `points`; `None` keeps every hole. A
+/// point that matches no hole is refused, naming it.
+pub(crate) fn selected_holes(bores: &[Bore], points: Option<&[Vec2]>) -> Result<Vec<Bore>, EntryError> {
+    let near = |b: &Bore, p: Vec2| ((b.x - p.x).powi(2) + (b.y - p.y).powi(2)).sqrt() <= AT_TOL + 1e-9;
+    let Some(points) = points else { return Ok(bores.to_vec()) };
+    for p in points {
+        if !bores.iter().any(|b| near(b, *p)) {
+            return Err(refuse("at", format!("keine Bohrung bei X{} Y{}", mm(p.x), mm(p.y))));
+        }
+    }
+    Ok(bores.iter().filter(|b| points.iter().any(|p| near(b, *p))).cloned().collect())
+}
+
 /// The keys `model-holes` takes: its own fields and the tool, feed, post and work-zero fields it
 /// parses itself (it does not use [`Flat`]). Claude wires this into `entry_keys`; until then it is
 /// unused outside the tests.
 pub(crate) const HOLES_KEYS: &[&str] = &[
     "body",
     "diameter",
+    "at",
     "breakthrough",
     "peck",
     "dwell",
@@ -191,6 +232,9 @@ pub(crate) struct HolesInput {
     body: String,
     /// Only holes of this diameter (mm); needed when the body has holes of several sizes.
     diameter: Option<f64>,
+    /// The holes to machine, as X, Y positions in model mm: `"50, 30; 50, -30"`. Empty or none:
+    /// every hole of `diameter` (or the body's only size).
+    at: Option<String>,
     /// How far a drill goes past the bottom of a through hole (mm).
     #[serde(default = "one_mm")]
     breakthrough: f64,
@@ -271,11 +315,13 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
     if all.is_empty() {
         return Err(refuse("body", format!("`{}` has no hole FCam can drill from above{}", input.body, notes(&skipped))));
     }
+    let points = positions(input.at.as_deref())?;
+    let candidates = selected_holes(&all, points.as_deref())?;
     let diameter = match input.diameter {
         Some(d) if d.is_finite() && d > 0.0 => d,
         Some(_) => return Err(refuse("diameter", "the diameter must be above 0 mm")),
         None => {
-            let sizes = sizes(&all);
+            let sizes = sizes(&candidates);
             match sizes.as_slice() {
                 [(d, _)] => *d,
                 _ => {
@@ -293,10 +339,11 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             }
         }
     };
-    let chosen: Vec<&Bore> = all.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
+    let chosen: Vec<&Bore> = candidates.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
     if chosen.is_empty() {
-        let list: Vec<String> = sizes(&all).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
-        return Err(refuse("diameter", format!("`{}` has no Ø{} hole; it has {}", input.body, mm(diameter), list.join(", "))));
+        let list: Vec<String> = sizes(&candidates).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
+        let place = if points.is_some() { " at the listed positions" } else { "" };
+        return Err(refuse("diameter", format!("`{}` has no Ø{} hole{place}; it has {}", input.body, mm(diameter), list.join(", "))));
     }
 
     // The drill's point: a through hole is drilled until its full diameter is `breakthrough`
