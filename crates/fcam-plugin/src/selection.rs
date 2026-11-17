@@ -3,6 +3,11 @@
 //! vertices, the sketch and the curves of selected sketch curves, and the selected hole
 //! cylinders and planar faces for the entries that use them.
 //!
+//! On SolidCraft 0.44 and later the dialog has a selection field, [`PICKS`]: the user picks in
+//! the viewport and the entry gets the app's references (`select.set`'s form). They stand for the
+//! selection: a face's name and surface come from `model.faces`, a sketch's name from
+//! `sketch.inspect`, and the same rules fill the same fields.
+//!
 //! A field the user filled in always wins; the selection only fills an empty one. What it fills
 //! is written into the operation's fields before they are planned, so a job records the resolved
 //! names and plans the same operation again without the selection.
@@ -13,6 +18,11 @@ use super::{EntryError, Host, refuse};
 
 /// The app command that reads the selection, listed in the manifest's `runtime.commands`.
 pub(crate) const SELECTION_GET: &str = "selection.get";
+
+/// The operation entries' selection field: what was picked in the viewport, in pick order.
+pub(crate) const PICKS: &str = "geometry";
+/// Most picks one operation takes.
+const MAX_PICKS: usize = 2_000;
 
 /// One selected item, as much of it as FCam uses.
 #[derive(Clone, Debug, PartialEq)]
@@ -86,6 +96,84 @@ fn item(v: &Value) -> Item {
         Some("sketch_point" | "sketch_midpoint") => Item::SketchPoint { position: point(v.get("position")) },
         Some("profile") => sketch_name(v).map_or(Item::Other, |sketch| Item::Profile { sketch, index: v.get("index").and_then(Value::as_u64) }),
         _ => Item::Other,
+    }
+}
+
+/// The picks of the selection field, as the items [`picked`] reads: `None` when the field is
+/// absent or empty. Removes the field, so the entry never sees it.
+fn given(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<Vec<Item>>, EntryError> {
+    let refs = match fields.remove(PICKS) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(refs)) => refs,
+        Some(_) => return Err(refuse(PICKS, "die Auswahl ist eine Liste von Modellteilen")),
+    };
+    if refs.is_empty() {
+        return Ok(None);
+    }
+    if refs.len() > MAX_PICKS {
+        return Err(refuse(PICKS, format!("{} Teile ausgewählt; höchstens {MAX_PICKS}", refs.len())));
+    }
+    let mut faces: Vec<(String, Vec<Value>)> = Vec::new();
+    let mut sketches: Vec<(u64, String)> = Vec::new();
+    let mut items = Vec::with_capacity(refs.len());
+    for r in &refs {
+        let kind = r.get("type").and_then(Value::as_str).unwrap_or_default();
+        let mut v = r.clone();
+        match kind {
+            "body" | "edge" => {}
+            "face" => {
+                let (Some(body), Some(index)) = (r.get("body").and_then(Value::as_str), r.get("index").and_then(Value::as_u64)) else {
+                    return Err(refuse(PICKS, "eine ausgewählte Fläche nennt weder Körper noch Nummer; neu auswählen"));
+                };
+                if !faces.iter().any(|(b, _)| b == body) {
+                    let reply = host.run("model.faces", json!({"body": body}))?;
+                    let rows = reply
+                        .get("faces")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .ok_or_else(|| EntryError::host("model.faces", "the reply has no `faces` list"))?;
+                    faces.push((body.to_owned(), rows));
+                }
+                let row = faces
+                    .iter()
+                    .find(|(b, _)| b == body)
+                    .and_then(|(_, rows)| rows.iter().find(|f| f.get("index").and_then(Value::as_u64) == Some(index)))
+                    .ok_or_else(|| refuse(PICKS, format!("{body} hat keine Fläche {index} mehr; neu auswählen")))?;
+                v["name"] = row.get("name").cloned().unwrap_or(Value::Null);
+                v["surface"] = face_surface(row);
+            }
+            "profile" | "sketch_curve" | "external_sketch_curve" => {
+                let id =
+                    r.get("sketch").and_then(Value::as_u64).ok_or_else(|| refuse(PICKS, "eine Auswahl aus einer Skizze nennt ihre Skizze nicht"))?;
+                let name = match sketches.iter().find(|(s, _)| *s == id) {
+                    Some((_, name)) => name.clone(),
+                    None => {
+                        let reply = host.run("sketch.inspect", json!({"sketch": id}))?;
+                        let name = reply.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map_or_else(|| id.to_string(), str::to_owned);
+                        sketches.push((id, name.clone()));
+                        name
+                    }
+                };
+                v["sketch_name"] = Value::String(name);
+                if kind == "external_sketch_curve" {
+                    v["type"] = Value::String("sketch_curve".into());
+                }
+            }
+            other => return Err(refuse(PICKS, format!("FCam verwendet hier keine Auswahl vom Typ `{other}`"))),
+        }
+        items.push(item(&v));
+    }
+    Ok(Some(items))
+}
+
+/// A `model.faces` row's surface, as `selection.get` gives it.
+fn face_surface(row: &Value) -> Value {
+    match (row.get("plane_normal").filter(|n| !n.is_null()), row.get("cylinder").filter(|c| !c.is_null())) {
+        (Some(normal), _) => {
+            json!({"type": "plane", "point": row.get("point").filter(|p| !p.is_null()).or_else(|| row.get("centroid")), "normal": normal})
+        }
+        (None, Some(c)) => json!({"type": "cylinder", "origin": c.get("origin"), "axis": c.get("axis"), "radius": c.get("radius")}),
+        (None, None) => Value::Null,
     }
 }
 
@@ -290,10 +378,12 @@ const MODEL_EDGE_ENTRIES: &[&str] = &["sketch"];
 /// The entries that take hole positions (`at`).
 const AT_ENTRIES: &[&str] = &["model-holes", "model-bore"];
 
-/// Fills `entry`'s empty geometry fields from the selection: `body` for the model entries,
-/// `sketch` (and `curves` or `profiles`) for the sketch entries. Reads the selection only when such a field is
-/// empty, and says which field it could not fill.
+/// Fills `entry`'s empty geometry fields from the picks of [`PICKS`], else from the selection:
+/// `body` for the model entries, `sketch` (and `curves` or `profiles`) for the sketch entries.
+/// Reads the selection only when such a field is empty and nothing was picked, and says which
+/// field it could not fill.
 pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<(), EntryError> {
+    let given = given(host, fields)?;
     let model_edges = MODEL_EDGE_ENTRIES.contains(&entry);
     let typed_edges = model_edges && !(empty(fields, "edges") && empty(fields, "face"));
     let wants_body = (BODY_ENTRIES.contains(&entry) || typed_edges) && empty(fields, "body");
@@ -304,10 +394,13 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         return Ok(());
     }
     // Hole positions are optional: a selection the host cannot give leaves them empty (every hole).
-    let items = match picked(host) {
-        Ok(items) => items,
-        Err(_) if !wants_body && !wants_sketch => return Ok(()),
-        Err(e) => return Err(e),
+    let items = match given {
+        Some(items) => items,
+        None => match picked(host) {
+            Ok(items) => items,
+            Err(_) if !wants_body && !wants_sketch => return Ok(()),
+            Err(e) => return Err(e),
+        },
     };
     if wants_body {
         let name = body(&items)?

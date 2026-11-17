@@ -1256,6 +1256,17 @@ mod tests {
                     ("boolean", false) => &[],
                     ("string", true) => &["enum"],
                     ("string", false) => &["minLength", "maxLength"],
+                    // A selection field (SolidCraft 0.44): version 1, categories the app knows.
+                    ("array", false) => {
+                        let pick = &p["x-solidcraft-selection"];
+                        assert_eq!(pick["version"], 1, "{name}.{key}");
+                        for c in pick["accept"].as_array().unwrap() {
+                            let known = ["profile", "edge", "face", "body", "sketch_point", "sketch_curve"];
+                            assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
+                        }
+                        assert_eq!(key, selection::PICKS, "{name}: the selection field is `{}`", selection::PICKS);
+                        &["minItems", "maxItems", "x-solidcraft-selection"]
+                    }
                     _ => panic!("{name}.{key}: the dialog draws no {kind} field"),
                 };
                 for k in p.as_object().unwrap().keys() {

@@ -12,14 +12,29 @@ struct Picks {
     selection: Vec<Value>,
     reads: usize,
     files: BTreeMap<String, Vec<u8>>,
+    /// The commands run besides `selection.get`, in order.
+    calls: Vec<String>,
 }
 
 impl Host for Picks {
-    fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+    fn run(&mut self, command: &str, params: Value) -> Result<Value, EntryError> {
         match command {
             "selection.get" => {
                 self.reads += 1;
                 Ok(json!({"count": self.selection.len(), "items": self.selection}))
+            }
+            // The block of `top_face` and `hole_wall` as `model.faces` lists it, and sketch 10.
+            "model.faces" => {
+                self.calls.push(command.into());
+                Ok(json!({"body": params["body"], "faces": [
+                    {"index": 0, "name": "Extrude1.end", "exact": true, "area": 1200, "centroid": [20, 15, 20],
+                     "plane_normal": [0, 0, 1], "point": [10, 10, 20]},
+                    {"index": 6, "name": "Hole1.wall", "exact": true, "area": 628.3, "centroid": [20, 15, 10], "plane_normal": null,
+                     "point": [25, 15, 10], "cylinder": {"origin": [20, 15, 0], "axis": [0, 0, 1], "radius": 5}}]}))
+            }
+            "sketch.inspect" if params["sketch"] == 10 => {
+                self.calls.push(command.into());
+                Ok(json!({"id": 10, "name": "CAM_Absatz", "status": "solved"}))
             }
             other => Err(EntryError::host(other, "no design in this test")),
         }
@@ -210,4 +225,68 @@ fn selected_model_edges_or_one_planar_face_stand_for_the_sketch() {
     let unnamed = json!({"kind": "face", "body": "Body1", "surface": {"type": "plane", "point": [0, 0, 0], "normal": [0, 0, 1]}});
     let items = picked(&mut picks(json!([unnamed]))).unwrap();
     assert!(plane_face(&items).unwrap_err().reason.contains("Kanten"));
+}
+
+/// What the dialog's selection field sends (SolidCraft 0.44): `select.set` references.
+fn pick_face(index: u64) -> Value {
+    json!({"type": "face", "body": "Body1", "index": index, "point": [10, 10, 20]})
+}
+
+#[test]
+fn picked_profiles_and_curves_name_their_sketch_and_fill_its_numbers_and_ids() {
+    let mut host = picks(json!([]));
+    let mut f = fields(json!({"geometry": [
+        {"type": "profile", "sketch": 10, "index": 2}, {"type": "profile", "sketch": 10, "index": 0}], "depth": 2}));
+    fill(&mut host, "sketch", &mut f).unwrap();
+    assert_eq!((f["sketch"].as_str(), f["profiles"].as_str(), f.get("geometry")), (Some("CAM_Absatz"), Some("2, 0"), None));
+    // One look-up per sketch, and the selection is not read: the picks stand for it.
+    assert_eq!((host.calls.as_slice(), host.reads), (["sketch.inspect".to_owned()].as_slice(), 0));
+
+    let mut f = fields(json!({"geometry": [
+        {"type": "external_sketch_curve", "sketch": 10, "id": "c4"}, {"type": "external_sketch_curve", "sketch": 10, "id": "c1"}]}));
+    fill(&mut picks(json!([])), "sketch-slot", &mut f).unwrap();
+    assert_eq!((f["sketch"].as_str(), f["curves"].as_str()), (Some("CAM_Absatz"), Some("c4, c1")));
+}
+
+#[test]
+fn a_picked_face_is_named_from_model_faces_and_a_hole_wall_gives_its_position() {
+    let mut host = picks(json!([]));
+    let mut f = fields(json!({"geometry": [pick_face(0)], "depth": 2}));
+    fill(&mut host, "sketch", &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f["face"].as_str(), f.get("sketch")), (Some("Body1"), Some("Extrude1.end"), None));
+
+    let mut f = fields(json!({"geometry": [pick_face(6), pick_face(6)]}));
+    fill(&mut host, "model-holes", &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f["at"].as_str()), (Some("Body1"), Some("20, 15")));
+    // A picked body alone: every hole of it.
+    let mut f = fields(json!({"geometry": [{"type": "body", "name": "Body1"}]}));
+    fill(&mut host, "model-bore", &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f.get("at")), (Some("Body1"), None));
+    assert_eq!(host.reads, 0);
+}
+
+#[test]
+fn picked_edges_stand_for_the_sketch_and_a_typed_field_still_wins() {
+    let edge = |i: u64| json!({"type": "edge", "body": "Body1", "index": i, "point": [0, 0, 20]});
+    let mut f = fields(json!({"geometry": [edge(4), edge(2)], "depth": 2}));
+    fill(&mut picks(json!([])), "sketch", &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f["edges"].as_str()), (Some("Body1"), Some("4, 2")));
+
+    let mut f = fields(json!({"geometry": [pick_face(0)], "body": "Body7"}));
+    fill(&mut picks(json!([])), "model-face", &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f.get("geometry")), (Some("Body7"), None));
+}
+
+#[test]
+fn picks_fcam_cannot_use_are_refused_on_the_selection_field() {
+    let refused = |geometry: Value| fill(&mut picks(json!([])), "sketch", &mut fields(json!({"geometry": geometry, "depth": 2}))).unwrap_err();
+    assert_eq!(refused(json!([{"type": "vertex", "body": "Body1", "point": [0, 0, 0]}])).field, "geometry");
+    assert_eq!(refused(json!([pick_face(99)])).field, "geometry");
+    assert_eq!(refused(json!([{"type": "face", "body": "Body1", "point": [0, 0, 0]}])).field, "geometry");
+    assert_eq!(refused(json!([{"type": "profile", "index": 0}])).field, "geometry");
+    assert_eq!(refused(json!("Body1")).field, "geometry");
+    // A profile and a face: the sketch is machined, the face is not taken as well.
+    let mut f = fields(json!({"geometry": [{"type": "profile", "sketch": 10, "index": 0}, pick_face(0)], "depth": 2}));
+    fill(&mut picks(json!([])), "sketch", &mut f).unwrap();
+    assert_eq!((f["sketch"].as_str(), f.get("face")), (Some("CAM_Absatz"), None));
 }
