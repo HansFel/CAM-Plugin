@@ -100,8 +100,9 @@ fn item(v: &Value) -> Item {
 }
 
 /// The picks of the selection field, as the items [`picked`] reads: `None` when the field is
-/// absent or empty. Removes the field, so the entry never sees it.
-fn given(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<Vec<Item>>, EntryError> {
+/// absent or empty. Removes the field, so the entry never sees it. For a drilling entry
+/// ([`POINT_ENTRIES`]) a picked sketch circle is its centre, as a sketch point.
+fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<Vec<Item>>, EntryError> {
     let refs = match fields.remove(PICKS) {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(refs)) => refs,
@@ -114,7 +115,7 @@ fn given(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<
         return Err(refuse(PICKS, format!("{} Teile ausgewählt; höchstens {MAX_PICKS}", refs.len())));
     }
     let mut faces: Vec<(String, Vec<Value>)> = Vec::new();
-    let mut sketches: Vec<(u64, String)> = Vec::new();
+    let mut sketches: Vec<(u64, Value)> = Vec::new();
     let mut items = Vec::with_capacity(refs.len());
     for r in &refs {
         let kind = r.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -142,20 +143,42 @@ fn given(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<
                 v["name"] = row.get("name").cloned().unwrap_or(Value::Null);
                 v["surface"] = face_surface(row);
             }
-            "profile" | "sketch_curve" | "external_sketch_curve" => {
+            "profile" | "sketch_curve" | "external_sketch_curve" | "sketch_point" | "external_sketch_point" => {
                 let id =
                     r.get("sketch").and_then(Value::as_u64).ok_or_else(|| refuse(PICKS, "eine Auswahl aus einer Skizze nennt ihre Skizze nicht"))?;
-                let name = match sketches.iter().find(|(s, _)| *s == id) {
-                    Some((_, name)) => name.clone(),
-                    None => {
-                        let reply = host.run("sketch.inspect", json!({"sketch": id}))?;
-                        let name = reply.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map_or_else(|| id.to_string(), str::to_owned);
-                        sketches.push((id, name.clone()));
-                        name
-                    }
-                };
+                if !sketches.iter().any(|(s, _)| *s == id) {
+                    let reply = host.run("sketch.inspect", json!({"sketch": id}))?;
+                    sketches.push((id, reply));
+                }
+                let reply = sketches.iter().find(|(s, _)| *s == id).map(|(_, r)| r).unwrap_or(&Value::Null);
+                let name = reply.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()).map_or_else(|| id.to_string(), str::to_owned);
                 v["sketch_name"] = Value::String(name);
-                if kind == "external_sketch_curve" {
+                let curve = kind.ends_with("sketch_curve");
+                let point_id = match kind {
+                    "sketch_point" | "external_sketch_point" => r.get("id").and_then(Value::as_str),
+                    // A drilling entry takes a circle as the hole at its centre.
+                    _ if curve && POINT_ENTRIES.contains(&entry) => {
+                        let cid = r.get("id").and_then(Value::as_str).unwrap_or_default();
+                        let row = reply
+                            .get("curves")
+                            .and_then(Value::as_array)
+                            .and_then(|cs| cs.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(cid)));
+                        match row {
+                            Some(c) if c.get("type").and_then(Value::as_str) == Some("circle") => c.get("center").and_then(Value::as_str),
+                            _ => return Err(refuse(PICKS, format!("`{cid}` ist kein Kreis; zum Bohren Kreise oder Punkte wählen"))),
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(pid) = point_id {
+                    let world = reply
+                        .get("points")
+                        .and_then(Value::as_array)
+                        .and_then(|ps| ps.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(pid)))
+                        .and_then(|p| p.get("world"))
+                        .ok_or_else(|| refuse(PICKS, format!("die Skizze hat keinen Punkt `{pid}`; neu auswählen")))?;
+                    v = json!({"type": "sketch_point", "position": world});
+                } else if kind == "external_sketch_curve" {
                     v["type"] = Value::String("sketch_curve".into());
                 }
             }
@@ -350,6 +373,24 @@ pub(crate) fn positions(items: &[Item]) -> Result<Option<String>, EntryError> {
     Ok((!found.is_empty()).then(|| found.iter().map(|p| format!("{}, {}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join("; ")))
 }
 
+/// The picked sketch points' and circle centres' model XY as the `at` field takes it, once each
+/// and in pick order. Anything else picked, or nothing, is refused.
+pub(crate) fn drill_points(items: &[Item]) -> Result<String, EntryError> {
+    let mut found: Vec<[f64; 2]> = Vec::new();
+    for it in items {
+        let Item::SketchPoint { position: Some(p) } = it else {
+            return Err(refuse(PICKS, "zum Bohren nur Skizzenpunkte oder Kreise wählen"));
+        };
+        if !found.iter().any(|f| (f[0] - p[0]).hypot(f[1] - p[1]) < 1e-6) {
+            found.push([p[0], p[1]]);
+        }
+    }
+    if found.is_empty() {
+        return Err(refuse(PICKS, "Skizzenpunkte oder Kreise wählen"));
+    }
+    Ok(found.iter().map(|p| format!("{}, {}", num(p[0]), num(p[1]))).collect::<Vec<_>>().join("; "))
+}
+
 /// A coordinate as text: at most 4 decimals, no trailing zeros, no `-0`.
 fn num(x: f64) -> String {
     let r = (x * 1e4).round() / 1e4;
@@ -377,13 +418,23 @@ const PROFILE_ENTRIES: &[&str] = &["sketch", "sketch-edge"];
 const MODEL_EDGE_ENTRIES: &[&str] = &["sketch"];
 /// The entries that take hole positions (`at`).
 const AT_ENTRIES: &[&str] = &["model-holes", "model-bore"];
+/// The entries that drill at picked sketch points and circle centres (`at`, model XY).
+const POINT_ENTRIES: &[&str] = &["hole-pattern"];
 
 /// Fills `entry`'s empty geometry fields from the picks of [`PICKS`], else from the selection:
 /// `body` for the model entries, `sketch` (and `curves` or `profiles`) for the sketch entries.
 /// Reads the selection only when such a field is empty and nothing was picked, and says which
 /// field it could not fill.
 pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<(), EntryError> {
-    let given = given(host, fields)?;
+    let given = given(host, entry, fields)?;
+    if POINT_ENTRIES.contains(&entry) {
+        if let Some(items) = given
+            && empty(fields, "at")
+        {
+            fields.insert("at".into(), Value::String(drill_points(&items)?));
+        }
+        return Ok(());
+    }
     let model_edges = MODEL_EDGE_ENTRIES.contains(&entry);
     let typed_edges = model_edges && !(empty(fields, "edges") && empty(fields, "face"));
     let wants_body = (BODY_ENTRIES.contains(&entry) || typed_edges) && empty(fields, "body");

@@ -32,9 +32,12 @@ impl Host for Picks {
                     {"index": 6, "name": "Hole1.wall", "exact": true, "area": 628.3, "centroid": [20, 15, 10], "plane_normal": null,
                      "point": [25, 15, 10], "cylinder": {"origin": [20, 15, 0], "axis": [0, 0, 1], "radius": 5}}]}))
             }
+            // Sketch 10 on a plane at Z 20: point p1, and circle c2 around p2.
             "sketch.inspect" if params["sketch"] == 10 => {
                 self.calls.push(command.into());
-                Ok(json!({"id": 10, "name": "CAM_Absatz", "status": "solved"}))
+                Ok(json!({"id": 10, "name": "CAM_Absatz", "status": "solved",
+                    "points": [{"id": "p1", "at": [5, 5], "world": [5, 5, 20]}, {"id": "p2", "at": [30, 10], "world": [30, 10, 20]}],
+                    "curves": [{"id": "c2", "type": "circle", "center": "p2", "radius": 3}, {"id": "c4", "type": "line", "start": "p1", "end": "p2"}]}))
             }
             other => Err(EntryError::host(other, "no design in this test")),
         }
@@ -289,4 +292,25 @@ fn picks_fcam_cannot_use_are_refused_on_the_selection_field() {
     let mut f = fields(json!({"geometry": [{"type": "profile", "sketch": 10, "index": 0}, pick_face(0)], "depth": 2}));
     fill(&mut picks(json!([])), "sketch", &mut f).unwrap();
     assert_eq!((f["sketch"].as_str(), f.get("face")), (Some("CAM_Absatz"), None));
+}
+
+#[test]
+fn picked_sketch_points_and_circles_are_the_drilling_positions_once_each() {
+    let mut host = picks(json!([]));
+    let point = |id: &str| json!({"type": "external_sketch_point", "sketch": 10, "id": id});
+    let circle = json!({"type": "external_sketch_curve", "sketch": 10, "id": "c2"});
+    let mut f = fields(json!({"geometry": [point("p1"), circle, point("p2")], "depth": 5}));
+    fill(&mut host, "hole-pattern", &mut f).unwrap();
+    // p2 is the circle's centre too: drilled once. One look-up for the sketch.
+    assert_eq!((f["at"].as_str(), f.get("geometry")), (Some("5, 5; 30, 10"), None));
+    assert_eq!((host.calls.len(), host.reads), (1, 0));
+
+    // A line is no hole, an unknown point is gone; nothing picked leaves the grid alone.
+    let refused = |g: Value| fill(&mut picks(json!([])), "hole-pattern", &mut fields(json!({"geometry": g}))).unwrap_err();
+    assert!(refused(json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c4"}])).reason.contains("kein Kreis"));
+    assert_eq!(refused(json!([point("p9")])).field, "geometry");
+    assert_eq!(refused(json!([pick_face(0)])).field, "geometry");
+    let mut f = fields(json!({"columns": 2, "spacing_x": 10}));
+    fill(&mut picks(json!([])), "hole-pattern", &mut f).unwrap();
+    assert!(f.get("at").is_none());
 }

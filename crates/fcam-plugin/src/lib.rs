@@ -702,7 +702,8 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 /// of a struct with a flattened part, so [`flat_input`] does.
 const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "feed", "spindle_rpm", "coolant", "post"];
 const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind"];
-const PATTERN_KEYS: &[&str] = &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "peck", "dwell", "canned_cycles"];
+const PATTERN_KEYS: &[&str] =
+    &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
 
 fn flat_input<T: DeserializeOwned>(params: Value, keys: &[&str]) -> Result<T, EntryError> {
     if let Some(map) = params.as_object()
@@ -856,9 +857,21 @@ fn rect_pocket(input: RectInput, strict: bool) -> Result<Planned, EntryError> {
     pocket_plan(self::input(Value::Object(map))?)
 }
 
-/// Holes on a grid: `columns` × `rows` from (`x`, `y`), `spacing_x` and `spacing_y` apart.
+/// Holes on a grid: `columns` × `rows` from (`x`, `y`), `spacing_x` and `spacing_y` apart; or at
+/// the model positions `at` (picked sketch points and circle centres), less the work zero.
 #[derive(Deserialize)]
 pub(crate) struct HolePatternInput {
+    /// Model XY of each hole (`"x, y; x, y"`), instead of the grid.
+    #[serde(default)]
+    at: Option<String>,
+    #[serde(default)]
+    zero_x: f64,
+    #[serde(default)]
+    zero_y: f64,
+    /// Read so a job's setup can pass it; the holes' top is `top`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    zero_z: f64,
     #[serde(default)]
     x: f64,
     #[serde(default)]
@@ -897,13 +910,24 @@ pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, Entr
     if !(input.spacing_x.is_finite() && input.spacing_y.is_finite()) {
         return Err(refuse("spacing_x", "the spacings must be finite numbers"));
     }
-    if (columns > 1 && input.spacing_x == 0.0) || (rows > 1 && input.spacing_y == 0.0) {
+    if input.at.as_deref().is_none_or(|a| a.trim().is_empty()) && ((columns > 1 && input.spacing_x == 0.0) || (rows > 1 && input.spacing_y == 0.0)) {
         return Err(refuse("spacing_x", "holes in more than one column or row need a spacing other than 0, or they fall on each other"));
     }
-    let points: Vec<[f64; 2]> = (0..rows)
-        .flat_map(|r| (0..columns).map(move |c| (r, c)))
-        .map(|(r, c)| [input.x + c as f64 * input.spacing_x, input.y + r as f64 * input.spacing_y])
-        .collect();
+    let points: Vec<[f64; 2]> = match model::positions(input.at.as_deref())? {
+        Some(at) => {
+            if columns > 1 || rows > 1 {
+                return Err(refuse("at", "Positionen oder ein Raster, nicht beides: Spalten und Reihen auf 1"));
+            }
+            if !(input.zero_x.is_finite() && input.zero_y.is_finite()) {
+                return Err(refuse("zero_x", "der Nullpunkt muss aus endlichen Zahlen bestehen"));
+            }
+            at.iter().map(|p| [p.x - input.zero_x, p.y - input.zero_y]).collect()
+        }
+        None => (0..rows)
+            .flat_map(|r| (0..columns).map(move |c| (r, c)))
+            .map(|(r, c)| [input.x + c as f64 * input.spacing_x, input.y + r as f64 * input.spacing_y])
+            .collect(),
+    };
     let mut map = input.flat.common(150.0, 3000.0)?;
     map.insert("points".into(), json!(points));
     if let Some(peck) = input.peck.filter(|p| *p != 0.0) {
@@ -1203,6 +1227,22 @@ mod tests {
         assert_eq!(one(json!({"columns": 0, "depth": 8, "tool_diameter": 4})), "columns");
         assert_eq!(one(json!({"depth": 0, "tool_diameter": 4})), "depth");
         assert_eq!(one(json!({"depth": 8, "tool_diameter": 4, "length": 3})), "params");
+    }
+
+    #[test]
+    fn a_hole_pattern_drills_at_picked_positions_less_the_work_zero() {
+        // Model (30, 10) and (5, 5) with the work zero at model (10, 0): work X20 Y10 and X-5 Y5.
+        let p = json!({"at": "30, 10; 5, 5", "zero_x": 10, "depth": 8, "tool_diameter": 4});
+        let gcode = run("hole-pattern", p).unwrap()["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let gcode = gcode.join(
+            "
+",
+        );
+        assert_eq!(gcode.matches("G1 Z-8").count(), 2, "{gcode}");
+        assert!(gcode.contains("X20 Y10") && gcode.contains("X-5 Y5"), "{gcode}");
+        // Positions and a grid together are refused; positions need no spacing.
+        let p = json!({"at": "30, 10", "columns": 2, "spacing_x": 5, "depth": 8, "tool_diameter": 4});
+        assert_eq!(run("hole-pattern", p).unwrap_err().field, "at");
     }
 
     #[test]
