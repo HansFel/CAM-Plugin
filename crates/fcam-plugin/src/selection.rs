@@ -285,10 +285,10 @@ const SKETCH_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 const CURVE_ENTRIES: &[&str] = &["sketch-slot", "sketch-edge"];
 const PROFILE_ENTRIES: &[&str] = &["sketch", "sketch-edge"];
 /// The sketch entries that also machine model edges or a model face (`edges`, `face`) when no
-/// sketch is given: `sketch` once it reads them.
-const MODEL_EDGE_ENTRIES: &[&str] = &[];
-/// The entries that take hole positions (`at`): `model-holes` and `model-bore` once they read it.
-const AT_ENTRIES: &[&str] = &[];
+/// sketch is given.
+const MODEL_EDGE_ENTRIES: &[&str] = &["sketch"];
+/// The entries that take hole positions (`at`).
+const AT_ENTRIES: &[&str] = &["model-holes", "model-bore"];
 
 /// Fills `entry`'s empty geometry fields from the selection: `body` for the model entries,
 /// `sketch` (and `curves` or `profiles`) for the sketch entries. Reads the selection only when such a field is
@@ -303,7 +303,12 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
     if !wants_body && !wants_sketch && !wants_at {
         return Ok(());
     }
-    let items = picked(host)?;
+    // Hole positions are optional: a selection the host cannot give leaves them empty (every hole).
+    let items = match picked(host) {
+        Ok(items) => items,
+        Err(_) if !wants_body && !wants_sketch => return Ok(()),
+        Err(e) => return Err(e),
+    };
     if wants_body {
         let name = body(&items)?
             .ok_or_else(|| refuse("body", "Körper eintragen (z. B. Body1) oder vorher eine Fläche, Kante oder den Körper im Modell auswählen"))?;

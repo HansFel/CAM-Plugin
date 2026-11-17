@@ -203,8 +203,7 @@ pub(crate) fn selected_holes(bores: &[Bore], points: Option<&[Vec2]>) -> Result<
 }
 
 /// The keys `model-holes` takes: its own fields and the tool, feed, post and work-zero fields it
-/// parses itself (it does not use [`Flat`]). Claude wires this into `entry_keys`; until then it is
-/// unused outside the tests.
+/// parses itself (it does not use [`Flat`]).
 pub(crate) const HOLES_KEYS: &[&str] = &[
     "body",
     "diameter",

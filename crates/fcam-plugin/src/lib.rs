@@ -10,6 +10,7 @@
 mod bore;
 mod cutting;
 mod edge;
+mod edges;
 mod face;
 mod job;
 mod model;
@@ -261,7 +262,7 @@ pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
         "model-holes" => model::HOLES_KEYS,
         "model-face" => face::FACE_KEYS,
         "model-bore" => bore::BORE_KEYS,
-        "sketch" => model::SKETCH_KEYS,
+        "sketch" => SKETCH_ENTRY_KEYS,
         "sketch-slot" => slot::SLOT_KEYS,
         "sketch-edge" => edge::EDGE_KEYS,
         _ => &[],
@@ -278,11 +279,39 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
         "model-holes" => model::holes_plan(host, input(params)?),
         "model-bore" => bore::model_bore_plan(host, flat_input(params, bore::BORE_KEYS)?),
         "model-face" => face::face_plan(host, input(params)?),
-        "sketch" => model::sketch_plan(host, flat_input(params, model::SKETCH_KEYS)?, None),
+        "sketch" => match sketch_route(params) {
+            (params, true) => edges::model_edges_plan(host, flat_input(params, edges::MODEL_EDGES_KEYS)?),
+            (params, false) => model::sketch_plan(host, flat_input(params, model::SKETCH_KEYS)?, None),
+        },
         "sketch-slot" => slot::sketch_slot_plan(host, flat_input(params, slot::SLOT_KEYS)?),
         "sketch-edge" => edge::sketch_edge_plan(host, flat_input(params, edge::EDGE_KEYS)?),
         other => Err(refuse("job", format!("`{other}` plant keine Bearbeitung für einen Job"))),
     }
+}
+
+/// The `sketch` entry's fields: a sketch's, plus the body and the edges or face it machines
+/// instead of a sketch.
+const SKETCH_ENTRY_KEYS: &[&str] =
+    &["sketch", "body", "edges", "face", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
+
+/// Which way the `sketch` entry goes: model edges or a model face when `edges` or `face` is given
+/// and `sketch` is not, else the sketch. The other way's empty fields (the dialog sends them) are
+/// dropped; a filled one stays, so the chosen way refuses it by name.
+fn sketch_route(params: Value) -> (Value, bool) {
+    let Value::Object(mut map) = params else { return (params, false) };
+    let given = |map: &serde_json::Map<String, Value>, key: &str| match map.get(key) {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    };
+    let model = (given(&map, "edges") || given(&map, "face")) && !given(&map, "sketch");
+    let other: &[&str] = if model { &["sketch"] } else { &["body", "edges", "face"] };
+    for key in other {
+        if !given(&map, key) {
+            map.remove(*key);
+        }
+    }
+    (Value::Object(map), model)
 }
 
 /// Runs an entry on its own, without a job.
@@ -302,7 +331,10 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         "model-holes" => model::holes(host, input(params)?)?,
         "model-face" => face::face_body(host, input(params)?)?,
-        "sketch" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, None)?,
+        "sketch" => match sketch_route(params) {
+            (params, true) => edges::model_edges(host, flat_input(params, edges::MODEL_EDGES_KEYS)?)?,
+            (params, false) => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, None)?,
+        },
         "sketch-pocket" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Pocket))?,
         "sketch-contour" => model::sketch(host, flat_input(params, model::SKETCH_KEYS)?, Some(Kind::Contour))?,
         "sketch-slot" => slot::sketch_slot(host, flat_input(params, slot::SLOT_KEYS)?)?,
@@ -1231,6 +1263,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_sketch_entry_takes_model_edges_only_without_a_sketch() {
+        let (p, model) = sketch_route(json!({"sketch": "", "body": "Body1", "edges": "3, 7", "depth": 2}));
+        assert!(model);
+        assert!(p.get("sketch").is_none());
+        let (p, model) = sketch_route(json!({"sketch": "Sketch1", "body": "", "edges": "", "face": "", "depth": 2}));
+        assert!(!model);
+        assert!(p.get("body").is_none() && p.get("edges").is_none() && p.get("face").is_none());
+        // A sketch and edges together: the sketch wins and its way refuses the edges by name.
+        let (p, model) = sketch_route(json!({"sketch": "Sketch1", "edges": "3", "depth": 2, "tool_diameter": 6}));
+        assert!(!model);
+        assert_eq!(p["edges"], "3");
+        assert_eq!(flat_input::<Value>(p, model::SKETCH_KEYS).unwrap_err().reason, "unknown field `edges`");
     }
 
     #[test]

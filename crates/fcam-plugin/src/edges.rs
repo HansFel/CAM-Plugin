@@ -27,7 +27,6 @@ const CLEARANCE_GAP: f64 = 10.0;
 
 /// The keys of [`ModelEdgesInput`] besides [`Flat`]'s: every key of [`model::SKETCH_KEYS`] except
 /// `sketch`, plus `body`, `edges` and `face`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MODEL_EDGES_KEYS: &[&str] =
     &["body", "edges", "face", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
 
@@ -81,13 +80,11 @@ struct EdgeRow {
 
 /// The `sketch` entry with `edges` or `face` given: contour or pocket from model edges or a model
 /// face.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn model_edges(host: &mut dyn Host, input: ModelEdgesInput) -> Result<Value, EntryError> {
     post_planned(model_edges_plan(host, input)?)
 }
 
 /// [`model_edges`] before posting.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn model_edges_plan(host: &mut dyn Host, input: ModelEdgesInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {

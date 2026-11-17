@@ -136,9 +136,9 @@ fn through_holes_are_drilled_past_the_underside() {
     assert_eq!(out["holes"].as_array().unwrap().len(), 2);
     assert_eq!(out["holes"][0]["through"], true);
     assert!(out["skipped"][0].as_str().unwrap().contains("F11:bore:side:0: its axis is not along Z"));
-    // Only read-only commands, each once.
+    // Only read-only commands, each once; the empty `at` first reads the selection for positions.
     let called: Vec<&str> = host.calls.iter().map(|(c, _)| c.as_str()).collect();
-    assert_eq!(called, ["model.faces", "model.edges", "document.inspect"]);
+    assert_eq!(called, ["selection.get", "model.faces", "model.edges", "document.inspect"]);
 }
 
 #[test]
