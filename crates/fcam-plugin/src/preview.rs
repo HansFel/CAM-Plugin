@@ -48,25 +48,26 @@ fn default_job() -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value, EntryError> {
     let job = job::load(host, &input.job)?;
+    // The current setup's operations: the ones the job's list shows first.
+    let setup = job.current()?;
+    let ops = &setup.operations;
     let chosen: Vec<(usize, &OperationRecord)> = match input.number {
         Some(n) => {
-            if n == 0 || n > job.operations.len() {
+            let Some(op) = n.checked_sub(1).and_then(|i| ops.get(i)) else {
                 return Err(refuse(
                     "number",
-                    format!("Bearbeitung {n} gibt es im Job `{}` nicht; er hat {} (1 bis {})", job.name, job.operations.len(), job.operations.len()),
+                    format!("Bearbeitung {n} gibt es in `{}` im Job `{}` nicht; sie hat {} (1 bis {})", setup.name, job.name, ops.len(), ops.len()),
                 ));
-            }
-            let op = &job.operations[n - 1];
+            };
             if op.skip {
                 return Err(refuse("number", format!("Bearbeitung {n} im Job `{}` ist übersprungen", job.name)));
             }
             vec![(n, op)]
         }
         None => {
-            let all: Vec<(usize, &OperationRecord)> =
-                job.operations.iter().enumerate().filter(|(_, op)| !op.skip).map(|(i, op)| (i + 1, op)).collect();
+            let all: Vec<(usize, &OperationRecord)> = ops.iter().enumerate().filter(|(_, op)| !op.skip).map(|(i, op)| (i + 1, op)).collect();
             if all.is_empty() {
-                return Err(refuse("job", format!("der Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", job.name)));
+                return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
             }
             all
         }
@@ -78,20 +79,22 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
     for (number, op) in &chosen {
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        job::fill(&job, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
+        job::fill(&job, setup, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = plan_entry(host, &op.entry, params).map_err(at)?;
         for operation in &planned.program.operations {
-            chains_of(&operation.path, job.setup.zero, input.rapids, &mut chains, &mut points)?;
+            chains_of(&operation.path, setup.zero, input.rapids, &mut chains, &mut points)?;
         }
     }
     if points > MAX_POINTS {
         return Err(refuse("number", "zu viele Punkte; einzelne Bearbeitung zeigen"));
     }
 
-    // One new sketch per call, on XY, 3D on; an older sketch of the same name goes first.
+    // One new sketch per call, on XY, 3D on; an older sketch of the same name goes first. A job
+    // with several setups names the setup too.
+    let job_name = if job.setups.len() > 1 { format!("{} {}", job.name, setup.name) } else { job.name.clone() };
     let name = match input.number {
-        Some(n) => format!("FCam {} {n}", job.name),
-        None => format!("FCam {}", job.name),
+        Some(n) => format!("FCam {job_name} {n}"),
+        None => format!("FCam {job_name}"),
     };
     let inspected: Value = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
     if let Some(rows) = inspected.get("timeline").and_then(Value::as_array) {

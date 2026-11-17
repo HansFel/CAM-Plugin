@@ -233,23 +233,25 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
     Ok(())
 }
 
-/// Runs an operation entry with the job's setup and tools, shows its program and, with `add`,
-/// appends it to the job.
+/// Runs an operation entry with the job's current setup and its tools, shows its program and,
+/// with `add`, appends it to that setup.
 fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value) -> Result<Value, EntryError> {
     let mut job = job::load(host, name)?;
     let Value::Object(recorded) = params else {
         return Err(refuse("params", "the fields must be a JSON object"));
     };
+    let s = job.setup_index(None)?;
     let mut fields = recorded.clone();
-    job::fill(&job, entry, &entry_keys(entry), &mut fields)?;
+    job::fill(&job, &job.setups[s], entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(host, entry, fields)?;
-    planned.program.work_offset = job.setup.work_offset;
+    planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
     let mut result = post_planned(planned)?;
     if add {
-        job.operations.push(job::OperationRecord { name: op_name, entry: entry.into(), skip: false, params: recorded });
+        job.setups[s].operations.push(job::OperationRecord { name: op_name, entry: entry.into(), skip: false, params: recorded });
         job::save(host, &job)?;
-        result["job"] = json!({"name": job.name, "number": job.operations.len()});
+        let setup = &job.setups[s];
+        result["job"] = json!({"name": job.name, "setup": setup.name, "number": setup.operations.len()});
     }
     Ok(result)
 }

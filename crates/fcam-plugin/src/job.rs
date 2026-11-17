@@ -1,10 +1,12 @@
-//! The job: a setup, a tool library and an ordered list of operations, kept as `<job>.fcam.json`
-//! in the folder the user granted as `cam` (contract: `FCAM-JOB-contract.md`, decision FD-001).
+//! The job: its tools and one or more setups, each with its own ordered list of operations, kept
+//! as `<job>.fcam.json` in the folder the user granted as `cam` (contract: `FCAM-JOB-contract.md`,
+//! decision FD-001; several setups: `FCAM-LIBRARIES-PLAN.md`).
 //!
 //! Operation entries don't know about the job. When a call names a `job`, [`fill`] adds the
-//! setup's work zero, post and coolant and the tool's size, kind, feed and speed to the call's
-//! own fields, so the entry parses them as if the dialog had sent them. [`post_job`] runs the
-//! same plan functions again for every operation and posts them as one program.
+//! current setup's work zero, post and coolant and the tool's size, kind, feed and speed to the
+//! call's own fields, so the entry parses them as if the dialog had sent them, and the operation
+//! is added to the current setup. [`post_job`] runs the same plan functions again for every
+//! operation of one setup and posts them as that setup's program.
 
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
@@ -15,12 +17,17 @@ use serde_json::{Map, Value, json};
 pub(crate) const CAM_GRANT: &str = "cam";
 pub(crate) const READ_FILE: &str = "files.read-file";
 const FORMAT: &str = "fcam-job";
-const VERSION: u32 = 1;
+/// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one).
+const VERSION: u32 = 2;
 /// The host reads and writes at most 1 MiB; FCam keeps a job well inside it.
 const MAX_BYTES: usize = 1024 * 1024;
+/// Most operations in a job, over all its setups.
 const MAX_OPERATIONS: usize = 200;
 const MAX_TOOLS: usize = 100;
+const MAX_SETUPS: usize = 20;
 const MAX_NAME: usize = 64;
+/// The name of a job's first setup, and of the one a version 1 job had.
+pub(crate) const FIRST_SETUP: &str = "Aufspannung 1";
 /// The fields the setup gives every operation, and the tool's fields an operation gets from the
 /// job's tool library. A call that names a job may not give them itself.
 const SETUP_FIELDS: &[&str] = &["zero_x", "zero_y", "zero_z", "post", "coolant"];
@@ -33,17 +40,19 @@ pub(crate) struct JobFile {
     pub(crate) format: String,
     pub(crate) version: u32,
     pub(crate) name: String,
-    pub(crate) setup: Setup,
     #[serde(default)]
     pub(crate) tools: Vec<Tool>,
-    #[serde(default)]
-    pub(crate) operations: Vec<OperationRecord>,
+    /// The setup new operations go into, by name.
+    pub(crate) current: String,
+    pub(crate) setups: Vec<Setup>,
 }
 
-/// Where the part sits on the machine and how its program is written.
+/// One way the part sits on the machine: its work zero, how its program is written, and the
+/// operations cut in it, in order.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Setup {
+    pub(crate) name: String,
     /// The work zero in model coordinates (mm).
     pub(crate) zero: [f64; 3],
     pub(crate) post: String,
@@ -52,6 +61,56 @@ pub(crate) struct Setup {
     pub(crate) work_offset: Option<u8>,
     #[serde(default)]
     pub(crate) coolant: bool,
+    #[serde(default)]
+    pub(crate) operations: Vec<OperationRecord>,
+}
+
+/// A version 1 job: one setup, the operations beside it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobFileV1 {
+    name: String,
+    setup: SetupV1,
+    #[serde(default)]
+    tools: Vec<Tool>,
+    #[serde(default)]
+    operations: Vec<OperationRecord>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetupV1 {
+    zero: [f64; 3],
+    post: String,
+    #[serde(default)]
+    work_offset: Option<u8>,
+    #[serde(default)]
+    coolant: bool,
+}
+
+impl JobFile {
+    /// The setup new operations go into. `check` keeps `current` naming one; the first one
+    /// stands in should a caller have broken that.
+    pub(crate) fn current(&self) -> Result<&Setup, EntryError> {
+        self.setups
+            .iter()
+            .find(|s| s.name == self.current)
+            .or_else(|| self.setups.first())
+            .ok_or_else(|| refuse("setup", format!("der Job `{}` hat keine Aufspannung", self.name)))
+    }
+
+    /// The index of setup `name`, or of the current one when `name` is empty.
+    pub(crate) fn setup_index(&self, name: Option<&str>) -> Result<usize, EntryError> {
+        let wanted = name.map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&self.current);
+        self.setups.iter().position(|s| s.name == wanted).ok_or_else(|| {
+            let names: Vec<&str> = self.setups.iter().map(|s| s.name.as_str()).collect();
+            refuse("setup", format!("der Job `{}` hat keine Aufspannung `{wanted}`; er hat {}", self.name, names.join(", ")))
+        })
+    }
+
+    fn operation_count(&self) -> usize {
+        self.setups.iter().map(|s| s.operations.len()).sum()
+    }
 }
 
 /// One operation: the entry that plans it and the fields its dialog sent, without the job's own.
@@ -97,34 +156,76 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
     if value.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err(refuse("job", format!("`{path}` ist keine FCam-Jobdatei")));
     }
-    match value.get("version").and_then(Value::as_u64) {
+    let version = match value.get("version").and_then(Value::as_u64) {
         Some(v) if v > u64::from(VERSION) => return Err(refuse("job", format!("`{path}` ist von einem neueren FCam (Version {v})"))),
-        Some(_) => {}
+        Some(v) => v,
         None => return Err(refuse("job", format!("`{path}` hat keine Version"))),
-    }
-    let job: JobFile = serde_json::from_value(value).map_err(|e| refuse("job", format!("`{path}` ist beschädigt: {e}")))?;
+    };
+    let broken = |e: serde_json::Error| refuse("job", format!("`{path}` ist beschädigt: {e}"));
+    let job = if version < 2 {
+        let mut value = value;
+        if let Some(map) = value.as_object_mut() {
+            map.remove("format");
+            map.remove("version");
+        }
+        let old: JobFileV1 = serde_json::from_value(value).map_err(broken)?;
+        let setup = Setup {
+            name: FIRST_SETUP.into(),
+            zero: old.setup.zero,
+            post: old.setup.post,
+            work_offset: old.setup.work_offset,
+            coolant: old.setup.coolant,
+            operations: old.operations,
+        };
+        JobFile { format: FORMAT.into(), version: VERSION, name: old.name, tools: old.tools, current: FIRST_SETUP.into(), setups: vec![setup] }
+    } else {
+        serde_json::from_value(value).map_err(broken)?
+    };
     check(&job)?;
     Ok(job)
 }
 
+/// A setup's name: one line of 1 to 64 characters.
+fn setup_name(name: &str) -> Result<String, EntryError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+        return Err(refuse("name", format!("der Name der Aufspannung hat 1 bis {MAX_NAME} Zeichen in einer Zeile")));
+    }
+    Ok(name.to_owned())
+}
+
 /// The rules every saved job keeps.
 fn check(job: &JobFile) -> Result<(), EntryError> {
-    if job.operations.len() > MAX_OPERATIONS {
+    if job.operation_count() > MAX_OPERATIONS {
         return Err(refuse("job", format!("ein Job hat höchstens {MAX_OPERATIONS} Bearbeitungen")));
     }
     if job.tools.len() > MAX_TOOLS {
         return Err(refuse("job", format!("ein Job hat höchstens {MAX_TOOLS} Werkzeuge")));
     }
-    check_setup(&job.setup)?;
+    if job.setups.is_empty() || job.setups.len() > MAX_SETUPS {
+        return Err(refuse("setup", format!("ein Job hat 1 bis {MAX_SETUPS} Aufspannungen")));
+    }
+    for (i, setup) in job.setups.iter().enumerate() {
+        if setup_name(&setup.name)? != setup.name {
+            return Err(refuse("name", format!("`{}`: der Name der Aufspannung beginnt und endet ohne Leerzeichen", setup.name)));
+        }
+        if job.setups[..i].iter().any(|s| s.name == setup.name) {
+            return Err(refuse("name", format!("die Aufspannung `{}` steht zweimal im Job", setup.name)));
+        }
+        check_setup(setup)?;
+        for (n, op) in setup.operations.iter().enumerate() {
+            if !crate::OPERATION_ENTRIES.contains(&op.entry.as_str()) {
+                return Err(refuse("operations", format!("{} Bearbeitung {}: FCam kennt `{}` nicht", setup.name, n + 1, op.entry)));
+            }
+        }
+    }
+    if !job.setups.iter().any(|s| s.name == job.current) {
+        return Err(refuse("setup", format!("die aktuelle Aufspannung `{}` ist nicht im Job", job.current)));
+    }
     for (i, tool) in job.tools.iter().enumerate() {
         tool.validate().map_err(|e| refuse("tools", format!("T{}: {e}", tool.number)))?;
         if job.tools[..i].iter().any(|t| t.number == tool.number) {
             return Err(refuse("tools", format!("T{} steht zweimal im Job", tool.number)));
-        }
-    }
-    for (i, op) in job.operations.iter().enumerate() {
-        if !crate::OPERATION_ENTRIES.contains(&op.entry.as_str()) {
-            return Err(refuse("operations", format!("Bearbeitung {}: FCam kennt `{}` nicht", i + 1, op.entry)));
         }
     }
     Ok(())
@@ -175,14 +276,13 @@ fn kind_name(kind: ToolKind) -> String {
     serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
-/// Adds the setup's and the tool's fields to an operation's own fields, for an entry that accepts
+/// Adds `setup`'s and the tool's fields to an operation's own fields, for an entry that accepts
 /// `keys`. The call itself may not give them: in a job they come from the setup and the tool.
-pub(crate) fn fill(job: &JobFile, entry: &str, keys: &[&str], params: &mut Map<String, Value>) -> Result<(), EntryError> {
+pub(crate) fn fill(job: &JobFile, setup: &Setup, entry: &str, keys: &[&str], params: &mut Map<String, Value>) -> Result<(), EntryError> {
     if let Some(key) = SETUP_FIELDS.iter().chain(TOOL_FIELDS).find(|k| params.contains_key(**k)) {
         let from = if SETUP_FIELDS.contains(key) { "der Aufspannung" } else { "dem Werkzeug" };
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
-    let setup = &job.setup;
     let values = [
         ("zero_x", json!(setup.zero[0])),
         ("zero_y", json!(setup.zero[1])),
@@ -238,7 +338,8 @@ pub(crate) fn fill(job: &JobFile, entry: &str, keys: &[&str], params: &mut Map<S
     Ok(())
 }
 
-/// `setup` ("Aufspannung"): creates the job, or changes the setup of an existing one.
+/// `setup` ("Aufspannung"): creates the job; changes a setup, or adds one, and makes it the
+/// current one; or removes an empty setup.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SetupInput {
@@ -247,6 +348,12 @@ pub(crate) struct SetupInput {
     /// Starts a new, empty job under this name, replacing one that is there.
     #[serde(default)]
     new: bool,
+    /// The setup's name; empty: the current one (a new job: `Aufspannung 1`). A name the job
+    /// doesn't have adds a setup.
+    name: Option<String>,
+    /// Takes the setup out of the job; it must have no operations and not be the only one.
+    #[serde(default)]
+    remove: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -266,18 +373,70 @@ pub(crate) fn default_job() -> String {
 }
 
 pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, EntryError> {
-    let setup = Setup {
-        zero: [input.zero_x, input.zero_y, input.zero_z],
-        post: input.post,
-        work_offset: input.work_offset.filter(|n| *n != 0),
-        coolant: input.coolant,
-    };
-    check_setup(&setup)?;
-    let job = if input.new {
-        JobFile { format: FORMAT.into(), version: VERSION, name: input.job.trim().to_owned(), setup, tools: Vec::new(), operations: Vec::new() }
+    let named = input.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    if input.new && input.remove {
+        return Err(refuse("remove", "ein neuer Job hat nur seine erste Aufspannung"));
+    }
+    if input.new {
+        let name = setup_name(named.unwrap_or(FIRST_SETUP))?;
+        let setup = Setup {
+            name: name.clone(),
+            zero: [input.zero_x, input.zero_y, input.zero_z],
+            post: input.post,
+            work_offset: input.work_offset.filter(|n| *n != 0),
+            coolant: input.coolant,
+            operations: Vec::new(),
+        };
+        check_setup(&setup)?;
+        job_file(&input.job)?;
+        let job = JobFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            name: input.job.trim().to_owned(),
+            tools: Vec::new(),
+            current: name,
+            setups: vec![setup],
+        };
+        save(host, &job)?;
+        return Ok(summary(&job));
+    }
+    let mut job = load(host, &input.job)?;
+    let name = setup_name(named.unwrap_or(&job.current))?;
+    let found = job.setups.iter().position(|s| s.name == name);
+    if input.remove {
+        let i = found.ok_or_else(|| refuse("name", format!("der Job `{}` hat keine Aufspannung `{name}`", job.name)))?;
+        if job.setups.len() == 1 {
+            return Err(refuse("remove", "die einzige Aufspannung eines Jobs bleibt; lege einen neuen Job an"));
+        }
+        let count = job.setups[i].operations.len();
+        if count > 0 {
+            return Err(refuse("remove", format!("`{name}` hat {count} Bearbeitungen; entferne sie zuerst mit „Job“")));
+        }
+        job.setups.remove(i);
+        if job.current == name {
+            job.current = job.setups.first().map(|s| s.name.clone()).unwrap_or_default();
+        }
     } else {
-        JobFile { setup, ..load(host, &input.job)? }
-    };
+        let operations = match found {
+            Some(i) => std::mem::take(&mut job.setups[i].operations),
+            None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
+            None => Vec::new(),
+        };
+        let setup = Setup {
+            name: name.clone(),
+            zero: [input.zero_x, input.zero_y, input.zero_z],
+            post: input.post,
+            work_offset: input.work_offset.filter(|n| *n != 0),
+            coolant: input.coolant,
+            operations,
+        };
+        check_setup(&setup)?;
+        match found {
+            Some(i) => job.setups[i] = setup,
+            None => job.setups.push(setup),
+        }
+        job.current = name;
+    }
     save(host, &job)?;
     Ok(summary(&job))
 }
@@ -315,11 +474,11 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
     let number = input.number;
     if input.remove {
         let users: Vec<String> = job
-            .operations
+            .setups
             .iter()
-            .enumerate()
-            .filter(|(_, op)| op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1) == u64::from(number))
-            .map(|(i, _)| (i + 1).to_string())
+            .flat_map(|s| s.operations.iter().enumerate().map(move |(i, op)| (s, i, op)))
+            .filter(|(_, _, op)| op_tool(op) == u64::from(number))
+            .map(|(s, i, _)| if job.setups.len() == 1 { (i + 1).to_string() } else { format!("{} {}", s.name, i + 1) })
             .collect();
         if !users.is_empty() {
             return Err(refuse("remove", format!("T{number} wird von Bearbeitung {} gebraucht", users.join(", "))));
@@ -365,7 +524,13 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
     Ok(summary(&job))
 }
 
-/// `job` ("Job"): shows, posts or edits the list of operations.
+/// The tool number an operation cuts with (1 when it names none).
+fn op_tool(op: &OperationRecord) -> u64 {
+    op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1)
+}
+
+/// `job` ("Job"): shows the job's tree, posts a setup, makes a setup the current one, or edits a
+/// setup's list of operations.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct JobInput {
@@ -373,7 +538,9 @@ pub(crate) struct JobInput {
     job: String,
     #[serde(default)]
     kind: JobKind,
-    /// The operation, counted from 1.
+    /// The setup acted on; empty: the current one.
+    setup: Option<String>,
+    /// The operation, counted from 1 in its setup.
     number: Option<usize>,
     /// `move`: where it goes, counted from 1.
     to: Option<usize>,
@@ -392,33 +559,40 @@ pub(crate) enum JobKind {
     Skip,
     Unskip,
     Rename,
+    /// Makes `setup` the one new operations go into.
+    Current,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
     let mut job = load(host, &input.job)?;
-    let count = job.operations.len();
+    let s = job.setup_index(input.setup.as_deref())?;
+    let count = job.setups[s].operations.len();
+    let setup_name = job.setups[s].name.clone();
     let index = |n: Option<usize>, field: &str| -> Result<usize, EntryError> {
         match n {
             Some(n) if (1..=count).contains(&n) => Ok(n - 1),
-            Some(n) => Err(refuse(field, format!("der Job hat {count} Bearbeitungen, nicht {n}"))),
+            Some(n) => Err(refuse(field, format!("`{setup_name}` hat {count} Bearbeitungen, nicht {n}"))),
             None => Err(refuse(field, "welche Bearbeitung? Gib ihre Nummer an")),
         }
     };
     match input.kind {
         JobKind::List => return Ok(summary(&job)),
-        JobKind::Post => return post_job(host, &job),
+        JobKind::Post => return post_job(host, &job, s),
+        JobKind::Current => job.current = setup_name.clone(),
         JobKind::Remove => {
-            job.operations.remove(index(input.number, "number")?);
+            let i = index(input.number, "number")?;
+            job.setups[s].operations.remove(i);
         }
         JobKind::Move => {
             let from = index(input.number, "number")?;
             let to = index(input.to, "to")?;
-            let op = job.operations.remove(from);
-            job.operations.insert(to, op);
+            let ops = &mut job.setups[s].operations;
+            let op = ops.remove(from);
+            ops.insert(to, op);
         }
         JobKind::Skip | JobKind::Unskip => {
             let i = index(input.number, "number")?;
-            if let Some(op) = job.operations.get_mut(i) {
+            if let Some(op) = job.setups[s].operations.get_mut(i) {
                 op.skip = input.kind == JobKind::Skip;
             }
         }
@@ -426,7 +600,7 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
             let i = index(input.number, "number")?;
             let name = input.name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty() && n.chars().count() <= MAX_NAME);
             let name = name.ok_or_else(|| refuse("name", format!("der neue Name hat 1 bis {MAX_NAME} Zeichen")))?;
-            if let Some(op) = job.operations.get_mut(i) {
+            if let Some(op) = job.setups[s].operations.get_mut(i) {
                 op.name = name;
             }
         }
@@ -435,17 +609,26 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
     Ok(summary(&job))
 }
 
-/// Posts every operation that isn't skipped as one program: each planned again against the
-/// current model, in order, with a tool change wherever the tool changes.
-pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile) -> Result<Value, EntryError> {
+/// The program name of setup `s`: the job's name, with the setup's when the job has several.
+fn program_name(job: &JobFile, s: usize) -> String {
+    match job.setups.get(s) {
+        Some(setup) if job.setups.len() > 1 => format!("{} {}", job.name, setup.name),
+        _ => job.name.clone(),
+    }
+}
+
+/// Posts every operation of setup `s` that isn't skipped as one program: each planned again
+/// against the current model, in order, with a tool change wherever the tool changes.
+pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
+    let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut operations = Vec::new();
     let mut listed = Vec::new();
     let mut canned: Option<(bool, usize)> = None;
-    for (i, op) in job.operations.iter().enumerate().filter(|(_, op)| !op.skip) {
+    for (i, op) in setup.operations.iter().enumerate().filter(|(_, op)| !op.skip) {
         let number = i + 1;
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        fill(job, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
+        fill(job, setup, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = crate::plan_entry(host, &op.entry, params).map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
@@ -459,44 +642,113 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile) -> Result<Value, Entr
                 None => canned = Some((c, number)),
             }
         }
-        let alone = Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: job.setup.work_offset };
+        let alone = Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset };
         let seconds = estimate(&alone, &TimeModel::default()).map_err(|e| at(e.into()))?.total;
         let tools: Vec<u32> = planned.program.operations.iter().map(|o| o.tool.number).collect();
         listed.push(json!({"number": number, "name": op.name, "entry": op.entry, "tools": tools, "seconds": seconds}));
         operations.extend(planned.program.operations);
     }
     if operations.is_empty() {
-        return Err(refuse("job", format!("der Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", job.name)));
+        return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
-    let program = Program { name: job.name.clone(), operations, work_offset: job.setup.work_offset };
-    let mut result = as_lines(post_program(program, &job.setup.post, canned.map(|(c, _)| c))?);
+    let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
+    let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
     result["job"] = json!(job.name);
+    result["setup"] = json!(setup.name);
     result["operations"] = Value::Array(listed);
     Ok(result)
 }
 
-/// What the dialog shows of a job.
+/// A post's name as the controller spells it.
+fn post_label(post: &str) -> &str {
+    match post {
+        "centroid" => "Centroid",
+        "fanuc" => "Fanuc",
+        "grbl" => "GRBL",
+        "heidenhain" => "Heidenhain",
+        "linuxcnc" => "LinuxCNC",
+        "mach3" => "Mach3",
+        "plasma" => "Plasma",
+        "rs274" => "RS-274",
+        "sinumerik" => "Sinumerik",
+        other => other,
+    }
+}
+
+/// A length for the tree: at most three decimals, no trailing zeros, a decimal comma.
+fn mm(v: f64) -> String {
+    let text = format!("{:.3}", v);
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    let text = if text == "-0" { "0" } else { text };
+    text.replace('.', ",")
+}
+
+/// The job as a tree, one line each, as SolidCraftCAM's job list shows it: every setup with its
+/// controller, work offset and zero, the tools its operations use and its operations in order,
+/// then the job's tools.
+pub(crate) fn tree(job: &JobFile) -> Vec<String> {
+    let mut lines = vec![format!("Job „{}“", job.name)];
+    for (i, setup) in job.setups.iter().enumerate() {
+        let last = i + 1 == job.setups.len() && job.tools.is_empty();
+        let (branch, stem) = if last { ("└─", "   ") } else { ("├─", "│  ") };
+        let current = if setup.name == job.current { " (aktuell)" } else { "" };
+        let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
+        lines.push(format!("{branch} {}{current} · {} · {offset}", setup.name, post_label(&setup.post)));
+        let [x, y, z] = setup.zero;
+        lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), if setup.coolant { " · Kühlmittel" } else { "" }));
+        let mut used: Vec<u64> = setup.operations.iter().map(op_tool).collect();
+        used.sort_unstable();
+        used.dedup();
+        let used: Vec<String> = used.iter().map(|n| format!("T{n}")).collect();
+        lines.push(format!("{stem}├─ Werkzeuge: {}", if used.is_empty() { "keine".to_owned() } else { used.join(", ") }));
+        if setup.operations.is_empty() {
+            lines.push(format!("{stem}└─ Bearbeitungen: keine"));
+        } else {
+            lines.push(format!("{stem}└─ Bearbeitungen"));
+            for (n, op) in setup.operations.iter().enumerate() {
+                let mark = if n + 1 == setup.operations.len() { "└─" } else { "├─" };
+                let skip = if op.skip { " (übersprungen)" } else { "" };
+                lines.push(format!("{stem}   {mark} {} {} · T{}{skip}", n + 1, op.name, op_tool(op)));
+            }
+        }
+    }
+    if !job.tools.is_empty() {
+        lines.push("└─ Werkzeuge des Jobs".to_owned());
+        for (i, t) in job.tools.iter().enumerate() {
+            let mark = if i + 1 == job.tools.len() { "└─" } else { "├─" };
+            lines.push(format!("   {mark} T{} {} Ø{}", t.number, kind_name(t.kind), mm(t.diameter)));
+        }
+    }
+    lines
+}
+
+/// What the dialog shows of a job: the tree first, then the current setup with its operations,
+/// every setup in short, and the tools.
 pub(crate) fn summary(job: &JobFile) -> Value {
     let tools: Vec<Value> = job
         .tools
         .iter()
         .map(|t| json!({"number": t.number, "kind": kind_name(t.kind), "diameter": t.diameter, "flute_length": t.flute_length, "feed": t.feed, "spindle_rpm": t.spindle_rpm}))
         .collect();
-    let operations: Vec<Value> = job
-        .operations
+    let current = job.current().ok();
+    let operations: Vec<Value> = current
+        .map(|s| s.operations.as_slice())
+        .unwrap_or_default()
         .iter()
         .enumerate()
-        .map(|(i, op)| {
-            let tool = op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1);
-            json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": tool, "skip": op.skip})
-        })
+        .map(|(i, op)| json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": op_tool(op), "skip": op.skip}))
         .collect();
+    let setup = current.map(|s| json!({"name": s.name, "zero": s.zero, "post": s.post, "work_offset": s.work_offset, "coolant": s.coolant}));
+    let setups: Vec<Value> = job.setups.iter().map(|s| json!({"name": s.name, "post": s.post, "operations": s.operations.len()})).collect();
     json!({
+        "tree": tree(job),
         "job": job.name,
         "file": job_file(&job.name).unwrap_or_default(),
-        "setup": job.setup,
-        "tools": tools,
+        "current": job.current,
+        "setup": setup,
         "operations": operations,
+        "setups": setups,
+        "tools": tools,
     })
 }
 

@@ -163,7 +163,7 @@ fn the_setup_takes_its_work_zero_from_the_selected_corner() {
     let shown: Value =
         serde_json::from_str(&execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap()).unwrap();
     let job: Value = serde_json::from_slice(&host.files["Platte.fcam.json"]).unwrap();
-    assert_eq!(job["setup"]["zero"], json!([-60.0, -40.0, 10.0]), "{shown}");
+    assert_eq!(job["setups"][0]["zero"], json!([-60.0, -40.0, 10.0]), "{shown}");
 
     let mut host = picks(json!([]));
     let e = execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap_err();
