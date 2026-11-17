@@ -1,0 +1,210 @@
+//! `model_edges` against a fake host answering `model.edges` and `document.inspect` with fixed
+//! rows. Expected values are worked out by hand from the edge rows.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::{EntryError, Host};
+
+use super::{MODEL_EDGES_KEYS, ModelEdgesInput, edge_seg, model_edges};
+
+struct Recorded {
+    replies: BTreeMap<String, Value>,
+    calls: Vec<(String, Value)>,
+}
+
+impl Host for Recorded {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.calls.push((command.to_owned(), args));
+        self.replies.get(command).cloned().ok_or_else(|| EntryError::host(command, "not recorded"))
+    }
+}
+
+/// A straight edge from `a` to `b` at model Z, with its mid and length.
+fn line_edge(index: usize, name: &str, a: [f64; 3], b: [f64; 3]) -> Value {
+    let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+    let length = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+    json!({"index": index, "name": name, "mid": mid, "length": length, "start": a, "end": b})
+}
+
+/// The four line edges of a 40 × 30 rectangle's top face at Z 10.
+fn rect_face_edges() -> Vec<Value> {
+    vec![
+        line_edge(0, "Extrude1.end|Extrude1.side0", [0.0, 0.0, 10.0], [40.0, 0.0, 10.0]),
+        line_edge(1, "Extrude1.end|Extrude1.side1", [40.0, 0.0, 10.0], [40.0, 30.0, 10.0]),
+        line_edge(2, "Extrude1.end|Extrude1.side2", [40.0, 30.0, 10.0], [0.0, 30.0, 10.0]),
+        line_edge(3, "Extrude1.end|Extrude1.side3", [0.0, 30.0, 10.0], [0.0, 0.0, 10.0]),
+    ]
+}
+
+fn host_with(edges: Vec<Value>) -> Recorded {
+    Recorded {
+        replies: BTreeMap::from([
+            ("model.edges".to_owned(), json!({"body": "Body1", "edges": edges})),
+            ("document.inspect".to_owned(), json!({"bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 10]}}]})),
+        ]),
+        calls: Vec::new(),
+    }
+}
+
+fn run(host: &mut Recorded, params: Value) -> Result<Value, EntryError> {
+    let input: ModelEdgesInput = crate::flat_input(params, MODEL_EDGES_KEYS)?;
+    model_edges(host, input)
+}
+
+fn gcode(out: &Value) -> String {
+    out["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect::<Vec<_>>().join("\n")
+}
+
+fn word(line: &str, letter: char) -> Option<f64> {
+    line.split_whitespace().find_map(|w| w.strip_prefix(letter).and_then(|v| v.parse().ok()))
+}
+
+/// Where each feed move of a program ends, in X and Y, modal values carried over.
+fn feed_ends(gcode: &str) -> Vec<(f64, f64)> {
+    let (mut x, mut y, mut feeding) = (0.0, 0.0, false);
+    let mut ends = Vec::new();
+    for line in gcode.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let (nx, ny) = (word(line, 'X'), word(line, 'Y'));
+        x = nx.unwrap_or(x);
+        y = ny.unwrap_or(y);
+        if feeding && (nx.is_some() || ny.is_some()) {
+            ends.push((x, y));
+        }
+    }
+    ends
+}
+
+/// A sketch of the same 40 × 30 rectangle at Z 10, for comparing with the `sketch` entry.
+fn sketch_host() -> Recorded {
+    let plane = json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let curves = vec![
+        json!({"id": "l1", "type": "line", "construction": false, "start_at": [0.0, 0.0], "end_at": [40.0, 0.0]}),
+        json!({"id": "l2", "type": "line", "construction": false, "start_at": [40.0, 0.0], "end_at": [40.0, 30.0]}),
+        json!({"id": "l3", "type": "line", "construction": false, "start_at": [40.0, 30.0], "end_at": [0.0, 30.0]}),
+        json!({"id": "l4", "type": "line", "construction": false, "start_at": [0.0, 30.0], "end_at": [0.0, 0.0]}),
+    ];
+    let reply = json!({"id": 10, "name": "S", "status": "solved", "dof": 0, "plane": plane, "curves": curves,
+                       "profiles": [{"index": 0, "area_mm2": 1200.0, "curves": ["l1", "l2", "l3", "l4"], "holes": []}], "points": []});
+    let mut host = host_with(vec![]);
+    host.replies.insert("sketch.inspect".to_owned(), reply);
+    host
+}
+
+#[test]
+fn a_face_gives_the_same_toolpath_as_the_sketch_entry_on_the_same_rectangle() {
+    let mut host = host_with(rect_face_edges());
+    let out = run(&mut host, json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6})).unwrap();
+    assert_eq!(out["face"], "Extrude1.end");
+    let edges_ends = feed_ends(&gcode(&out));
+    assert!(!edges_ends.is_empty());
+    // The Ø6 contour runs 3 mm outside the 40 × 30 rectangle.
+    let min_x = edges_ends.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+    let max_x = edges_ends.iter().map(|e| e.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = edges_ends.iter().map(|e| e.1).fold(f64::INFINITY, f64::min);
+    let max_y = edges_ends.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (min_x + 3.0).abs() < 1e-9 && (max_x - 43.0).abs() < 1e-9 && (min_y + 3.0).abs() < 1e-9 && (max_y - 33.0).abs() < 1e-9,
+        "{min_x} {max_x} {min_y} {max_y}"
+    );
+    // The same program the sketch entry gives for the same rectangle at Z 10.
+    let mut sk = sketch_host();
+    let sketch_out = crate::execute_with(&mut sk, "sketch", &json!({"sketch": "S", "depth": 5, "tool_diameter": 6}).to_string()).unwrap();
+    let sketch_out: Value = serde_json::from_str(&sketch_out).unwrap();
+    assert_eq!(edges_ends, feed_ends(&gcode(&sketch_out)), "same toolpath as the sketch entry");
+}
+
+#[test]
+fn an_arc_edge_is_the_circle_through_its_three_points() {
+    // From (10, 0) via (7.0711, 7.0711) to (0, 10): the circle around (0, 0) with radius 10, a 90°
+    // arc of length 10 · π/2 = 15.70796.
+    let row: super::EdgeRow = serde_json::from_value(json!({
+        "index": 1, "name": "Extrude1.end|Extrude1.side4", "mid": [7.0710678, 7.0710678, 10.0],
+        "length": 15.707963, "start": [10.0, 0.0, 10.0], "end": [0.0, 10.0, 10.0]
+    }))
+    .unwrap();
+    let seg = edge_seg(&row).unwrap();
+    let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = seg else { panic!("an arc: {seg:?}") };
+    assert!((center.x - 0.0).abs() < 1e-6 && (center.y - 0.0).abs() < 1e-6 && (radius - 10.0).abs() < 1e-6, "{center:?} r {radius}");
+    assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6, "90° arc: {sweep}");
+    // With length 16 instead of 15.70796 nothing fits: refused naming the index.
+    let mut bad = row.clone();
+    bad.length = 16.0;
+    let e = edge_seg(&bad).unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("Kante 1"), "{}", e.reason);
+}
+
+#[test]
+fn a_full_circle_becomes_an_island_of_the_pocket() {
+    // A circle of radius 5: start = end (25, 15), mid (15, 15), so centre (20, 15), length 2π·5
+    // = 31.41593, on the same face as the rectangle.
+    let mut edges = rect_face_edges();
+    edges.push(json!({"index": 4, "name": "F9:bore:side:0|Extrude1.end#2", "mid": [15.0, 15.0, 10.0],
+                       "length": 31.415927, "start": [25.0, 15.0, 10.0], "end": [25.0, 15.0, 10.0]}));
+    let mut host = host_with(edges);
+    let out = run(&mut host, json!({"body": "Body1", "face": "Extrude1.end", "kind": "pocket", "depth": 5, "tool_diameter": 6})).unwrap();
+    // The pocket leaves the island: the tool centre stays a tool radius (3 mm) off its wall of
+    // radius 5, so never closer than 8 mm to (20, 15).
+    for (x, y) in feed_ends(&gcode(&out)) {
+        assert!((x - 20.0).hypot(y - 15.0) >= 8.0 - 1e-6, "the cut comes within the island at {x} {y}");
+    }
+}
+
+#[test]
+fn edges_at_two_heights_or_an_open_chain_are_refused() {
+    // One edge at Z 11 among the Z 10 ones.
+    let mut edges = rect_face_edges();
+    edges[3] = line_edge(3, "Extrude1.end|Extrude1.side3", [0.0, 30.0, 11.0], [0.0, 0.0, 11.0]);
+    let e = run(&mut host_with(edges), json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6})).unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("Kante 3"), "{}", e.reason);
+    // Only edges 0 and 1: an open chain, refused naming its loose end at (0, 0).
+    let e = run(&mut host_with(rect_face_edges()), json!({"body": "Body1", "edges": "0, 1", "depth": 5, "tool_diameter": 6})).unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("offen bei 0 0"), "{}", e.reason);
+}
+
+#[test]
+fn edges_and_face_together_or_neither_are_refused() {
+    let mut host = host_with(rect_face_edges());
+    let base = json!({"body": "Body1", "depth": 5, "tool_diameter": 6});
+    let mut both = base.clone();
+    both["edges"] = json!("0");
+    both["face"] = json!("Extrude1.end");
+    let e = run(&mut host, both).unwrap_err();
+    assert_eq!(e.field, "edges");
+    let e = run(&mut host, base.clone()).unwrap_err();
+    assert_eq!(e.field, "edges");
+    // An unknown index names it.
+    let mut unknown = base.clone();
+    unknown["edges"] = json!("0, 9");
+    let e = run(&mut host, unknown).unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("Kante 9"), "{}", e.reason);
+}
+
+#[test]
+fn over_2000_edges_are_refused() {
+    // The rectangle's four edges plus 2 000 more around the same face: over the limit.
+    let e = run(&mut host_with(rect_face_edges_plus_many()), json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6}))
+        .unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("2000"), "{}", e.reason);
+}
+
+/// The rectangle's four edges plus 2 000 more around the same face.
+fn rect_face_edges_plus_many() -> Vec<Value> {
+    let mut edges = rect_face_edges();
+    for i in 4..2004 {
+        edges.push(line_edge(i, "Extrude1.end|Extrude1.side9", [0.0, (i - 4) as f64, 10.0], [1.0, (i - 4) as f64, 10.0]));
+    }
+    edges
+}
