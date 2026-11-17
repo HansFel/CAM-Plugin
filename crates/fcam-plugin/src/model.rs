@@ -245,6 +245,9 @@ pub(crate) struct HolesInput {
     canned_cycles: bool,
     #[serde(default = "one")]
     tool_number: u32,
+    /// The drill's diameter (mm), from a job's tool: it picks the hole size when `diameter` is
+    /// empty, and must match the holes drilled.
+    tool_diameter: Option<f64>,
     /// The drill's flute length (mm); by default the deepest hole plus 5 mm.
     flute_length: Option<f64>,
     feed: Option<f64>,
@@ -316,10 +319,17 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
     }
     let points = positions(input.at.as_deref())?;
     let candidates = selected_holes(&all, points.as_deref())?;
-    let diameter = match input.diameter {
-        Some(d) if d.is_finite() && d > 0.0 => d,
-        Some(_) => return Err(refuse("diameter", "the diameter must be above 0 mm")),
-        None => {
+    let tool = match input.tool_diameter {
+        Some(t) if t.is_finite() && t > 0.0 => Some(t),
+        Some(_) => return Err(refuse("tool_diameter", "the drill's diameter must be above 0 mm")),
+        None => None,
+    };
+    let diameter = match (input.diameter, tool) {
+        (Some(d), _) if d.is_finite() && d > 0.0 => d,
+        (Some(_), _) => return Err(refuse("diameter", "the diameter must be above 0 mm")),
+        // In a job the tool is the drill: it drills the holes of its own size.
+        (None, Some(t)) => t,
+        (None, None) => {
             let sizes = sizes(&candidates);
             match sizes.as_slice() {
                 [(d, _)] => *d,
@@ -338,11 +348,20 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             }
         }
     };
+    if let Some(t) = tool
+        && (t - diameter).abs() > SIZE_TOL
+    {
+        return Err(refuse(
+            "tool_diameter",
+            format!("tool T{} is a Ø{} drill, the holes are Ø{}: pick a Ø{} drill", input.tool_number, mm(t), mm(diameter), mm(diameter)),
+        ));
+    }
     let chosen: Vec<&Bore> = candidates.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
     if chosen.is_empty() {
         let list: Vec<String> = sizes(&candidates).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
         let place = if points.is_some() { " at the listed positions" } else { "" };
-        return Err(refuse("diameter", format!("`{}` has no Ø{} hole{place}; it has {}", input.body, mm(diameter), list.join(", "))));
+        let field = if input.diameter.is_none() && tool.is_some() { "tool_diameter" } else { "diameter" };
+        return Err(refuse(field, format!("`{}` has no Ø{} hole{place}; it has {}", input.body, mm(diameter), list.join(", "))));
     }
 
     // The drill's point: a through hole is drilled until its full diameter is `breakthrough`

@@ -430,3 +430,14 @@ fn the_sketch_plan_posts_to_the_same_result_as_the_entry() {
         assert_eq!(serde_json::to_string(&posted).unwrap(), serde_json::to_string(&entry).unwrap());
     }
 }
+
+#[test]
+fn a_jobs_drill_picks_the_hole_size_and_must_match_it() {
+    // The job's tool comes in as `tool_diameter` (it used to be refused as an unknown field).
+    let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "tool_diameter": 6})).unwrap();
+    assert!(gcode(&out).contains("T1 D6 drill"), "{}", gcode(&out));
+    let field = |p: Value| run(&mut plate(), "model-holes", p).unwrap_err().field;
+    assert_eq!(field(json!({"body": "Body1", "diameter": 6, "tool_diameter": 5})), "tool_diameter");
+    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 7.5})), "tool_diameter");
+    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 0})), "tool_diameter");
+}
