@@ -217,6 +217,55 @@ fn the_plan_posts_the_same_as_the_holes_entry() {
     assert_eq!(posted, run(&mut plate(), "model-holes", params).unwrap());
 }
 
+#[test]
+fn the_positions_name_the_holes_to_drill() {
+    let one = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": "50, 30"})).unwrap();
+    assert_eq!(one["holes"].as_array().unwrap().len(), 1);
+    assert_eq!(one["holes"][0]["x"], 50.0);
+    assert_eq!(one["holes"][0]["y"], 30.0);
+    let both = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": "50, 30; 50, -30"})).unwrap();
+    assert_eq!(both["holes"].as_array().unwrap().len(), 2);
+    // 0.05 mm is the match distance: 50.04 still hits, 50.06 does not.
+    let near = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": "50.04, 30"})).unwrap();
+    assert_eq!(near["holes"].as_array().unwrap().len(), 1);
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": "50.06, 30"})).unwrap_err();
+    assert_eq!(e.field, "at");
+    assert!(e.reason.contains("X50.06 Y30"), "{}", e.reason);
+    // A point that hits no hole names itself.
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": "10, 10"})).unwrap_err();
+    assert_eq!(e.field, "at");
+    assert!(e.reason.contains("X10 Y10"), "{}", e.reason);
+    // Without a diameter, the listed holes must share one size for one drill.
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "at": "50, 30; -50, 30"})).unwrap_err();
+    assert_eq!(e.field, "diameter");
+    assert!(e.reason.contains("Ø6") && e.reason.contains("Ø8"), "{}", e.reason);
+    // Two Ø8 positions share their size, so the diameter is not needed.
+    let inferred = run(&mut plate(), "model-holes", json!({"body": "Body1", "at": "50, 30; 50, -30"})).unwrap();
+    assert_eq!(inferred["holes"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn bad_positions_name_the_field() {
+    for at in ["50", "50, 30, 1", "50, NaN", "50, 30; x"] {
+        let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": at})).unwrap_err();
+        assert_eq!(e.field, "at", "{at}");
+    }
+    let many = (0..501).map(|i| format!("{i}, 0")).collect::<Vec<_>>().join("; ");
+    let e = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 8, "at": many})).unwrap_err();
+    assert_eq!(e.field, "at");
+}
+
+#[test]
+fn the_same_positions_plan_the_same_program_twice() {
+    fn planned(params: &Value) -> String {
+        let input: HolesInput = serde_json::from_value(params.clone()).unwrap();
+        serde_json::to_string(&crate::post_planned(holes_plan(&mut plate(), input).unwrap()).unwrap()).unwrap()
+    }
+    let params = json!({"body": "Body1", "diameter": 8, "at": "50, 30; 50, -30"});
+    assert_eq!(planned(&params), planned(&params));
+    assert_eq!(planned(&params), serde_json::to_string(&run(&mut plate(), "model-holes", params).unwrap()).unwrap());
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sketches
 
