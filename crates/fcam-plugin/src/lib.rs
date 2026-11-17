@@ -254,6 +254,10 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value
     Ok(result)
 }
 
+/// The entries that parse their tool, feed and post fields themselves (not through [`Flat`]):
+/// their own key list is every field they take.
+const OWN_KEY_ENTRIES: &[&str] = &["model-holes", "model-face", "model-bore"];
+
 /// Every field an operation entry accepts, for [`job::fill`].
 pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
     let own: &[&str] = match entry {
@@ -267,6 +271,9 @@ pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
         "sketch-edge" => edge::EDGE_KEYS,
         _ => &[],
     };
+    if OWN_KEY_ENTRIES.contains(&entry) {
+        return own.to_vec();
+    }
     own.iter().chain(FLAT_KEYS).copied().collect()
 }
 
@@ -1313,6 +1320,40 @@ mod tests {
                     assert!(NOTES.contains(&k.as_str()) || allowed.contains(&k.as_str()), "{name}.{key}: the dialog can't check `{k}`");
                 }
             }
+        }
+    }
+
+    /// A job fills an operation's setup and tool fields from `entry_keys`; an entry that parses
+    /// its own fields must take every one of them (model-holes and model-face refused
+    /// `tool_diameter` and `flute_length` in a job up to 0.11.1).
+    #[test]
+    fn every_entry_that_parses_its_own_fields_takes_each_field_a_job_fills_in() {
+        fn sample(key: &str) -> Value {
+            match key {
+                "body" => json!("Body1"),
+                "post" => json!("linuxcnc"),
+                "at" => json!("1, 2"),
+                "kind" => json!("helix"),
+                "canned_cycles" | "coolant" | "climb" | "left_hand" => json!(true),
+                "tool_number" => json!(1),
+                _ => json!(1.0),
+            }
+        }
+        let all = |entry: &str| Value::Object(entry_keys(entry).iter().map(|k| ((*k).to_owned(), sample(k))).collect());
+        for entry in OWN_KEY_ENTRIES {
+            let fields = all(entry);
+            let parsed = match *entry {
+                "model-holes" => serde_json::from_value::<model::HolesInput>(fields).map(drop),
+                "model-face" => serde_json::from_value::<face::FaceInput>(fields).map(drop),
+                "model-bore" => serde_json::from_value::<bore::BoreInput>(fields).map(drop),
+                other => panic!("no input type for {other}"),
+            };
+            assert!(parsed.is_ok(), "{entry}: {parsed:?}");
+        }
+        // The other operation entries check their fields against the same list.
+        for entry in OPERATION_ENTRIES.iter().filter(|e| !OWN_KEY_ENTRIES.contains(e)) {
+            let keys = entry_keys(entry);
+            assert!(FLAT_KEYS.iter().all(|k| keys.contains(k)), "{entry}");
         }
     }
 
