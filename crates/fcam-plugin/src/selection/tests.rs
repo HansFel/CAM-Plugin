@@ -1,6 +1,4 @@
-use super::{
-    Item, Surface, body, curves, cylinders, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch, zero_point,
-};
+use super::{Item, Surface, body, curves, cylinders, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch};
 use crate::{EntryError, Host, execute_with};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -30,7 +28,17 @@ impl Host for Picks {
                     {"index": 0, "name": "Extrude1.end", "exact": true, "area": 1200, "centroid": [20, 15, 20],
                      "plane_normal": [0, 0, 1], "point": [10, 10, 20]},
                     {"index": 6, "name": "Hole1.wall", "exact": true, "area": 628.3, "centroid": [20, 15, 10], "plane_normal": null,
-                     "point": [25, 15, 10], "cylinder": {"origin": [20, 15, 0], "axis": [0, 0, 1], "radius": 5}}]}))
+                     "point": [25, 15, 10], "cylinder": {"origin": [20, 15, 0], "axis": [0, 0, 1], "radius": 5}},
+                    {"index": 1, "name": "Extrude1.side1", "exact": true, "plane_normal": [0, -1, 0], "point": [5, 0, 10]},
+                    {"index": 2, "name": "Chamfer1.face", "exact": true, "plane_normal": [0.6, 0, 0.8], "point": [39, 5, 19]}]}))
+            }
+            // Edges of the block: 3 along Y at X0 Z20, 5 the Ø10 hole's rim, 7 slanted.
+            "model.edges" => {
+                self.calls.push(command.into());
+                Ok(json!({"body": params["body"], "edges": [
+                    {"index": 3, "name": "a|b", "mid": [0, 15, 20], "length": 30, "start": [0, 0, 20], "end": [0, 30, 20]},
+                    {"index": 5, "name": "c|d", "mid": [25, 15, 20], "length": 31.4159, "start": [25, 15, 20], "end": [25, 15, 20]},
+                    {"index": 7, "name": "e|f", "mid": [5, 5, 0], "length": 14.1421, "start": [0, 0, 0], "end": [10, 10, 0]}]}))
             }
             // Sketch 10 on a plane at Z 20: point p1, and circle c2 around p2.
             "sketch.inspect" if params["sketch"] == 10 => {
@@ -95,20 +103,16 @@ fn the_reply_is_read_into_faces_curves_points_and_bodies() {
     assert_eq!(profiles(&items), vec![1]);
     assert_eq!(items[6], Item::Other);
     assert_eq!(body(&items).unwrap().as_deref(), Some("Body1"));
-    assert_eq!(zero_point(&items).unwrap(), Some([0.0, 0.0, 20.0]));
 }
 
 #[test]
-fn two_bodies_or_two_sketches_or_two_points_are_refused_by_field() {
+fn two_bodies_or_two_sketches_are_refused_by_field() {
     let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), index: None, name: None }];
     let e = body(&items).unwrap_err();
     assert_eq!(e.field, "body");
     assert!(e.reason.contains("Body1") && e.reason.contains("Body2"), "{e:?}");
     let items = vec![Item::SketchCurve { sketch: "A".into(), id: "c1".into() }, Item::Profile { sketch: "B".into(), index: Some(0) }];
     assert_eq!(sketch(&items).unwrap_err().field, "sketch");
-    let items = vec![Item::SketchPoint { position: Some([0.0; 3]) }, Item::Vertex { body: "Body1".into(), point: Some([1.0; 3]) }];
-    assert_eq!(zero_point(&items).unwrap_err().field, "geometry");
-    assert_eq!(zero_point(&[]).unwrap(), None);
 }
 
 #[test]
@@ -158,29 +162,44 @@ fn selected_sketch_curves_fill_the_sketch_and_the_curve_ids_in_order() {
 }
 
 #[test]
-fn the_setup_takes_its_work_zero_from_the_picked_sketch_point_or_circle_centre() {
+fn the_setup_takes_its_work_zero_axis_by_axis_from_faces_edges_points_and_circles() {
     let run = |host: &mut Picks, geometry: Value| {
-        let params = json!({"job": "Platte", "new": true, "zero_x": 1, "geometry": geometry}).to_string();
+        let params = json!({"job": "Platte", "new": true, "zero_x": 1, "zero_y": 2, "zero_z": 3, "geometry": geometry}).to_string();
         execute_with(host, "setup", &params)
     };
     let zero = |host: &Picks| serde_json::from_slice::<Value>(&host.files["Platte.fcam.json"]).unwrap()["setups"][0]["zero"].clone();
+    let face = |index: u64| json!({"type": "face", "body": "Body1", "index": index});
+    let edge = |index: u64| json!({"type": "edge", "body": "Body1", "index": index});
     let mut host = picks(json!([]));
     // Point p1 of sketch 10 is at model X5 Y5 Z20; circle c2 is around p2 at X30 Y10 Z20.
     run(&mut host, json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}])).unwrap();
     assert_eq!(zero(&host), json!([5.0, 5.0, 20.0]));
     run(&mut host, json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c2"}])).unwrap();
     assert_eq!(zero(&host), json!([30.0, 10.0, 20.0]));
+    // The top face (Z20) gives Z only; X and Y stay as typed.
+    run(&mut host, json!([face(0)])).unwrap();
+    assert_eq!(zero(&host), json!([1.0, 2.0, 20.0]));
+    // The edge along Y at X0 Z20 gives X and Z; the front face (normal -Y, at Y0) gives Y: the corner.
+    run(&mut host, json!([edge(3), face(1)])).unwrap();
+    assert_eq!(zero(&host), json!([0.0, 0.0, 20.0]));
     // Nothing picked: the typed zero.
     run(&mut host, json!([])).unwrap();
-    assert_eq!(zero(&host), json!([1.0, 0.0, 0.0]));
-    // A line, two points, a face: refused on the selection field.
+    assert_eq!(zero(&host), json!([1.0, 2.0, 3.0]));
+    // Refused on the selection field: a line, Z twice, a slanted face, a slanted or round edge, a cylinder, a body.
     for geometry in [
         json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c4"}]),
+        json!([face(0), edge(3)]),
         json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}, {"type": "external_sketch_point", "sketch": 10, "id": "p2"}]),
+        json!([face(2)]),
+        json!([edge(7)]),
+        json!([edge(5)]),
+        json!([face(6)]),
         json!([{"type": "body", "body": "Body1"}]),
     ] {
-        assert_eq!(run(&mut host, geometry.clone()).unwrap_err().field, "geometry", "{geometry}");
+        let e = run(&mut host, geometry.clone()).unwrap_err();
+        assert_eq!(e.field, "geometry", "{geometry}: {e:?}");
     }
+    assert!(run(&mut host, json!([face(0), face(0)])).unwrap_err().reason.contains("Z ist durch zwei"));
     // The old option would read `selection.get`, which a read entry may not run on 0.44.
     let e = execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap_err();
     assert_eq!(e.field, "zero_from_selection");

@@ -29,8 +29,10 @@ const MAX_NAME: usize = 64;
 /// The name of a job's first setup, and of the one a version 1 job had.
 pub(crate) const FIRST_SETUP: &str = "Aufspannung 1";
 /// The fields the setup gives every operation, and the tool's fields an operation gets from the
-/// job's tool library. A call that names a job may not give them itself.
-const SETUP_FIELDS: &[&str] = &["zero_x", "zero_y", "zero_z", "post", "coolant"];
+/// job's tool library. A call that names a job may not give them itself. Coolant is the
+/// operation's own; a setup's coolant (jobs up to FCam 0.12) only fills an operation that does
+/// not say.
+const SETUP_FIELDS: &[&str] = &["zero_x", "zero_y", "zero_z", "post"];
 const TOOL_FIELDS: &[&str] = &["tool_diameter", "flute_length", "feed", "spindle_rpm", "tool_kind", "tip_angle", "tip_diameter"];
 
 /// A job as it is saved. Unknown fields are refused, so a file from a newer FCam is not read half.
@@ -59,6 +61,7 @@ pub(crate) struct Setup {
     /// 1 to 6 for G54 to G59; none: the post's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_offset: Option<u8>,
+    /// Coolant for the operations that do not say (FCam up to 0.12 asked it per setup).
     #[serde(default)]
     pub(crate) coolant: bool,
     #[serde(default)]
@@ -283,17 +286,14 @@ pub(crate) fn fill(job: &JobFile, setup: &Setup, entry: &str, keys: &[&str], par
         let from = if SETUP_FIELDS.contains(key) { "der Aufspannung" } else { "dem Werkzeug" };
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
-    let values = [
-        ("zero_x", json!(setup.zero[0])),
-        ("zero_y", json!(setup.zero[1])),
-        ("zero_z", json!(setup.zero[2])),
-        ("post", json!(setup.post)),
-        ("coolant", json!(setup.coolant)),
-    ];
+    let values = [("zero_x", json!(setup.zero[0])), ("zero_y", json!(setup.zero[1])), ("zero_z", json!(setup.zero[2])), ("post", json!(setup.post))];
     for (key, value) in values {
         if keys.contains(&key) {
             params.insert(key.into(), value);
         }
+    }
+    if keys.contains(&"coolant") && !params.contains_key("coolant") {
+        params.insert("coolant".into(), json!(setup.coolant));
     }
     let number = match params.get("tool_number") {
         None => 1,
@@ -364,8 +364,9 @@ pub(crate) struct SetupInput {
     post: String,
     /// 1 to 6 for G54 to G59; 0 or none: the post's default.
     work_offset: Option<u8>,
+    /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
-    coolant: bool,
+    coolant: Option<bool>,
 }
 
 pub(crate) fn default_job() -> String {
@@ -384,7 +385,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             zero: [input.zero_x, input.zero_y, input.zero_z],
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
-            coolant: input.coolant,
+            coolant: input.coolant.unwrap_or(false),
             operations: Vec::new(),
         };
         check_setup(&setup)?;
@@ -417,6 +418,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             job.current = job.setups.first().map(|s| s.name.clone()).unwrap_or_default();
         }
     } else {
+        let coolant = input.coolant.unwrap_or_else(|| found.is_some_and(|i| job.setups[i].coolant));
         let operations = match found {
             Some(i) => std::mem::take(&mut job.setups[i].operations),
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
@@ -427,7 +429,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             zero: [input.zero_x, input.zero_y, input.zero_z],
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
-            coolant: input.coolant,
+            coolant,
             operations,
         };
         check_setup(&setup)?;
@@ -695,7 +697,7 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
         lines.push(format!("{branch} {}{current} · {} · {offset}", setup.name, post_label(&setup.post)));
         let [x, y, z] = setup.zero;
-        lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), if setup.coolant { " · Kühlmittel" } else { "" }));
+        lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}", mm(x), mm(y), mm(z)));
         let mut used: Vec<u64> = setup.operations.iter().map(op_tool).collect();
         used.sort_unstable();
         used.dedup();
@@ -708,7 +710,9 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
             for (n, op) in setup.operations.iter().enumerate() {
                 let mark = if n + 1 == setup.operations.len() { "└─" } else { "├─" };
                 let skip = if op.skip { " (übersprungen)" } else { "" };
-                lines.push(format!("{stem}   {mark} {} {} · T{}{skip}", n + 1, op.name, op_tool(op)));
+                let coolant = op.params.get("coolant").and_then(Value::as_bool).unwrap_or(setup.coolant);
+                let coolant = if coolant { " · Kühlmittel" } else { "" };
+                lines.push(format!("{stem}   {mark} {} {} · T{}{coolant}{skip}", n + 1, op.name, op_tool(op)));
             }
         }
     }

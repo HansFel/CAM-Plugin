@@ -215,16 +215,16 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
 }
 
-/// `setup`'s selection field: the work zero is the one picked sketch point or circle centre.
+/// `setup`'s selection field: each axis of the work zero a pick gives (see [`selection::zero_pick`]).
 /// SolidCraft 0.44 refuses `selection.get` from a read entry, so the old `zero_from_selection`
 /// option is refused with what to do instead.
 fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String, Value>) -> Result<(), EntryError> {
     if fields.remove("zero_from_selection").is_some_and(|v| v != Value::Bool(false) && !v.is_null()) {
-        return Err(refuse("zero_from_selection", "den Nullpunkt im Feld „Nullpunkt: Punkt/Kreis“ anklicken (Skizzenpunkt oder Kreis)"));
+        return Err(refuse("zero_from_selection", "den Nullpunkt im Feld „Nullpunkt“ anklicken (Flächen, Kanten, Skizzenpunkt oder Kreis)"));
     }
-    if let Some(p) = selection::zero_pick(host, fields)? {
-        for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(p) {
-            fields.insert(key.into(), json!(value));
+    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(selection::zero_pick(host, fields)?) {
+        if let Some(v) = value {
+            fields.insert(key.into(), json!(v));
         }
     }
     Ok(())
@@ -1271,11 +1271,11 @@ mod tests {
     #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // The host refuses a plugin.json over 16 KiB. The entries this reserve was kept for (slot,
-        // ramp, chamfer, helix, the toolpath preview) are in; 1,500 bytes stay free for the fields
-        // still to come (hole positions), so a new entry must first make room.
+        // SolidCraft 0.44 refuses a plugin.json over 16 KiB (0.45 takes 64 KiB, #17900). Coolant
+        // per operation (0.13) took most of the reserve; 1,000 bytes stay free, so a new entry
+        // (the tool and machine libraries) must first make room or wait for 0.45.
         let free = 16 * 1024 - MANIFEST.len();
-        assert!(free >= 1_500, "plugin.json leaves only {free} bytes free");
+        assert!(free >= 1_000, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per

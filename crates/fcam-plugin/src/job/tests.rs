@@ -424,3 +424,28 @@ fn setup_names_are_one_line_and_a_job_has_at_most_20_setups() {
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("zweimal"), "{}", e.reason);
 }
+
+#[test]
+fn coolant_is_asked_per_operation_and_a_setup_coolant_only_fills_operations_that_do_not_say() {
+    let mut folder = platte();
+    let m8 = |out: &Value| out["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("M8"));
+    let wet = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": true}))).unwrap();
+    let dry = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": false}))).unwrap();
+    assert!(m8(&wet) && !m8(&dry), "each operation's own coolant");
+    let job = folder.job("Platte");
+    assert_eq!(job["setups"][0]["operations"][0]["params"]["coolant"], true, "the job records it with the operation");
+    let tree = run(&mut folder, "job", json!({"job": "Platte"})).unwrap()["tree"].clone();
+    let lines: Vec<&str> = tree.as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(lines.iter().any(|l| l.contains("1 Rectangle contour · T1 · Kühlmittel")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.ends_with("2 Rectangle contour · T1")), "{lines:?}");
+
+    // A setup's coolant (jobs up to 0.12, or a script) fills an operation that does not say, and
+    // a setup changed without naming coolant keeps it.
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 1})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["coolant"], true);
+    let filled = run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert!(m8(&filled));
+    let own = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": false}))).unwrap();
+    assert!(!m8(&own), "the operation's own coolant wins");
+}
