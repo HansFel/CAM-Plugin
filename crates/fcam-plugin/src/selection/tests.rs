@@ -107,7 +107,7 @@ fn two_bodies_or_two_sketches_or_two_points_are_refused_by_field() {
     let items = vec![Item::SketchCurve { sketch: "A".into(), id: "c1".into() }, Item::Profile { sketch: "B".into(), index: Some(0) }];
     assert_eq!(sketch(&items).unwrap_err().field, "sketch");
     let items = vec![Item::SketchPoint { position: Some([0.0; 3]) }, Item::Vertex { body: "Body1".into(), point: Some([1.0; 3]) }];
-    assert_eq!(zero_point(&items).unwrap_err().field, "zero_from_selection");
+    assert_eq!(zero_point(&items).unwrap_err().field, "geometry");
     assert_eq!(zero_point(&[]).unwrap(), None);
 }
 
@@ -158,19 +158,34 @@ fn selected_sketch_curves_fill_the_sketch_and_the_curve_ids_in_order() {
 }
 
 #[test]
-fn the_setup_takes_its_work_zero_from_the_selected_corner() {
-    let mut host = picks(json!([{"kind": "vertex", "body": "Body1", "index": 2, "point": [-60, -40, 10]}]));
-    let shown: Value =
-        serde_json::from_str(&execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap()).unwrap();
-    let job: Value = serde_json::from_slice(&host.files["Platte.fcam.json"]).unwrap();
-    assert_eq!(job["setups"][0]["zero"], json!([-60.0, -40.0, 10.0]), "{shown}");
-
+fn the_setup_takes_its_work_zero_from_the_picked_sketch_point_or_circle_centre() {
+    let run = |host: &mut Picks, geometry: Value| {
+        let params = json!({"job": "Platte", "new": true, "zero_x": 1, "geometry": geometry}).to_string();
+        execute_with(host, "setup", &params)
+    };
+    let zero = |host: &Picks| serde_json::from_slice::<Value>(&host.files["Platte.fcam.json"]).unwrap()["setups"][0]["zero"].clone();
     let mut host = picks(json!([]));
+    // Point p1 of sketch 10 is at model X5 Y5 Z20; circle c2 is around p2 at X30 Y10 Z20.
+    run(&mut host, json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}])).unwrap();
+    assert_eq!(zero(&host), json!([5.0, 5.0, 20.0]));
+    run(&mut host, json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c2"}])).unwrap();
+    assert_eq!(zero(&host), json!([30.0, 10.0, 20.0]));
+    // Nothing picked: the typed zero.
+    run(&mut host, json!([])).unwrap();
+    assert_eq!(zero(&host), json!([1.0, 0.0, 0.0]));
+    // A line, two points, a face: refused on the selection field.
+    for geometry in [
+        json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c4"}]),
+        json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}, {"type": "external_sketch_point", "sketch": 10, "id": "p2"}]),
+        json!([{"type": "body", "body": "Body1"}]),
+    ] {
+        assert_eq!(run(&mut host, geometry.clone()).unwrap_err().field, "geometry", "{geometry}");
+    }
+    // The old option would read `selection.get`, which a read entry may not run on 0.44.
     let e = execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap_err();
     assert_eq!(e.field, "zero_from_selection");
-    // Without the option the selection is not read.
-    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
-    assert_eq!(host.reads, 1);
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": false}"#).unwrap();
+    assert_eq!(host.reads, 0, "the setup never reads the selection");
 }
 
 #[test]

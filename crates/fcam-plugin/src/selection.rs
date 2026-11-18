@@ -101,7 +101,8 @@ fn item(v: &Value) -> Item {
 
 /// The picks of the selection field, as the items [`picked`] reads: `None` when the field is
 /// absent or empty. Removes the field, so the entry never sees it. For a drilling entry
-/// ([`POINT_ENTRIES`]) a picked sketch circle is its centre, as a sketch point.
+/// ([`POINT_ENTRIES`]) and the setup's work zero a picked sketch circle is its centre, as a sketch
+/// point.
 fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<Vec<Item>>, EntryError> {
     let refs = match fields.remove(PICKS) {
         None | Some(Value::Null) => return Ok(None),
@@ -157,7 +158,7 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
                 let point_id = match kind {
                     "sketch_point" | "external_sketch_point" => r.get("id").and_then(Value::as_str),
                     // A drilling entry takes a circle as the hole at its centre.
-                    _ if curve && POINT_ENTRIES.contains(&entry) => {
+                    _ if curve && (POINT_ENTRIES.contains(&entry) || entry == ZERO_ENTRY) => {
                         let cid = r.get("id").and_then(Value::as_str).unwrap_or_default();
                         let row = reply
                             .get("curves")
@@ -165,7 +166,7 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
                             .and_then(|cs| cs.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(cid)));
                         match row {
                             Some(c) if c.get("type").and_then(Value::as_str) == Some("circle") => c.get("center").and_then(Value::as_str),
-                            _ => return Err(refuse(PICKS, format!("`{cid}` ist kein Kreis; zum Bohren Kreise oder Punkte wählen"))),
+                            _ => return Err(refuse(PICKS, format!("`{cid}` ist kein Kreis; Kreise oder Skizzenpunkte wählen"))),
                         }
                     }
                     _ => None,
@@ -324,6 +325,18 @@ pub(crate) fn plane_face(items: &[Item]) -> Result<Option<String>, EntryError> {
     }
 }
 
+/// The setup's work zero from its selection field ([`PICKS`]): the one picked sketch point or
+/// circle centre, or `None` when nothing is picked. Anything else picked is refused.
+pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<[f64; 3]>, EntryError> {
+    match given(host, ZERO_ENTRY, fields)? {
+        None => Ok(None),
+        Some(items) => zero_point(&items)?.map(Some).ok_or_else(|| refuse(PICKS, "für den Nullpunkt einen Skizzenpunkt oder Kreis wählen")),
+    }
+}
+
+/// The entry whose selection field is its work zero.
+const ZERO_ENTRY: &str = "setup";
+
 /// The selected point for a work zero: a model vertex or a sketch point. More than one is refused.
 pub(crate) fn zero_point(items: &[Item]) -> Result<Option<[f64; 3]>, EntryError> {
     let points: Vec<[f64; 3]> = items
@@ -337,7 +350,7 @@ pub(crate) fn zero_point(items: &[Item]) -> Result<Option<[f64; 3]>, EntryError>
     match points.as_slice() {
         [] => Ok(None),
         [p] => Ok(Some(*p)),
-        _ => Err(refuse("zero_from_selection", format!("{} Punkte ausgewählt; für den Nullpunkt genau einen Eckpunkt wählen", points.len()))),
+        _ => Err(refuse(PICKS, format!("{} Punkte ausgewählt; für den Nullpunkt genau einen wählen", points.len()))),
     }
 }
 
