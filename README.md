@@ -18,8 +18,13 @@ project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 Every entry takes its shape in work coordinates (mm) and returns the posted G-code, how far the
 program reads back from its toolpath, and its estimated time. Each entry that makes a program also takes
 `file`, a plain name such as `part.ngc`: FCam then writes the program to the folder the user grants
-as `ngc` when installing it (`runtime.permissions.files`), and the app publishes the file only
-when the entry succeeds. `scripts/package.ps1` builds the
+as `cam` when installing it (`runtime.permissions.files`), and the app publishes the file only
+when the entry succeeds.
+
+Jobs (setups, tools, operations) are kept in the design itself as FCam's plugin data
+(`storage@0.1`), so they travel with the file and each change is one undo step. This needs
+SolidCraft 0.45 or later. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
+folder is read once and moved into the design by its next change. `scripts/package.ps1` builds the
 plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

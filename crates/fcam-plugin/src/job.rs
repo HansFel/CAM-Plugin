@@ -1,6 +1,9 @@
 //! The job: its tools and one or more setups, each with its own ordered list of operations, kept
-//! as `<job>.fcam.json` in the folder the user granted as `cam` (contract: `FCAM-JOB-contract.md`,
-//! decision FD-001; several setups: `FCAM-LIBRARIES-PLAN.md`).
+//! in the open design as FCam's plugin data (`storage@0.1`, SolidCraft 0.45; decision FD-004):
+//! the main document is `{"jobs": {"<name>": <job>}}`. FCam up to 0.13 kept a job as
+//! `<job>.fcam.json` in the folder the user granted as `cam`; such a file is read when the design
+//! has no job of that name, and the next change saves it into the design (contract:
+//! `FCAM-JOB-contract.md`, decision FD-001; several setups: `FCAM-LIBRARIES-PLAN.md`).
 //!
 //! Operation entries don't know about the job. When a call names a `job`, [`fill`] adds the
 //! current setup's work zero, post and coolant and the tool's size, kind, feed and speed to the
@@ -13,14 +16,23 @@ use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-/// The folder grant jobs and programs are kept in, and the host calls on it.
+/// The folder grant programs are written to (and jobs of FCam up to 0.13 read from), and the host
+/// calls on it.
 pub(crate) const CAM_GRANT: &str = "cam";
 pub(crate) const READ_FILE: &str = "files.read-file";
+const STORAGE_GET: &str = "storage.get";
+const STORAGE_PATCH: &str = "storage.patch";
+/// The key of the jobs in FCam's main document.
+const JOBS: &str = "jobs";
 const FORMAT: &str = "fcam-job";
 /// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one).
 const VERSION: u32 = 2;
-/// The host reads and writes at most 1 MiB; FCam keeps a job well inside it.
+/// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
+/// FCam's whole main document, all its jobs: read in parts of [`PART`].
+const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
+/// The largest part `storage.get` returns; base64 of it fits a 1 MiB reply.
+const PART: u64 = 512 * 1024;
 /// Most operations in a job, over all its setups.
 const MAX_OPERATIONS: usize = 200;
 const MAX_TOOLS: usize = 100;
@@ -143,12 +155,71 @@ pub(crate) fn job_file(name: &str) -> Result<String, EntryError> {
     Ok(format!("{name}.fcam.json"))
 }
 
-/// Reads and checks the job `name`. A missing file is the host's refusal: the app ends the call
-/// on any failed file read, so FCam can't tell "no job yet" apart and say it more kindly.
+/// Reads and checks the job `name` from the open design. When the design has no job of that name,
+/// the job file FCam up to 0.13 wrote is read instead; the next [`save`] moves it into the design.
+/// A missing file is the host's refusal: the app may end the call on a failed file read, so the
+/// guest's message says how to start a job.
 pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryError> {
     let path = job_file(name)?;
+    let name = name.trim();
+    let document = read_document(host)?;
+    if let Some(saved) = document.get(JOBS).and_then(|jobs| jobs.get(name)) {
+        let bytes = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string()))?;
+        return parse(&bytes, name);
+    }
     let bytes = host.read_file(CAM_GRANT, &path)?;
     parse(&bytes, &path)
+}
+
+/// FCam's main document in the open design, read in parts so each reply stays inside 1 MiB;
+/// `Null` when the design has none.
+fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let part = host.run(STORAGE_GET, json!({"offset": bytes.len(), "len": PART}))?;
+        let total = part.get("bytes").and_then(Value::as_u64).ok_or_else(|| EntryError::host(STORAGE_GET, "the reply has no `bytes`"))?;
+        if total > MAX_DOCUMENT {
+            return Err(refuse("job", format!("FCams Daten in dieser Konstruktion sind größer als {} MiB", MAX_DOCUMENT / (1024 * 1024))));
+        }
+        let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
+        let decoded = decode_base64(data).ok_or_else(|| EntryError::host(STORAGE_GET, "`data` is not base64"))?;
+        if decoded.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&decoded);
+        if bytes.len() as u64 >= total {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| refuse("job", format!("FCams Daten in dieser Konstruktion sind kein JSON: {e}")))
+}
+
+/// Standard base64 with or without padding; `None` on any other character.
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    };
+    let text = text.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in text {
+        acc = (acc << 6) | u32::from(value(c)?);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
@@ -249,15 +320,22 @@ fn check_setup(setup: &Setup) -> Result<(), EntryError> {
     Ok(())
 }
 
-/// Writes the whole job in one call; the app publishes it only when the call succeeds.
+/// Writes the whole job into the open design. The entry's run is one undo step, and a failed run
+/// changes nothing, so a refusal after this leaves the job as it was.
 pub(crate) fn save(host: &mut dyn Host, job: &JobFile) -> Result<(), EntryError> {
     check(job)?;
-    let mut text = serde_json::to_string_pretty(job).map_err(|e| refuse("job", e.to_string()))?;
-    text.push('\n');
-    if text.len() > MAX_BYTES {
+    job_file(&job.name)?;
+    let value = serde_json::to_value(job).map_err(|e| refuse("job", e.to_string()))?;
+    let size = serde_json::to_vec(&value).map_err(|e| refuse("job", e.to_string()))?.len();
+    if size > MAX_BYTES {
         return Err(refuse("job", "der Job würde größer als 1 MiB"));
     }
-    host.write_file(CAM_GRANT, &job_file(&job.name)?, text.as_bytes())
+    // A merge patch merges objects field by field: drop the old job first, so no field it had
+    // stays beside the new one.
+    let name = job.name.as_str();
+    host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: null}}}))?;
+    host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: value}}}))?;
+    Ok(())
 }
 
 /// The tool kinds an operation entry cuts with, by its own fields.
@@ -747,7 +825,6 @@ pub(crate) fn summary(job: &JobFile) -> Value {
     json!({
         "tree": tree(job),
         "job": job.name,
-        "file": job_file(&job.name).unwrap_or_default(),
         "current": job.current,
         "setup": setup,
         "operations": operations,

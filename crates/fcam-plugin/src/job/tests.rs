@@ -1,16 +1,19 @@
+use crate::testhost::Storage;
 use crate::{EntryError, Host, execute_with};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-/// A granted folder in memory. Reading a file that isn't there fails, as in the app.
+/// The design's FCam data and a granted folder in memory. Reading a file that isn't there fails,
+/// as in the app.
 #[derive(Default)]
 struct Folder {
+    storage: Storage,
     files: BTreeMap<(String, String), Vec<u8>>,
 }
 
 impl Host for Folder {
-    fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
-        Err(EntryError::host(command, "no design in this test"))
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.storage.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no design in this test")))
     }
 
     fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
@@ -28,8 +31,9 @@ impl Host for Folder {
 
 impl Folder {
     fn job(&self, name: &str) -> Value {
-        let bytes = &self.files[&("cam".to_owned(), format!("{name}.fcam.json"))];
-        serde_json::from_slice(bytes).unwrap()
+        let job = self.storage.job(name);
+        assert!(job.is_object(), "no job {name} in the design: {}", self.storage.document);
+        job
     }
 }
 
@@ -70,7 +74,7 @@ fn with(mut params: Value, extra: Value) -> Value {
 }
 
 #[test]
-fn a_new_setup_writes_a_readable_versioned_job() {
+fn a_new_setup_writes_a_versioned_job_into_the_design() {
     let mut folder = Folder::default();
     let shown = run(
         &mut folder,
@@ -78,13 +82,51 @@ fn a_new_setup_writes_a_readable_versioned_job() {
         json!({"job": "Platte", "new": true, "zero_x": -20, "zero_y": 5.5, "zero_z": 12, "post": "fanuc", "work_offset": 2}),
     )
     .unwrap();
-    assert_eq!(shown["file"], "Platte.fcam.json");
-    let text = String::from_utf8(folder.files[&("cam".to_owned(), "Platte.fcam.json".to_owned())].clone()).unwrap();
-    assert!(text.ends_with("}\n") && !text.contains('\r') && text.lines().count() > 5, "pretty JSON with LF: {text}");
+    assert_eq!(shown["job"], "Platte");
+    assert!(folder.files.is_empty(), "no job file in the folder: {:?}", folder.files.keys());
     assert_eq!(
-        serde_json::from_str::<Value>(&text).unwrap(),
-        json!({"format": "fcam-job", "version": 2, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": [-20.0, 5.5, 12.0], "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]})
+        folder.storage.document,
+        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 2, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": [-20.0, 5.5, 12.0], "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
     );
+}
+
+#[test]
+fn several_jobs_share_the_design_and_a_saved_job_keeps_no_old_field() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Deckel", "new": true, "post": "fanuc"})).unwrap();
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 2, "a second job leaves the first one");
+    assert_eq!(folder.job("Deckel")["setups"][0]["post"], "fanuc");
+    // A field the saved job has but FCam does not write is gone after the next change.
+    let mut job = folder.job("Platte");
+    job["setups"][0]["work_offset"] = json!(4);
+    folder.storage.put_job("Platte", job);
+    run(&mut folder, "setup", json!({"job": "Platte", "work_offset": 0})).unwrap();
+    assert!(folder.job("Platte")["setups"][0].get("work_offset").is_none(), "{}", folder.job("Platte"));
+}
+
+#[test]
+fn a_large_design_document_is_read_in_parts() {
+    let mut folder = platte();
+    // Pad the document past three parts of 512 KiB with a job-free key.
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn a_job_file_of_fcam_0_13_is_read_and_moved_into_the_design_by_the_next_change() {
+    let mut folder = platte();
+    let job = folder.job("Platte");
+    folder.storage = Storage::default();
+    folder.files.insert(("cam".into(), "Platte.fcam.json".into()), serde_json::to_vec_pretty(&job).unwrap());
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 2, "read from the file");
+    assert_eq!(folder.storage.writes, 0, "listing changes nothing");
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().len(), 1);
+    // Once the design has the job, the file is no longer read.
+    folder.files.clear();
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
 }
 
 #[test]
@@ -230,20 +272,19 @@ fn the_setups_work_offset_reaches_the_program() {
 }
 
 #[test]
-fn a_job_file_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
+fn a_saved_job_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
     let mut folder = platte();
-    let key = ("cam".to_owned(), "Platte.fcam.json".to_owned());
     let mut job = folder.job("Platte");
     job["version"] = json!(3);
-    folder.files.insert(key.clone(), job.to_string().into_bytes());
+    folder.storage.put_job("Platte", job.clone());
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("neueren FCam"), "{}", e.reason);
     job["version"] = json!(2);
     job["stock"] = json!({});
-    folder.files.insert(key.clone(), job.to_string().into_bytes());
+    folder.storage.put_job("Platte", job);
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("stock"), "{}", e.reason);
-    folder.files.insert(key, b"{\"format\": \"other\"}".to_vec());
+    folder.storage.put_job("Platte", json!({"format": "other"}));
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("keine FCam-Jobdatei"), "{}", e.reason);
 }
@@ -416,11 +457,10 @@ fn setup_names_are_one_line_and_a_job_has_at_most_20_setups() {
     }
     let e = run(&mut folder, "setup", json!({"job": "Platte", "name": "S21"})).unwrap_err();
     assert_eq!(e.field, "name");
-    // A hand-edited file with two setups of one name is refused.
-    let key = ("cam".to_owned(), "Platte.fcam.json".to_owned());
+    // Saved data with two setups of one name is refused.
     let mut job = folder.job("Platte");
     job["setups"][1]["name"] = json!("Aufspannung 1");
-    folder.files.insert(key, job.to_string().into_bytes());
+    folder.storage.put_job("Platte", job);
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("zweimal"), "{}", e.reason);
 }

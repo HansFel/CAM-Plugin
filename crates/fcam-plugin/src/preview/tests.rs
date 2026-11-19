@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use crate::testhost::Storage;
 use crate::{EntryError, Host};
 
 use super::{PreviewInput, preview};
 
 /// A host with a granted `cam` folder and a design whose timeline the sketch creates extend.
 struct Fake {
+    storage: Storage,
     files: BTreeMap<(String, String), Vec<u8>>,
     calls: Vec<(String, Value)>,
     timeline: Vec<Value>,
@@ -19,6 +21,9 @@ struct Fake {
 
 impl Host for Fake {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if let Some(reply) = self.storage.handle(command, &args) {
+            return reply;
+        }
         self.calls.push((command.to_owned(), args.clone()));
         match command {
             "document.inspect" => Ok(json!({"name": "T", "bodies": [], "timeline": self.timeline})),
@@ -64,7 +69,7 @@ fn rect_op(name: &str, skip: bool, stepdown: f64) -> Value {
 }
 
 fn host_with(operations: Value) -> Fake {
-    let mut host = Fake { files: BTreeMap::new(), calls: Vec::new(), timeline: Vec::new(), next_id: 0 };
+    let mut host = Fake { storage: Storage::default(), files: BTreeMap::new(), calls: Vec::new(), timeline: Vec::new(), next_id: 0 };
     host.files.insert(("cam".to_owned(), "Platte.fcam.json".to_owned()), job_bytes(operations));
     host
 }

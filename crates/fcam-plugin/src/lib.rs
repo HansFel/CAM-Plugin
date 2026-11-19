@@ -17,6 +17,8 @@ mod model;
 mod preview;
 mod selection;
 mod slot;
+#[cfg(test)]
+mod testhost;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,
@@ -978,8 +980,11 @@ mod guest {
         fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, super::EntryError> {
             craft::plugin::files::read_file(grant, path).map_err(|e| {
                 let reason = describe(&e);
-                let reason = if matches!(e, PluginError::PermissionDenied(_)) {
-                    format!("{reason}; is there a job of this name? Start one with „Aufspannung“ and „Neuer Job“, and give FCam its folder (grant `{grant}`) when installing it")
+                // Only a job of FCam up to 0.13 is read from a file: the design had no job of this name.
+                let reason = if path.ends_with(".fcam.json") {
+                    format!("{reason}; diese Konstruktion hat keinen Job dieses Namens: lege ihn mit „Aufspannung“ und „Neuer Job“ an")
+                } else if matches!(e, PluginError::PermissionDenied(_)) {
+                    format!("{reason}; give FCam its folder (grant `{grant}`) when installing it")
                 } else {
                     reason
                 };
