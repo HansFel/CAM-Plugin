@@ -613,3 +613,70 @@ fn hostile_option_values_are_refused_with_their_field_name() {
     assert_eq!(e.field, "stock_to_leave");
     assert!(e.reason.contains("Aufmaß"), "{e:?}");
 }
+
+/// A 60 × 40 × 10 plate as SolidCraft 0.45 gives it with holes that are not hole features: a Ø8
+/// circle cut through at (15, 20), a Ø6 cylinder cut on the corner (a quarter notch, in two faces),
+/// a Ø4 hole whose wall the kernel split in two halves at (30, 30), and a Ø10 boss at (40, 20)
+/// standing 10 high on the top.
+fn cut_plate() -> Recorded {
+    let face = |name: &str, normal: [f64; 3], point: [f64; 3]| json!({"index": 0, "name": name, "exact": true, "area": 1.0, "centroid": point, "plane_normal": normal, "point": point});
+    let wall = |name: &str, at: [f64; 2], radius: f64| {
+        json!({"index": 0, "name": name, "exact": true, "area": 1.0, "centroid": [at[0], at[1], 5.0], "plane_normal": null,
+               "point": [at[0] + radius, at[1], 5.0], "cylinder": {"origin": [at[0], at[1], 0.0], "axis": [0.0, 0.0, 1.0], "radius": radius}})
+    };
+    let edge = |name: &str, mid: [f64; 3], length: f64| json!({"index": 0, "name": name, "start": mid, "end": mid, "mid": mid, "length": length});
+    let faces = vec![
+        face("F1:+z", [0.0, 0.0, 1.0], [47.5, 20.0, 10.0]),
+        face("F1:-z", [0.0, 0.0, -1.0], [47.5, 20.0, 0.0]),
+        face("F1:-x", [-1.0, 0.0, 0.0], [0.0, 35.6, 5.2]),
+        face("F1:-y", [0.0, -1.0, 0.0], [55.4, 0.0, 4.9]),
+        wall("F3:side:c1", [15.0, 20.0], 4.0),
+        wall("F4:side#[F1:-y]", [0.0, 0.0], 3.0),
+        wall("F4:side#[F1:-x]", [0.0, 0.0], 3.0),
+        wall("F6:side#a", [30.0, 30.0], 2.0),
+        wall("F6:side#b", [30.0, 30.0], 2.0),
+        wall("F5:side:c1", [40.0, 20.0], 5.0),
+        face("F5:top", [0.0, 0.0, 1.0], [41.0, 21.0, 20.0]),
+    ];
+    // Rim lengths as SolidCraft 0.45 measures them, along chords: 24.971 for the Ø8 rim (8π = 25.133).
+    let pi = std::f64::consts::PI;
+    let edges = vec![
+        edge("F1:+z|F3:side:c1", [11.0, 20.0, 10.0], 24.97078788559967),
+        edge("F1:-z|F3:side:c1", [11.0, 20.0, 0.0], 24.97078788559967),
+        edge("F3:side:c1", [19.0, 20.0, 5.0], 10.0),
+        edge("F1:+z|F4:side#[F1:-y]", [2.73, 0.86, 10.0], 1.8106),
+        edge("F1:-z|F4:side#[F1:-y]", [2.73, 0.86, 0.0], 1.8106),
+        edge("F1:+z|F4:side#[F1:-x]", [1.38, 2.65, 10.0], 2.8456),
+        edge("F1:-z|F4:side#[F1:-x]", [1.38, 2.65, 0.0], 2.8456),
+        edge("F1:+z|F6:side#a", [30.0, 32.0, 10.0], 2.0 * pi * 0.99),
+        edge("F1:-z|F6:side#a", [30.0, 32.0, 0.0], 2.0 * pi),
+        edge("F1:+z|F6:side#b", [30.0, 28.0, 10.0], 2.0 * pi * 0.99),
+        edge("F1:-z|F6:side#b", [30.0, 28.0, 0.0], 2.0 * pi),
+        edge("F1:+z|F5:side:c1", [35.0, 20.0, 10.0], 10.0 * pi),
+        edge("F5:side:c1|F5:top", [35.0, 20.0, 20.0], 10.0 * pi),
+    ];
+    let replies = BTreeMap::from([
+        ("model.faces".to_owned(), json!({"body": "Body1", "faces": faces})),
+        ("model.edges".to_owned(), json!({"body": "Body1", "edges": edges})),
+        ("document.inspect".to_owned(), json!({"bodies": [{"name": "Body1", "bbox": {"min": [0, 0, 0], "max": [60, 40, 20]}}]})),
+    ]);
+    Recorded { replies, calls: Vec::new() }
+}
+
+#[test]
+fn a_cut_round_hole_is_drilled_and_a_notch_or_a_boss_is_not() {
+    // Two holes, one of them in two halves; the quarter notch and the boss are no holes.
+    let e = run(&mut cut_plate(), "model-holes", json!({"body": "Body1"})).unwrap_err();
+    assert_eq!(e.field, "diameter");
+    assert!(e.reason.contains("Ø4 (1), Ø8 (1)"), "{}", e.reason);
+    let out = run(&mut cut_plate(), "model-holes", json!({"body": "Body1", "diameter": 8})).unwrap();
+    let g = gcode(&out);
+    assert!(g.contains("X15 Y20"), "{g}");
+    assert_eq!(out["holes"].as_array().unwrap().len(), 1);
+    assert_eq!(out["holes"][0]["through"], true);
+    assert_eq!(out["skipped"], json!([]), "a fillet, a notch or a boss is left out without a note");
+    for d in [6, 10] {
+        let e = run(&mut cut_plate(), "model-holes", json!({"body": "Body1", "diameter": d})).unwrap_err();
+        assert!(e.reason.contains(&format!("no Ø{d} hole")), "{e:?}");
+    }
+}

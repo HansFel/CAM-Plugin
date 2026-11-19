@@ -227,6 +227,9 @@ pub(crate) struct Face {
     pub(crate) plane_normal: Option<[f64; 3]>,
     #[serde(default)]
     pub(crate) cylinder: Option<Cylinder>,
+    /// A point that lies on the face.
+    #[serde(default)]
+    pub(crate) point: Option<[f64; 3]>,
 }
 
 #[derive(Deserialize)]
@@ -246,6 +249,8 @@ pub(crate) struct Edge {
     #[serde(default)]
     pub(crate) name: Option<String>,
     pub(crate) mid: [f64; 3],
+    #[serde(default)]
+    pub(crate) length: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -281,26 +286,37 @@ pub(crate) struct Bore {
 }
 
 /// The holes of a body the tool (along Z, from above) can drill, and why the others can't be.
+///
+/// A hole feature's wall (`…:bore:side:…`) is always a hole; its problems are reported. Any other
+/// cylindrical face (a cut circle, a cut cylinder, an imported part) is a hole when its axis is
+/// along Z, it goes all the way round, and the face at its upper rim lies outside it (the
+/// material is round the hole, not a boss under its cap). Other cylinders, such as fillets,
+/// bosses and partial arcs, are left out without a note.
 pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) {
     let by_name: BTreeMap<&str, &Face> = faces.iter().filter_map(|f| Some((f.name.as_deref()?, f))).collect();
     let normal_z = |name: &str| by_name.get(name).and_then(|f| f.plane_normal).map(|n| n[2]);
-    let (mut found, mut skipped) = (Vec::new(), Vec::new());
+    let (mut found, mut skipped): (Vec<Bore>, Vec<String>) = (Vec::new(), Vec::new());
+    // The walls of other cylinders that pass so far: their rims are summed per axis, as the kernel
+    // may split one hole's wall into several faces.
+    let mut walls: Vec<(Bore, f64)> = Vec::new();
     for face in faces {
         let (Some(name), Some(c)) = (face.name.as_deref(), &face.cylinder) else { continue };
-        if !name.contains(":bore:side:") {
-            continue;
-        }
+        let hole_feature = name.contains(":bore:side:");
         let finite = c.origin.iter().chain(&c.axis).all(|v| v.is_finite()) && c.radius.is_finite() && c.radius > 0.0;
         if !finite {
-            skipped.push(format!("{name}: the host gave no finite axis and radius"));
+            if hole_feature {
+                skipped.push(format!("{name}: the host gave no finite axis and radius"));
+            }
             continue;
         }
         if c.axis[2].abs() < 1.0 - AXIS_TOL {
-            skipped.push(format!("{name}: its axis is not along Z, the tool axis"));
+            if hole_feature {
+                skipped.push(format!("{name}: its axis is not along Z, the tool axis"));
+            }
             continue;
         }
         // The edges round the wall: each named after this face and the face it meets.
-        let rims: Vec<(f64, &str)> = edges
+        let rims: Vec<(f64, &str, Option<f64>)> = edges
             .iter()
             .filter_map(|e| {
                 let mut parts = e.name.as_deref()?.split('|');
@@ -309,31 +325,69 @@ pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) 
                     return None;
                 }
                 match (a == name, b == name) {
-                    (true, false) => Some((e.mid[2], b)),
-                    (false, true) => Some((e.mid[2], a)),
+                    (true, false) => Some((e.mid[2], b, e.length)),
+                    (false, true) => Some((e.mid[2], a, e.length)),
                     _ => None,
                 }
             })
             .collect();
         let top = rims.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0));
         let bottom = rims.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0));
-        let (Some((top, top_face)), Some((bottom, bottom_face))) = (top, bottom) else {
-            skipped.push(format!("{name}: no edge round it says where it starts and ends"));
+        let (Some((top, top_face, _)), Some((bottom, bottom_face, _))) = (top, bottom) else {
+            if hole_feature {
+                skipped.push(format!("{name}: no edge round it says where it starts and ends"));
+            }
             continue;
         };
         if top - bottom < SAME {
-            skipped.push(format!("{name}: its wall has no height"));
+            if hole_feature {
+                skipped.push(format!("{name}: its wall has no height"));
+            }
             continue;
         }
         if normal_z(top_face).is_none_or(|z| z < 1.0 - AXIS_TOL) {
-            skipped.push(format!("{name}: it does not open upwards at {top_face}; drill it from the other side"));
+            if hole_feature {
+                skipped.push(format!("{name}: it does not open upwards at {top_face}; drill it from the other side"));
+            }
             continue;
         }
         // Through: at the bottom it opens into a face the material is above (outward normal −Z).
         let through = normal_z(bottom_face).is_some_and(|z| z <= -(1.0 - AXIS_TOL));
-        found.push(Bore { face: name.to_owned(), x: c.origin[0], y: c.origin[1], diameter: 2.0 * c.radius, top, bottom, through });
+        let bore = Bore { face: name.to_owned(), x: c.origin[0], y: c.origin[1], diameter: 2.0 * c.radius, top, bottom, through };
+        if hole_feature {
+            found.push(bore);
+            continue;
+        }
+        // A boss's cap lies inside its wall, the face round a hole outside it.
+        let outside = by_name.get(top_face).and_then(|f| f.point).is_some_and(|p| (p[0] - bore.x).hypot(p[1] - bore.y) > c.radius + SAME);
+        if !outside {
+            continue;
+        }
+        let rim: f64 = rims.iter().filter(|r| (r.0 - top).abs() < SAME).map(|r| r.2.unwrap_or(0.0)).sum();
+        match walls.iter_mut().find(|(w, _)| same_axis(w, &bore)) {
+            Some((wall, length)) => {
+                *length += rim;
+                wall.top = wall.top.max(bore.top);
+                wall.bottom = wall.bottom.min(bore.bottom);
+                wall.through |= bore.through;
+            }
+            None => walls.push((bore, rim)),
+        }
+    }
+    // Only a wall that goes all the way round is a hole; a part of one is a notch or a slot end.
+    // SolidCraft measures a rim along chords (a Ø8 rim: 24.971 mm of 25.133), so 3 % may lack.
+    for (wall, rim) in walls {
+        let round = std::f64::consts::PI * wall.diameter;
+        if rim >= round * 0.97 && !found.iter().any(|b| same_axis(b, &wall)) {
+            found.push(wall);
+        }
     }
     (found, skipped)
+}
+
+/// Two walls on one axis with one radius.
+fn same_axis(a: &Bore, b: &Bore) -> bool {
+    (a.x - b.x).hypot(a.y - b.y) < SAME && (a.diameter - b.diameter).abs() < SAME
 }
 
 /// A listed hole position must hit a hole's axis within this (mm, model XY).
@@ -489,7 +543,14 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
 
     let (all, skipped) = bores(&faces.faces, &edges.edges);
     if all.is_empty() {
-        return Err(refuse("body", format!("`{}` has no hole FCam can drill from above{}", input.body, notes(&skipped))));
+        return Err(refuse(
+            "body",
+            format!(
+                "`{}` has no hole FCam can drill from above (a round hole along the tool axis that opens at the top){}",
+                input.body,
+                notes(&skipped)
+            ),
+        ));
     }
     let points = positions(input.at.as_deref())?;
     let candidates = selected_holes(&all, points.as_deref())?;
