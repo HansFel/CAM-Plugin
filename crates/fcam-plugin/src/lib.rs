@@ -48,6 +48,7 @@ pub const ENTRIES: &[&str] = &[
     "sketch",
     "sketch-slot",
     "sketch-edge",
+    "overview",
     "job",
     "preview",
 ];
@@ -339,6 +340,7 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "setup" => job::setup(host, input(params)?)?,
         "tool" => job::tool(host, input(params)?)?,
         "job" => job::job(host, input(params)?)?,
+        "overview" => job::overview(host, input(params)?)?,
         "preview" => preview::preview(host, input(params)?)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,

@@ -834,10 +834,40 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         lines.push("└─ Werkzeuge des Jobs".to_owned());
         for (i, t) in job.tools.iter().enumerate() {
             let mark = if i + 1 == job.tools.len() { "└─" } else { "├─" };
-            lines.push(format!("   {mark} T{} {} Ø{}", t.number, kind_name(t.kind), mm(t.diameter)));
+            let feed = t.feed.map(|f| format!(" · F{}", mm(f))).unwrap_or_default();
+            let speed = t.spindle_rpm.map(|n| format!(" · S{}", mm(n))).unwrap_or_default();
+            lines.push(format!("   {mark} T{} {} Ø{} · Schneide {}{feed}{speed}", t.number, kind_name(t.kind), mm(t.diameter), mm(t.flute_length)));
         }
     }
     lines
+}
+
+/// `overview` ("Übersicht") takes no fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OverviewInput {}
+
+/// `overview` ("Übersicht"): every job of the open design as its tree (setups with their
+/// orientation, zero and operations; the tools with their cutting data), and nothing else, so the
+/// dialog's result reads as a list. Reads only.
+pub(crate) fn overview(host: &mut dyn Host, _: OverviewInput) -> Result<Value, EntryError> {
+    let document = read_document(host)?;
+    let jobs = document.get(JOBS).and_then(Value::as_object).filter(|jobs| !jobs.is_empty());
+    let Some(jobs) = jobs else {
+        return Ok(json!({"Übersicht": ["Diese Konstruktion hat noch keinen FCam-Job: lege einen mit „Aufspannung“ und „Neuer Job“ an."]}));
+    };
+    let mut lines = Vec::new();
+    for (name, saved) in jobs {
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        let parsed = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name));
+        match parsed {
+            Ok(job) => lines.extend(tree(&job)),
+            Err(e) => lines.push(format!("Job „{name}“: {}", e.reason)),
+        }
+    }
+    Ok(json!({"Übersicht": lines}))
 }
 
 /// What the dialog shows of a job: the tree first, then the current setup with its operations,

@@ -439,8 +439,8 @@ fn the_list_shows_the_job_as_a_tree() {
             "│  ├─ Werkzeuge: keine",
             "│  └─ Bearbeitungen: keine",
             "└─ Werkzeuge des Jobs",
-            "   ├─ T1 flat_endmill Ø6",
-            "   └─ T2 drill Ø5",
+            "   ├─ T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000",
+            "   └─ T2 drill Ø5 · Schneide 30 · F150 · S3000",
         ]
     );
 }
@@ -589,4 +589,25 @@ fn run_with(host: &mut dyn Host, entry: &str, params: Value) -> Value {
         Ok(text) => serde_json::from_str(&text).unwrap(),
         Err(e) => panic!("{entry} {params}: {e:?}"),
     }
+}
+
+#[test]
+fn the_overview_lists_every_job_of_the_design_and_only_that() {
+    let mut folder = Folder::default();
+    let empty = run(&mut folder, "overview", json!({})).unwrap();
+    assert!(empty["Übersicht"][0].as_str().unwrap().contains("noch keinen FCam-Job"), "{empty}");
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Deckel", "new": true, "post": "fanuc", "orientation": "-z"})).unwrap();
+    let writes = folder.storage.writes;
+    let shown = run(&mut folder, "overview", json!({})).unwrap();
+    assert_eq!(folder.storage.writes, writes, "the overview writes nothing");
+    assert_eq!(shown.as_object().unwrap().len(), 1, "only the list: {shown}");
+    let lines: Vec<&str> = shown["Übersicht"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    // Jobs in name order, a blank line between them.
+    assert_eq!(lines[0], "Job „Deckel“");
+    assert!(lines.iter().any(|l| l.ends_with("├─ Werkzeug von −Z (Teil gewendet)")), "{lines:?}");
+    let platte = lines.iter().position(|l| *l == "Job „Platte“").unwrap();
+    assert_eq!(lines[platte - 1], "");
+    assert!(lines.contains(&"   ├─ T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000"), "{lines:?}");
+    assert!(run(&mut folder, "overview", json!({"job": "Platte"})).is_err(), "it takes no fields");
 }
