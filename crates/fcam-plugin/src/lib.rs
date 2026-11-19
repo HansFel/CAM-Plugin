@@ -13,11 +13,13 @@ mod edge;
 mod edges;
 mod face;
 mod job;
+mod library;
 mod machines;
 mod model;
 mod preview;
 mod selection;
 mod slot;
+mod stock;
 #[cfg(test)]
 mod testhost;
 mod turn;
@@ -255,7 +257,7 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value
     };
     let s = job.setup_index(None)?;
     let mut fields = recorded.clone();
-    let zero = zero::current(host, &job.setups[s].zero)?;
+    let zero = job::setup_zero(host, &job, s)?;
     job::fill(&job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
     planned.program.work_offset = job.setups[s].work_offset;

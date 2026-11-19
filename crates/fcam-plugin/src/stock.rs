@@ -10,7 +10,6 @@
 //! The numbers are in model coordinates; a setup that turns the part moves its stock with it.
 //! The stock of the preceding setup is resolved by its owner and passed in ([`resolve`]'s
 //! `previous`), because only the job knows the order of its setups.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::f64::consts::PI;
 
@@ -313,6 +312,8 @@ impl StockShape {
     }
 
     /// The volume of the material (mm³).
+    // For the overview and the simulation, which are not wired yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn volume(&self) -> f64 {
         match *self {
             StockShape::Box { min, max } => (max[0] - min[0]) * (max[1] - min[1]) * (max[2] - min[2]),
@@ -323,6 +324,8 @@ impl StockShape {
 
     /// The height field a simulation starts from, with `cell` millimetres per cell. A tube has no
     /// height field yet and is refused rather than simulated as a solid bar.
+    // For the overview and the simulation, which are not wired yet.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn stock_map(&self, cell: f64) -> Result<StockMap, EntryError> {
         let map = match *self {
             StockShape::Box { min, max } => StockMap::new_box(Vec3::new(min[0], min[1], min[2]), Vec3::new(max[0], max[1], max[2]), cell),

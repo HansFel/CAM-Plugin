@@ -1,5 +1,3 @@
-#![cfg_attr(not(test), allow(dead_code))]
-
 //! The tool library: a personal, persistent list of the tools every job can take from.
 //!
 //! The library is one pretty-JSON file in the granted `cam` folder ([`TOOLS_FILE`]), like the

@@ -25,7 +25,7 @@ impl Host for Folder {
         self.files
             .get(&(grant.into(), path.into()))
             .cloned()
-            .ok_or_else(|| EntryError::host(super::READ_FILE, format!("files.read:{grant}: {path} not found")))
+            .ok_or_else(|| EntryError::host(super::READ_FILE, format!("files.read:{grant}: {path}: no such file")))
     }
 }
 
@@ -86,7 +86,7 @@ fn a_new_setup_writes_a_versioned_job_into_the_design() {
     assert!(folder.files.is_empty(), "no job file in the folder: {:?}", folder.files.keys());
     assert_eq!(
         folder.storage.document,
-        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 3, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
+        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 4, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
     );
 }
 
@@ -275,11 +275,11 @@ fn the_setups_work_offset_reaches_the_program() {
 fn a_saved_job_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
     let mut folder = platte();
     let mut job = folder.job("Platte");
-    job["version"] = json!(4);
+    job["version"] = json!(5);
     folder.storage.put_job("Platte", job.clone());
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("neueren FCam"), "{}", e.reason);
-    job["version"] = json!(3);
+    job["version"] = json!(4);
     job["stock"] = json!({});
     folder.storage.put_job("Platte", job);
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
@@ -339,7 +339,7 @@ fn a_version_1_job_is_read_as_its_first_setup_and_written_back_as_the_current_ve
     // The first change writes the new layout.
     run(&mut folder, "job", json!({"job": "Alt", "kind": "rename", "number": 1, "name": "Kontur"})).unwrap();
     let job = folder.job("Alt");
-    assert_eq!(job["version"], 3);
+    assert_eq!(job["version"], 4);
     assert_eq!(job["setups"][0]["name"], "Aufspannung 1");
     assert_eq!(job["setups"][0]["coolant"], true);
     assert_eq!(job["setups"][0]["operations"][0]["name"], "Kontur");
@@ -684,7 +684,7 @@ fn a_zero_mode_refuses_what_does_not_belong_to_it() {
     assert_eq!(refused(json!({"zero": "model_box", "zero_y": 5})).field, "zero_y");
     assert_eq!(refused(json!({"zero": "axes", "zero_x": 5, "follows": true})).field, "follows");
     assert_eq!(refused(json!({"zero": "model_origin", "zero_z": 3})).field, "zero");
-    assert_eq!(refused(json!({"zero": "stock_box"})).field, "zero");
+    assert_eq!(refused(json!({"zero": "stock_box", "zero_x": 1})).field, "zero_x");
     assert_eq!(refused(json!({"zero": "somewhere"})).field, "params");
     // The model origin with zeros typed in is still the origin.
     run_plate(&mut plate, "setup", json!({"job": "Platte", "new": true, "zero": "model_origin", "zero_x": 0})).unwrap();
@@ -706,7 +706,78 @@ fn a_version_2_zero_is_read_as_its_axes_and_a_setup_change_without_one_keeps_it(
     // A change that names no zero keeps it; one coordinate changes only its axis.
     run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc"})).unwrap();
     assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 3.0]));
-    assert_eq!(folder.job("Platte")["version"], 3);
+    assert_eq!(folder.job("Platte")["version"], 4);
     run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 7.5})).unwrap();
     assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 7.5]));
+}
+
+#[test]
+fn a_setup_stock_is_checked_against_the_part_and_shown_in_the_tree() {
+    // The plate is X−60…60, Y−40…40, Z0…25; a box 5 mm round it in XY and up to Z30 holds it.
+    let mut plate = plate_job(json!({"stock_kind": "box", "stock_min_x": -65, "stock_min_y": -45, "stock_min_z": 0,
+        "stock_max_x": 65, "stock_max_y": 45, "stock_max_z": 30, "stock_material": "aluminium"}));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][3], "│  ├─ Rohteil: Kasten X-65…65 Y-45…45 Z0…30 · aluminium", "{}", listed["tree"]);
+    assert_eq!(listed["setup"]["stock"]["kind"], "box");
+    // A change that leaves the box 1 mm short in X is refused, and the setup stays as it was.
+    let e = run_plate(&mut plate, "setup", json!({"job": "Platte", "stock_max_x": 59})).unwrap_err();
+    assert_eq!(e.field, "stock_kind");
+    assert!(e.reason.starts_with("Rohteil: ") && e.reason.contains("X"), "{}", e.reason);
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["stock"]["max"], json!([65.0, 45.0, 30.0]));
+    // The part grows past the stock: the program is refused until the stock is changed.
+    plate.max[0] = 70.0;
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Rohteil"), "{}", e.reason);
+}
+
+#[test]
+fn a_zero_on_the_stock_box_takes_the_stocks_corner_and_can_follow_it() {
+    // The box round the model grows 5 mm on every side: X−65, Y−45, Z−5 … X65, Y45, Z30.
+    let mut plate = plate_job(json!({"stock_margin": 5, "zero": "stock_box", "box_z": "max", "follows": true}));
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["at"], json!([-65.0, -45.0, 30.0]));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][2], "│  ├─ Nullpunkt X-65 Y-45 Z30 (Rohteilkasten X min Y min Z max, folgt dem Rohteil)");
+    // The hole at model X30 is at work X95; the part grows 10 mm towards X−, the zero moves with it.
+    let before = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(before, [95.0]);
+    plate.min[0] = -70.0;
+    let after = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(after, [105.0]);
+}
+
+#[test]
+fn the_stock_of_the_preceding_setup_needs_one() {
+    let mut plate = plate_job(json!({"stock_kind": "round", "stock_center_x": 0, "stock_center_y": 0, "stock_diameter": 160,
+        "stock_base": 0, "stock_height": 25}));
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "name": "Rückseite", "orientation": "-z", "stock_kind": "from_preceding"})).unwrap();
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    let tree: Vec<&str> = listed["tree"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(tree.contains(&"│  ├─ Rohteil: Rundstab Ø160 · Z0…25"), "{tree:?}");
+    assert!(tree.contains(&"│  ├─ Rohteil: wie in der Aufspannung davor"), "{tree:?}");
+    // The first setup has nothing before it.
+    let mut first = Plate::default();
+    let e = run_plate(&mut first, "setup", json!({"job": "Platte", "new": true, "stock_kind": "from_preceding"})).unwrap_err();
+    assert_eq!(e.field, "stock_kind");
+}
+
+#[test]
+fn a_tool_is_kept_in_the_library_and_taken_into_a_job() {
+    let mut folder = platte();
+    let t5 = json!({"ziel": "library", "number": 5, "kind": "flat_endmill", "diameter": 10, "flute_length": 25, "feed": 900, "spindle_rpm": 9000});
+    let shown = run(&mut folder, "tool", t5).unwrap();
+    assert_eq!((shown["library"].as_str(), shown["count"].as_u64()), (Some("werkzeuge.fcam-tools.json"), Some(1)), "{shown}");
+    assert!(folder.files.contains_key(&("cam".into(), "werkzeuge.fcam-tools.json".into())));
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 2, "the job is not touched");
+    // Taken into the job as it is in the library.
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 5, "take": true})).unwrap();
+    let t = folder.job("Platte")["tools"][2].clone();
+    assert_eq!((t["number"].as_u64(), t["diameter"].as_f64(), t["feed"].as_f64()), (Some(5), Some(10.0), Some(900.0)), "{t}");
+    // A number the library lacks, taking into the library, and taking with remove are refused.
+    assert_eq!(run(&mut folder, "tool", json!({"job": "Platte", "number": 7, "take": true})).unwrap_err().field, "number");
+    assert_eq!(run(&mut folder, "tool", json!({"ziel": "library", "number": 5, "take": true})).unwrap_err().field, "take");
+    assert_eq!(run(&mut folder, "tool", json!({"job": "Platte", "number": 5, "take": true, "remove": true})).unwrap_err().field, "take");
+    // Removed from the library; the job keeps its copy.
+    let shown = run(&mut folder, "tool", json!({"ziel": "library", "number": 5, "remove": true})).unwrap();
+    assert_eq!(shown["count"], 0);
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 3);
 }

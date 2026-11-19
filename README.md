@@ -35,9 +35,9 @@ A setup's work zero (`zero`, "Nullpunkt aus") is the model origin, a picked poin
 number per axis, or a corner, edge middle or centre of the box around every body
 (`model_box` with `box_x`, `box_y`, `box_z`). A box zero that follows the model (`follows`) is
 found again from the design before each program is written, so a part that grows keeps its zero
-on the same corner; without `follows` it stays where the setup was last written. A zero at the
-stock's box waits for the stock and is refused until then. Job version 3 stores the zero as this
-object; a version 2 zero (three numbers) is read as one per axis, so no program changes.
+on the same corner; without `follows` it stays where the setup was last written. Job version 3
+stores the zero as this object; a version 2 zero (three numbers) is read as one per axis, so no
+program changes.
 
 The `machine` entry ("Maschine") keeps a personal machine list in the `cam` folder
 (`maschinen.fcam-machines.json`): travel, spindle range, fastest feed, power, post, program folder
@@ -46,6 +46,16 @@ against its machine comes with program folders.
 
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour.
+
+A setup has a stock (`stock_kind`, "Rohteil"): the box round the model plus a margin (the default),
+a fixed box, a round bar, a tube, the box of a body, or the stock of the preceding setup. A stock
+other than the box round the model is checked to hold the whole part when the setup is written
+and again before each program, naming the axis and the millimetres missing. A work zero can sit
+on the stock's box (`stock_box`) and follow it. Job version 4 stores the stock; a job without one
+reads as the box round the model.
+
+The `tool` entry also keeps a personal tool library in the `cam` folder
+(`werkzeuge.fcam-tools.json`, `ziel: library`), and copies a tool from it into a job (`take`).
 
 `scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 

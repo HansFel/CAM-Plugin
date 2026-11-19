@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 use crate::{EntryError, Host};
 
-use super::{BoxCorner, BoxSide, ZeroMode, ZeroSetup, current, model_box, resolve};
+use super::{BoxCorner, BoxSide, ZeroMode, ZeroSetup, current, current_with, model_box, resolve};
+use crate::stock::StockShape;
 
 /// A design whose `document.inspect` answer lists the given bodies: name, box min, box max.
 struct Design {
@@ -88,7 +89,7 @@ fn a_box_zero_takes_its_corner_from_the_model_when_it_follows() {
         corner: BoxCorner { x: BoxSide::Max, y: BoxSide::Min, z: BoxSide::Max },
         follows: true,
     };
-    assert_eq!(resolve(&mut design, &zero).expect("the box"), [60.0, -40.0, 25.0]);
+    assert_eq!(resolve(&mut design, &zero, None).expect("the box"), [60.0, -40.0, 25.0]);
     assert_eq!(current(&mut design, &zero).expect("the box follows"), [60.0, -40.0, 25.0]);
     assert_eq!(design.calls, 2, "each resolution reads the model once");
 }
@@ -111,19 +112,27 @@ fn a_zero_that_does_not_follow_uses_its_stored_point() {
 fn a_point_zero_must_be_finite() {
     let mut design = plate();
     let broken = ZeroSetup { mode: ZeroMode::Point, at: [f64::NAN, 0.0, 0.0], ..ZeroSetup::default() };
-    let e = resolve(&mut design, &broken).unwrap_err();
+    let e = resolve(&mut design, &broken, None).unwrap_err();
     assert_eq!(e.field, "zero");
     assert_eq!(current(&mut design, &broken).unwrap_err().field, "zero");
 }
 
 #[test]
-fn the_stock_box_waits_for_the_stock() {
+fn the_stock_box_takes_its_corner_from_the_setups_stock() {
     let mut design = plate();
-    let zero = ZeroSetup { mode: ZeroMode::StockBox, at: [1.0, 2.0, 3.0], follows: true, ..ZeroSetup::default() };
-    let e = resolve(&mut design, &zero).unwrap_err();
+    let corner = BoxCorner { x: BoxSide::Min, y: BoxSide::Center, z: BoxSide::Max };
+    let zero = ZeroSetup { mode: ZeroMode::StockBox, at: [1.0, 2.0, 3.0], corner, follows: true };
+    // Without the stock there is nothing to take the corner from.
+    let e = resolve(&mut design, &zero, None).unwrap_err();
     assert_eq!(e.field, "zero");
     assert!(e.reason.contains("Rohteil"), "{e:?}");
-    // Without following, the point a later stock step resolved stays in use like any stored zero.
+    // A box 5 mm round the plate: X−65, the middle Y 0, the top Z 30; a bar of r 80 from Z −2 to 28.
+    let stock = StockShape::Box { min: [-65.0, -45.0, -5.0], max: [65.0, 45.0, 30.0] };
+    assert_eq!(resolve(&mut design, &zero, Some(&stock)).expect("the stock's corner"), [-65.0, 0.0, 30.0]);
+    let bar = StockShape::Round { center: [0.0, 0.0], radius: 80.0, z0: -2.0, z1: 28.0 };
+    assert_eq!(current_with(&mut design, &zero, Some(&bar)).expect("the bar's corner"), [-80.0, 0.0, 28.0]);
+    assert_eq!(design.calls, 0, "the stock is given, the model is not read");
+    // Without following, the stored point stays in use like any stored zero.
     let fixed = ZeroSetup { follows: false, ..zero };
     assert_eq!(current(&mut design, &fixed).expect("the stored point"), [1.0, 2.0, 3.0]);
 }

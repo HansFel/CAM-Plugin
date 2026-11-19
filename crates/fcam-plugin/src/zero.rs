@@ -4,12 +4,13 @@
 //! The picked geometries (`point`, `axes`) are resolved to numbers by `selection::zero_pick` when
 //! the setup is written; this module keeps that point in [`ZeroSetup::at`]. The box modes are
 //! resolved here from `document.inspect`, so a setup whose zero follows the model is recomputed
-//! before its program is written ([`current`]). `stock_box` waits for the stock (FCAM-STOCK) and
-//! is refused until then.
+//! before its program is written ([`current_with`]). `stock_box` takes the setup's resolved stock
+//! ([`crate::stock::StockShape`]), which only the job can give.
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::{EntryError, Host, refuse};
+use crate::stock::StockShape;
 
 /// Which point of the bounding box one axis of the zero takes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,18 +85,25 @@ impl Default for ZeroSetup {
     }
 }
 
-/// The zero a setup's program is written with: the stored point, or the box recomputed when the
-/// zero follows the model.
+/// The zero a setup's program is written with, for a zero that is not at the stock: the stored
+/// point, or the model's box recomputed when the zero follows the model. A following stock zero
+/// needs the stock: [`current_with`] (the job gives it, `job::setup_zero`).
 pub(crate) fn current(host: &mut dyn Host, zero: &ZeroSetup) -> Result<[f64; 3], EntryError> {
+    current_with(host, zero, None)
+}
+
+/// [`current`] with the setup's resolved stock, for a zero at the stock's box.
+pub(crate) fn current_with(host: &mut dyn Host, zero: &ZeroSetup, stock: Option<&StockShape>) -> Result<[f64; 3], EntryError> {
     match zero.mode {
         ZeroMode::ModelOrigin => Ok([0.0; 3]),
-        ZeroMode::ModelBox | ZeroMode::StockBox if zero.follows => resolve(host, zero),
+        ZeroMode::ModelBox | ZeroMode::StockBox if zero.follows => resolve(host, zero, stock),
         ZeroMode::Point | ZeroMode::Axes | ZeroMode::ModelBox | ZeroMode::StockBox => finite_at(zero.at),
     }
 }
 
-/// The zero the setup's mode gives now: for a box mode, its corner from `document.inspect`.
-pub(crate) fn resolve(host: &mut dyn Host, zero: &ZeroSetup) -> Result<[f64; 3], EntryError> {
+/// The zero the setup's mode gives now: for a box mode, its corner from `document.inspect` or from
+/// the setup's resolved stock.
+pub(crate) fn resolve(host: &mut dyn Host, zero: &ZeroSetup, stock: Option<&StockShape>) -> Result<[f64; 3], EntryError> {
     match zero.mode {
         ZeroMode::ModelOrigin => Ok([0.0; 3]),
         ZeroMode::Point | ZeroMode::Axes => finite_at(zero.at),
@@ -104,7 +112,9 @@ pub(crate) fn resolve(host: &mut dyn Host, zero: &ZeroSetup) -> Result<[f64; 3],
             Ok(zero.corner.point(min, max))
         }
         ZeroMode::StockBox => {
-            Err(refuse("zero", "der Nullpunkt am Rohteil-Kasten braucht den Rohteil (FCAM-STOCK); nimm bis dahin `model_box` oder einen Punkt"))
+            let shape = stock.ok_or_else(|| refuse("zero", "der Nullpunkt am Rohteil-Kasten braucht den Rohteil der Aufspannung"))?;
+            let (min, max) = shape.min_max();
+            Ok(zero.corner.point(min, max))
         }
     }
 }
