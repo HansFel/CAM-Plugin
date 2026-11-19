@@ -489,3 +489,104 @@ fn coolant_is_asked_per_operation_and_a_setup_coolant_only_fills_operations_that
     let own = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": false}))).unwrap();
     assert!(!m8(&own), "the operation's own coolant wins");
 }
+
+/// A block 100 × 140 × 40 (X −50..50, Y −70..70, Z 0..40) with a Ø10 bore along X on Y0 Z20,
+/// through from the face X50 to the face X−50, and the job's design data.
+#[derive(Default)]
+struct CrossBore {
+    folder: Folder,
+}
+
+impl Host for CrossBore {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        match command {
+            "document.inspect" => Ok(json!({"bodies": [{"name": "B", "bbox": {"min": [-50.0, -70.0, 0.0], "max": [50.0, 70.0, 40.0]}}]})),
+            "model.faces" => Ok(json!({"body": "B", "faces": [
+                {"index": 0, "name": "H:bore:side:0", "plane_normal": null, "point": [0.0, 5.0, 20.0],
+                 "cylinder": {"origin": [0.0, 0.0, 20.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0}},
+                {"index": 1, "name": "B:+x", "plane_normal": [1.0, 0.0, 0.0], "point": [50.0, 30.0, 10.0]},
+                {"index": 2, "name": "B:-x", "plane_normal": [-1.0, 0.0, 0.0], "point": [-50.0, 30.0, 10.0]},
+                {"index": 3, "name": "B:+z", "plane_normal": [0.0, 0.0, 1.0], "point": [0.0, 30.0, 40.0]}]})),
+            "model.edges" => Ok(json!({"body": "B", "edges": [
+                {"index": 0, "name": "H:bore:side:0|B:+x", "mid": [50.0, 5.0, 20.0], "length": 31.4159, "start": [50.0, 5.0, 20.0], "end": [50.0, 5.0, 20.0]},
+                {"index": 1, "name": "H:bore:side:0|B:-x", "mid": [-50.0, 5.0, 20.0], "length": 31.4159, "start": [-50.0, 5.0, 20.0], "end": [-50.0, 5.0, 20.0]}]})),
+            _ => self.folder.run(command, args),
+        }
+    }
+}
+
+/// The posted program's lines.
+fn lines(posted: &Value) -> Vec<String> {
+    posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect()
+}
+
+/// Every value of `letter` in the program's lines.
+fn words(lines: &[String], letter: char) -> Vec<f64> {
+    lines
+        .iter()
+        .filter(|l| !l.trim_start().starts_with('('))
+        .flat_map(|l| l.split_whitespace().filter_map(|w| w.strip_prefix(letter)?.parse::<f64>().ok()).collect::<Vec<_>>())
+        .collect()
+}
+
+#[test]
+fn a_setup_from_plus_x_drills_a_cross_bore_along_the_tool_axis() {
+    let mut model = CrossBore::default();
+    // A setup from +X with its zero on the face X50, on the bore's axis.
+    run_with(
+        &mut model,
+        "setup",
+        json!({"job": "Backe", "new": true, "post": "linuxcnc", "orientation": "+x", "zero_x": 50, "zero_y": 0, "zero_z": 20}),
+    );
+    run_with(
+        &mut model,
+        "tool",
+        json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+    );
+    let job = model.folder.job("Backe");
+    assert_eq!(job["setups"][0]["orientation"], "+x");
+    assert_eq!(job["setups"][0]["zero"], json!([50.0, 0.0, 20.0]), "the zero is kept in model coordinates");
+
+    let shown = run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+    assert_eq!(shown["job"]["number"], 1, "{shown}");
+    let posted = run_with(&mut model, "job", json!({"job": "Backe", "kind": "post"}));
+    let program = lines(&posted);
+    // Setup (x, y, z) = model (y, z, x) less the turned zero (0, 20, 50): the bore is at X0 Y0,
+    // opens at Z0 (model X50) and comes out at Z−100 (model X−50).
+    let (xs, ys, zs) = (words(&program, 'X'), words(&program, 'Y'), words(&program, 'Z'));
+    assert!(xs.iter().all(|x| x.abs() < 1e-9) && ys.iter().all(|y| y.abs() < 1e-9), "only X0 Y0: {program:?}");
+    let deepest = zs.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(deepest < -100.0 && deepest > -110.0, "drills through to below Z−100: {deepest} in {program:?}");
+    assert!(zs.iter().copied().fold(f64::NEG_INFINITY, f64::max) > 0.0, "starts above the face");
+    assert!(program.iter().any(|l| l.contains("Werkzeug von +X")), "the program says how the part lies: {program:?}");
+    let tree = posted.get("tree").cloned().unwrap_or_else(|| run_with(&mut model, "job", json!({"job": "Backe"}))["tree"].clone());
+    assert!(tree.to_string().contains("Werkzeug von +X"), "{tree}");
+}
+
+#[test]
+fn a_setup_with_operations_keeps_its_orientation() {
+    let mut model = CrossBore::default();
+    run_with(&mut model, "setup", json!({"job": "Backe", "new": true, "orientation": "+x", "zero_x": 50, "zero_z": 20}));
+    run_with(
+        &mut model,
+        "tool",
+        json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+    );
+    run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+    let e = execute_with(&mut model, "setup", &json!({"job": "Backe", "orientation": "+z", "zero_x": 50, "zero_z": 20}).to_string()).unwrap_err();
+    assert_eq!(e.field, "orientation", "{e:?}");
+    // Unchanged or not given, it stays.
+    run_with(&mut model, "setup", json!({"job": "Backe", "zero_x": 50, "zero_z": 20, "work_offset": 2}));
+    assert_eq!(model.folder.job("Backe")["setups"][0]["orientation"], "+x");
+    // From above, the same bore is refused by name.
+    run_with(&mut model, "setup", json!({"job": "Backe", "name": "Oben"}));
+    let e = execute_with(&mut model, "model-holes", &json!({"job": "Backe", "body": "B", "tool_number": 1}).to_string()).unwrap_err();
+    assert!(e.reason.contains("not along Z"), "{}", e.reason);
+}
+
+fn run_with(host: &mut dyn Host, entry: &str, params: Value) -> Value {
+    match execute_with(host, entry, &params.to_string()) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(e) => panic!("{entry} {params}: {e:?}"),
+    }
+}

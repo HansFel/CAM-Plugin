@@ -11,6 +11,7 @@
 //! is added to the current setup. [`post_job`] runs the same plan functions again for every
 //! operation of one setup and posts them as that setup's program.
 
+use crate::turn::{Orientation, Turned};
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,10 @@ pub(crate) struct Setup {
     /// Coolant for the operations that do not say (FCam up to 0.12 asked it per setup).
     #[serde(default)]
     pub(crate) coolant: bool,
+    /// The model direction the tool comes from; `+z` (from above) is not written, so a job
+    /// without turned setups reads in FCam up to 0.14 too.
+    #[serde(default, skip_serializing_if = "Orientation::is_default")]
+    pub(crate) orientation: Orientation,
     #[serde(default)]
     pub(crate) operations: Vec<OperationRecord>,
 }
@@ -249,6 +254,7 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             post: old.setup.post,
             work_offset: old.setup.work_offset,
             coolant: old.setup.coolant,
+            orientation: Orientation::PlusZ,
             operations: old.operations,
         };
         JobFile { format: FORMAT.into(), version: VERSION, name: old.name, tools: old.tools, current: FIRST_SETUP.into(), setups: vec![setup] }
@@ -364,7 +370,9 @@ pub(crate) fn fill(job: &JobFile, setup: &Setup, entry: &str, keys: &[&str], par
         let from = if SETUP_FIELDS.contains(key) { "der Aufspannung" } else { "dem Werkzeug" };
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
-    let values = [("zero_x", json!(setup.zero[0])), ("zero_y", json!(setup.zero[1])), ("zero_z", json!(setup.zero[2])), ("post", json!(setup.post))];
+    // The entries plan in the setup's frame (see `turn`), so the zero is turned the same way.
+    let zero = setup.orientation.to_setup(setup.zero);
+    let values = [("zero_x", json!(zero[0])), ("zero_y", json!(zero[1])), ("zero_z", json!(zero[2])), ("post", json!(setup.post))];
     for (key, value) in values {
         if keys.contains(&key) {
             params.insert(key.into(), value);
@@ -445,6 +453,10 @@ pub(crate) struct SetupInput {
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
     coolant: Option<bool>,
+    /// The model direction the tool comes from; none: unchanged (a new setup: `+z`, from above).
+    /// A setup with operations keeps its orientation: their positions are in its frame.
+    #[serde(default)]
+    orientation: Option<Orientation>,
 }
 
 pub(crate) fn default_job() -> String {
@@ -464,6 +476,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
             coolant: input.coolant.unwrap_or(false),
+            orientation: input.orientation.unwrap_or_default(),
             operations: Vec::new(),
         };
         check_setup(&setup)?;
@@ -497,6 +510,20 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         }
     } else {
         let coolant = input.coolant.unwrap_or_else(|| found.is_some_and(|i| job.setups[i].coolant));
+        let was = found.map(|i| job.setups[i].orientation);
+        let orientation = input.orientation.or(was).unwrap_or_default();
+        if let Some(i) = found
+            && was != Some(orientation)
+            && !job.setups[i].operations.is_empty()
+        {
+            return Err(refuse(
+                "orientation",
+                format!(
+                    "`{name}` hat Bearbeitungen in der Lage „{}“; entferne sie zuerst oder lege eine neue Aufspannung an",
+                    job.setups[i].orientation.label()
+                ),
+            ));
+        }
         let operations = match found {
             Some(i) => std::mem::take(&mut job.setups[i].operations),
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
@@ -508,6 +535,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
             coolant,
+            orientation,
             operations,
         };
         check_setup(&setup)?;
@@ -691,9 +719,14 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
 
 /// The program name of setup `s`: the job's name, with the setup's when the job has several.
 fn program_name(job: &JobFile, s: usize) -> String {
-    match job.setups.get(s) {
+    let name = match job.setups.get(s) {
         Some(setup) if job.setups.len() > 1 => format!("{} {}", job.name, setup.name),
         _ => job.name.clone(),
+    };
+    // The program says how the part lies, so the operator clamps it that way.
+    match job.setups.get(s).map(|setup| setup.orientation.short()) {
+        Some(Some(from)) => format!("{name} Werkzeug von {from}"),
+        _ => name,
     }
 }
 
@@ -709,7 +742,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
         fill(job, setup, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = crate::plan_entry(host, &op.entry, params).map_err(at)?;
+        let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
                 Some((other, first)) if other != c => {
@@ -776,6 +809,9 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         lines.push(format!("{branch} {}{current} · {} · {offset}", setup.name, post_label(&setup.post)));
         let [x, y, z] = setup.zero;
         lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}", mm(x), mm(y), mm(z)));
+        if !setup.orientation.is_default() {
+            lines.push(format!("{stem}├─ {}", setup.orientation.label()));
+        }
         let mut used: Vec<u64> = setup.operations.iter().map(op_tool).collect();
         used.sort_unstable();
         used.dedup();
@@ -820,7 +856,9 @@ pub(crate) fn summary(job: &JobFile) -> Value {
         .enumerate()
         .map(|(i, op)| json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": op_tool(op), "skip": op.skip}))
         .collect();
-    let setup = current.map(|s| json!({"name": s.name, "zero": s.zero, "post": s.post, "work_offset": s.work_offset, "coolant": s.coolant}));
+    let setup = current.map(
+        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation}),
+    );
     let setups: Vec<Value> = job.setups.iter().map(|s| json!({"name": s.name, "post": s.post, "operations": s.operations.len()})).collect();
     json!({
         "tree": tree(job),

@@ -19,6 +19,7 @@ mod selection;
 mod slot;
 #[cfg(test)]
 mod testhost;
+mod turn;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,
@@ -189,7 +190,16 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             let file = program_file(fields.remove("file").unwrap_or(Value::Null))?;
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
             if OPERATION_ENTRIES.contains(&entry) {
-                selection::fill(host, entry, fields)?;
+                // In a job the current setup's orientation turns the picked geometry and every
+                // model reply into the setup's frame (`turn`).
+                let turn = match job_name.as_ref().and_then(Value::as_str) {
+                    Some(name) => job::load(host, name)?.current()?.orientation,
+                    None => turn::Orientation::PlusZ,
+                };
+                if let Some(geometry) = fields.get_mut("geometry") {
+                    turn.turn_value(geometry);
+                }
+                selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
             }
             if entry == "setup" {
                 zero_from_selection(host, fields)?;
@@ -242,7 +252,7 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value
     let s = job.setup_index(None)?;
     let mut fields = recorded.clone();
     job::fill(&job, &job.setups[s], entry, &entry_keys(entry), &mut fields)?;
-    let mut planned = plan_entry(host, entry, fields)?;
+    let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
     let mut result = post_planned(planned)?;
@@ -1259,9 +1269,9 @@ mod tests {
     #[test]
     fn the_manifest_names_every_entry_and_fits_the_hosts_limits() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // SolidCraft refuses a plugin.json over 16 KiB, and entry names other than lowercase
-        // letters, digits and inner hyphens.
-        assert!(MANIFEST.len() <= 16 * 1024, "plugin.json is {} bytes", MANIFEST.len());
+        // SolidCraft 0.45 refuses a plugin.json over 64 KiB, and entry names other than
+        // lowercase letters, digits and inner hyphens.
+        assert!(MANIFEST.len() <= 64 * 1024, "plugin.json is {} bytes", MANIFEST.len());
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         let names: Vec<&str> = manifest["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, ENTRIES);
@@ -1276,11 +1286,11 @@ mod tests {
     #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // SolidCraft 0.44 refuses a plugin.json over 16 KiB (0.45 takes 64 KiB, #17900). Coolant
-        // per operation (0.13) took most of the reserve; 1,000 bytes stay free, so a new entry
-        // (the tool and machine libraries) must first make room or wait for 0.45.
-        let free = 16 * 1024 - MANIFEST.len();
-        assert!(free >= 1_000, "plugin.json leaves only {free} bytes free");
+        // FCam needs SolidCraft 0.45 (plugin data), which takes a plugin.json of up to 64 KiB
+        // (upstream #18682, checked with the 0.45.0-rc.4 CLI; 0.44 refused over 16 KiB). A
+        // quarter stays free for the next entries.
+        let free = 64 * 1024 - MANIFEST.len();
+        assert!(free >= 16 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per

@@ -180,3 +180,15 @@ fn too_many_points_are_refused() {
     assert_eq!(e.field, "number");
     assert!(e.reason.contains("zu viele Punkte"), "{}", e.reason);
 }
+
+#[test]
+fn a_turned_setup_draws_its_path_back_in_model_coordinates() {
+    use crate::turn::Orientation;
+    use solidcore_record::Vec3;
+    // From +X with the zero (50, 0, 20): work (0, 0, −100) is model (−50, 0, 20), the far end of a
+    // cross bore; work (3, 4, 0) is model (50, 3, 24).
+    let zero = [50.0, 0.0, 20.0];
+    assert_eq!(super::world(Vec3 { x: 0.0, y: 0.0, z: -100.0 }, zero, Orientation::PlusX), [-50.0, 0.0, 20.0]);
+    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusX), [50.0, 3.0, 24.0]);
+    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusZ), [53.0, 4.0, 20.0]);
+}

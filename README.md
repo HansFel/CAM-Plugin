@@ -24,7 +24,13 @@ when the entry succeeds.
 Jobs (setups, tools, operations) are kept in the design itself as FCam's plugin data
 (`storage@0.1`), so they travel with the file and each change is one undo step. This needs
 SolidCraft 0.45 or later. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
-folder is read once and moved into the design by its next change. `scripts/package.ps1` builds the
-plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
+folder is read once and moved into the design by its next change.
+
+A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
+−Z, ±X or ±Y instead of from above, so cross bores and side faces are cut on a 3-axis machine in a
+second setup. FCam turns every model coordinate it reads into the setup's frame (an exact axis
+swap, `crates/fcam-plugin/src/turn.rs`), and the program name says how the part lies.
+
+`scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

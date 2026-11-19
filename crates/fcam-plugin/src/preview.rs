@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
+use super::turn::{Orientation, Turned};
 use super::{EntryError, Host, entry_keys, plan_entry, refuse};
 
 /// Most points one call draws, over all operations.
@@ -80,9 +81,9 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
         job::fill(&job, setup, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = plan_entry(host, &op.entry, params).map_err(at)?;
+        let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         for operation in &planned.program.operations {
-            chains_of(&operation.path, setup.zero, input.rapids, &mut chains, &mut points)?;
+            chains_of(&operation.path, setup.zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
         }
     }
     if points > MAX_POINTS {
@@ -127,6 +128,7 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
 fn chains_of(
     path: &fcam_core::Toolpath,
     zero: [f64; 3],
+    turn: Orientation,
     rapids: bool,
     chains: &mut Vec<Vec<[f64; 3]>>,
     points: &mut usize,
@@ -142,11 +144,11 @@ fn chains_of(
         // A chain starts where the move began: the point before the run.
         let mut chain: Vec<[f64; 3]> = Vec::new();
         if i > 0 {
-            chain.push(world(pts[i - 1].0, zero));
+            chain.push(world(pts[i - 1].0, zero, turn));
             *points += 1;
         }
         while i < pts.len() && pts[i].1 == cutting {
-            chain.push(world(pts[i].0, zero));
+            chain.push(world(pts[i].0, zero, turn));
             *points += 1;
             i += 1;
         }
@@ -157,9 +159,11 @@ fn chains_of(
     Ok(())
 }
 
-/// A work point in model coordinates: work plus the setup's zero.
-fn world(p: Vec3, zero: [f64; 3]) -> [f64; 3] {
-    [p.x + zero[0], p.y + zero[1], p.z + zero[2]]
+/// A work point in model coordinates: the work point turned back from the setup's frame, plus
+/// the setup's zero.
+fn world(p: Vec3, zero: [f64; 3], turn: Orientation) -> [f64; 3] {
+    let m = turn.to_model([p.x, p.y, p.z]);
+    [m[0] + zero[0], m[1] + zero[1], m[2] + zero[2]]
 }
 
 #[cfg(test)]
