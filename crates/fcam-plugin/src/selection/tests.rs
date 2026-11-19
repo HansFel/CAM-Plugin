@@ -172,7 +172,7 @@ fn the_setup_takes_its_work_zero_axis_by_axis_from_faces_edges_points_and_circle
         let params = json!({"job": "Platte", "new": true, "zero_x": 1, "zero_y": 2, "zero_z": 3, "geometry": geometry}).to_string();
         execute_with(host, "setup", &params)
     };
-    let zero = |host: &Picks| host.storage.job("Platte")["setups"][0]["zero"].clone();
+    let zero = |host: &Picks| host.storage.job("Platte")["setups"][0]["zero"]["at"].clone();
     let face = |index: u64| json!({"type": "face", "body": "Body1", "index": index});
     let edge = |index: u64| json!({"type": "edge", "body": "Body1", "index": index});
     let mut host = picks(json!([]));

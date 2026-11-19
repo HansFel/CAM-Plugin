@@ -17,6 +17,7 @@ use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
 use super::turn::{Orientation, Turned};
+use super::zero;
 use super::{EntryError, Host, entry_keys, plan_entry, refuse};
 
 /// Most points one call draws, over all operations.
@@ -75,15 +76,16 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
     };
 
     // Plan every chosen operation against the current model, as the job's post does.
+    let zero = zero::current(host, &setup.zero)?;
     let mut chains: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut points = 0usize;
     for (number, op) in &chosen {
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        job::fill(&job, setup, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
+        job::fill(&job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         for operation in &planned.program.operations {
-            chains_of(&operation.path, setup.zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
+            chains_of(&operation.path, zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
         }
     }
     if points > MAX_POINTS {

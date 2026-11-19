@@ -86,7 +86,7 @@ fn a_new_setup_writes_a_versioned_job_into_the_design() {
     assert!(folder.files.is_empty(), "no job file in the folder: {:?}", folder.files.keys());
     assert_eq!(
         folder.storage.document,
-        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 2, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": [-20.0, 5.5, 12.0], "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
+        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 3, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
     );
 }
 
@@ -275,11 +275,11 @@ fn the_setups_work_offset_reaches_the_program() {
 fn a_saved_job_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
     let mut folder = platte();
     let mut job = folder.job("Platte");
-    job["version"] = json!(3);
+    job["version"] = json!(4);
     folder.storage.put_job("Platte", job.clone());
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("neueren FCam"), "{}", e.reason);
-    job["version"] = json!(2);
+    job["version"] = json!(3);
     job["stock"] = json!({});
     folder.storage.put_job("Platte", job);
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
@@ -326,19 +326,20 @@ fn version_1_job() -> Value {
 }
 
 #[test]
-fn a_version_1_job_is_read_as_its_first_setup_and_written_back_as_version_2() {
+fn a_version_1_job_is_read_as_its_first_setup_and_written_back_as_the_current_version() {
     let mut folder = Folder::default();
     folder.files.insert(("cam".into(), "Alt.fcam.json".into()), version_1_job().to_string().into_bytes());
     let listed = run(&mut folder, "job", json!({"job": "Alt"})).unwrap();
     assert_eq!(listed["current"], "Aufspannung 1");
-    assert_eq!(listed["setup"]["zero"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(listed["setup"]["zero"]["at"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(listed["setup"]["zero"]["mode"], "axes");
     assert_eq!(listed["operations"].as_array().unwrap().len(), 1);
     let posted = run(&mut folder, "job", json!({"job": "Alt", "kind": "post"})).unwrap();
     assert!(posted["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("G56")), "its work offset is kept");
     // The first change writes the new layout.
     run(&mut folder, "job", json!({"job": "Alt", "kind": "rename", "number": 1, "name": "Kontur"})).unwrap();
     let job = folder.job("Alt");
-    assert_eq!(job["version"], 2);
+    assert_eq!(job["version"], 3);
     assert_eq!(job["setups"][0]["name"], "Aufspannung 1");
     assert_eq!(job["setups"][0]["coolant"], true);
     assert_eq!(job["setups"][0]["operations"][0]["name"], "Kontur");
@@ -545,7 +546,7 @@ fn a_setup_from_plus_x_drills_a_cross_bore_along_the_tool_axis() {
     );
     let job = model.folder.job("Backe");
     assert_eq!(job["setups"][0]["orientation"], "+x");
-    assert_eq!(job["setups"][0]["zero"], json!([50.0, 0.0, 20.0]), "the zero is kept in model coordinates");
+    assert_eq!(job["setups"][0]["zero"]["at"], json!([50.0, 0.0, 20.0]), "the zero is kept in model coordinates");
 
     let shown = run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
     assert_eq!(shown["job"]["number"], 1, "{shown}");
@@ -610,4 +611,102 @@ fn the_overview_lists_every_job_of_the_design_and_only_that() {
     assert_eq!(lines[platte - 1], "");
     assert!(lines.contains(&"   ├─ T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000"), "{lines:?}");
     assert!(run(&mut folder, "overview", json!({"job": "Platte"})).is_err(), "it takes no fields");
+}
+
+/// One body "Platte" whose box a test can move between calls, and how often it was read.
+struct Plate {
+    folder: Folder,
+    min: [f64; 3],
+    max: [f64; 3],
+    inspects: usize,
+}
+
+impl Default for Plate {
+    fn default() -> Plate {
+        Plate { folder: Folder::default(), min: [-60.0, -40.0, 0.0], max: [60.0, 40.0, 25.0], inspects: 0 }
+    }
+}
+
+impl Host for Plate {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if command == "document.inspect" {
+            self.inspects += 1;
+            return Ok(json!({"bodies": [{"name": "Platte", "bbox": {"min": self.min, "max": self.max}}]}));
+        }
+        self.folder.run(command, args)
+    }
+}
+
+fn run_plate(plate: &mut Plate, entry: &str, params: Value) -> Result<Value, EntryError> {
+    execute_with(plate, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+}
+
+/// A job "Platte" on the plate with T1 a Ø5 drill and one hole at model X30 Y10.
+fn plate_job(setup: Value) -> Plate {
+    let mut plate = Plate::default();
+    run_plate(&mut plate, "setup", with(json!({"job": "Platte", "new": true}), setup)).unwrap();
+    let tool = json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000});
+    run_plate(&mut plate, "tool", tool).unwrap();
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "30, 10", "depth": 8, "tool_number": 1})).unwrap();
+    plate
+}
+
+#[test]
+fn a_box_zero_takes_the_models_corner_and_one_that_follows_moves_with_it() {
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max", "follows": true}));
+    let zero = plate.folder.job("Platte")["setups"][0]["zero"].clone();
+    assert_eq!(zero, json!({"mode": "model_box", "at": [-60.0, -40.0, 25.0], "box": {"x": "min", "y": "min", "z": "max"}, "follows": true}));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][2], "│  ├─ Nullpunkt X-60 Y-40 Z25 (Modellkasten X min Y min Z max, folgt dem Modell)");
+
+    // The hole at model X30 is at work X90 from the zero X-60.
+    let before = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(before, [90.0]);
+    // The part grows by 10 mm towards X−: the following zero moves with its lowest X.
+    plate.min[0] = -70.0;
+    let inspects = plate.inspects;
+    let after = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(plate.inspects, inspects + 1, "one box read per program");
+    assert_eq!(after, before.iter().map(|x| x + 10.0).collect::<Vec<_>>());
+
+    // Without `follows` the zero keeps the corner it was set to.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "follows": false})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["at"], json!([-70.0, -40.0, 25.0]), "set again from the box as it is now");
+    plate.min[0] = -80.0;
+    let fixed = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(fixed, after);
+}
+
+#[test]
+fn a_zero_mode_refuses_what_does_not_belong_to_it() {
+    let mut plate = Plate::default();
+    let mut refused = |setup: Value| run_plate(&mut plate, "setup", with(json!({"job": "Platte", "new": true}), setup)).unwrap_err();
+    assert_eq!(refused(json!({"zero": "model_box", "zero_y": 5})).field, "zero_y");
+    assert_eq!(refused(json!({"zero": "axes", "zero_x": 5, "follows": true})).field, "follows");
+    assert_eq!(refused(json!({"zero": "model_origin", "zero_z": 3})).field, "zero");
+    assert_eq!(refused(json!({"zero": "stock_box"})).field, "zero");
+    assert_eq!(refused(json!({"zero": "somewhere"})).field, "params");
+    // The model origin with zeros typed in is still the origin.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "new": true, "zero": "model_origin", "zero_x": 0})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["mode"], "model_origin");
+}
+
+#[test]
+fn a_version_2_zero_is_read_as_its_axes_and_a_setup_change_without_one_keeps_it() {
+    let mut folder = platte();
+    let mut job = folder.job("Platte");
+    job["version"] = json!(2);
+    job["setups"][0]["zero"] = json!([1.0, 2.0, 3.0]);
+    folder.storage.put_job("Platte", job);
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(
+        listed["setup"]["zero"],
+        json!({"mode": "axes", "at": [1.0, 2.0, 3.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false})
+    );
+    // A change that names no zero keeps it; one coordinate changes only its axis.
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(folder.job("Platte")["version"], 3);
+    run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 7.5})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 7.5]));
 }

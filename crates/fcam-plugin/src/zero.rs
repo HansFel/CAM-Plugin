@@ -6,8 +6,6 @@
 //! resolved here from `document.inspect`, so a setup whose zero follows the model is recomputed
 //! before its program is written ([`current`]). `stock_box` waits for the stock (FCAM-STOCK) and
 //! is refused until then.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 

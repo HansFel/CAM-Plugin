@@ -31,6 +31,22 @@ A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then 
 second setup. FCam turns every model coordinate it reads into the setup's frame (an exact axis
 swap, `crates/fcam-plugin/src/turn.rs`), and the program name says how the part lies.
 
+A setup's work zero (`zero`, "Nullpunkt aus") is the model origin, a picked point, one pick or
+number per axis, or a corner, edge middle or centre of the box around every body
+(`model_box` with `box_x`, `box_y`, `box_z`). A box zero that follows the model (`follows`) is
+found again from the design before each program is written, so a part that grows keeps its zero
+on the same corner; without `follows` it stays where the setup was last written. A zero at the
+stock's box waits for the stock and is refused until then. Job version 3 stores the zero as this
+object; a version 2 zero (three numbers) is read as one per axis, so no program changes.
+
+The `machine` entry ("Maschine") keeps a personal machine list in the `cam` folder
+(`maschinen.fcam-machines.json`): travel, spindle range, fastest feed, power, post, program folder
+and ending, and the torch data of a plasma table. A setup does not use it yet; checking a program
+against its machine comes with program folders.
+
+The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
+arc lead radius and holding tabs (count, width, height) for an outside contour.
+
 `scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

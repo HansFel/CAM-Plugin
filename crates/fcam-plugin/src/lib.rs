@@ -13,6 +13,7 @@ mod edge;
 mod edges;
 mod face;
 mod job;
+mod machines;
 mod model;
 mod preview;
 mod selection;
@@ -20,6 +21,7 @@ mod slot;
 #[cfg(test)]
 mod testhost;
 mod turn;
+mod zero;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, PocketParams, Post, Program, Side, TimeModel, Tool, ToolKind, Toolpath, contour, drill,
@@ -40,6 +42,7 @@ pub const ENTRIES: &[&str] = &[
     "about",
     "setup",
     "tool",
+    "machine",
     "rect",
     "hole-pattern",
     "model-holes",
@@ -252,7 +255,8 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value
     };
     let s = job.setup_index(None)?;
     let mut fields = recorded.clone();
-    job::fill(&job, &job.setups[s], entry, &entry_keys(entry), &mut fields)?;
+    let zero = zero::current(host, &job.setups[s].zero)?;
+    job::fill(&job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
@@ -310,8 +314,27 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
 
 /// The `sketch` entry's fields: a sketch's, plus the body and the edges or face it machines
 /// instead of a sketch.
-const SKETCH_ENTRY_KEYS: &[&str] =
-    &["sketch", "body", "edges", "face", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
+const SKETCH_ENTRY_KEYS: &[&str] = &[
+    "sketch",
+    "body",
+    "edges",
+    "face",
+    "profiles",
+    "stepdown",
+    "stepover",
+    "side",
+    "kind",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+    "climb",
+    "stock_to_leave",
+    "ramp_angle",
+    "lead_radius",
+    "tabs",
+    "tab_width",
+    "tab_height",
+];
 
 /// Which way the `sketch` entry goes: model edges or a model face when `edges` or `face` is given
 /// and `sketch` is not, else the sketch. The other way's empty fields (the dialog sends them) are
@@ -339,6 +362,7 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "about" => about(),
         "setup" => job::setup(host, input(params)?)?,
         "tool" => job::tool(host, input(params)?)?,
+        "machine" => machines::machine(host, flat_input(params, machines::MACHINE_KEYS)?)?,
         "job" => job::job(host, input(params)?)?,
         "overview" => job::overview(host, input(params)?)?,
         "preview" => preview::preview(host, input(params)?)?,

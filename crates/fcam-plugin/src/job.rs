@@ -12,6 +12,7 @@
 //! operation of one setup and posts them as that setup's program.
 
 use crate::turn::{Orientation, Turned};
+use crate::zero::{self, BoxSide, ZeroMode, ZeroSetup};
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
@@ -26,8 +27,10 @@ const STORAGE_PATCH: &str = "storage.patch";
 /// The key of the jobs in FCam's main document.
 const JOBS: &str = "jobs";
 const FORMAT: &str = "fcam-job";
-/// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one).
-const VERSION: u32 = 2;
+/// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one);
+/// 3: a setup's zero is an object (mode, point, box corner, follows); an older zero, the point its
+/// picks or numbers gave, is read as mode `axes` with that point.
+const VERSION: u32 = 3;
 /// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
 /// FCam's whole main document, all its jobs: read in parts of [`PART`].
@@ -68,8 +71,8 @@ pub(crate) struct JobFile {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Setup {
     pub(crate) name: String,
-    /// The work zero in model coordinates (mm).
-    pub(crate) zero: [f64; 3],
+    /// Where the work zero sits and how it is found; its point is in model coordinates (mm).
+    pub(crate) zero: ZeroSetup,
     pub(crate) post: String,
     /// 1 to 6 for G54 to G59; none: the post's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,7 +253,7 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
         let old: JobFileV1 = serde_json::from_value(value).map_err(broken)?;
         let setup = Setup {
             name: FIRST_SETUP.into(),
-            zero: old.setup.zero,
+            zero: legacy_zero(old.setup.zero),
             post: old.setup.post,
             work_offset: old.setup.work_offset,
             coolant: old.setup.coolant,
@@ -259,10 +262,35 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
         };
         JobFile { format: FORMAT.into(), version: VERSION, name: old.name, tools: old.tools, current: FIRST_SETUP.into(), setups: vec![setup] }
     } else {
-        serde_json::from_value(value).map_err(broken)?
+        let mut value = value;
+        if version < 3 {
+            upgrade_zeros(&mut value);
+        }
+        let mut job: JobFile = serde_json::from_value(value).map_err(broken)?;
+        // Saved again as this version, so an older FCam says it is newer instead of broken.
+        job.version = VERSION;
+        job
     };
     check(&job)?;
     Ok(job)
+}
+
+/// A zero saved up to job version 2: the point the user's picks or numbers gave.
+fn legacy_zero(at: [f64; 3]) -> ZeroSetup {
+    ZeroSetup { mode: ZeroMode::Axes, at, ..ZeroSetup::default() }
+}
+
+/// Turns every version 2 setup's zero (three numbers) into the object [`legacy_zero`] gives.
+fn upgrade_zeros(value: &mut Value) {
+    let setups = value.get_mut("setups").and_then(Value::as_array_mut);
+    for setup in setups.into_iter().flatten() {
+        if let Some(zero) = setup.get_mut("zero")
+            && zero.is_array()
+        {
+            let at = zero.take();
+            *zero = json!({"mode": "axes", "at": at});
+        }
+    }
 }
 
 /// A setup's name: one line of 1 to 64 characters.
@@ -312,8 +340,11 @@ fn check(job: &JobFile) -> Result<(), EntryError> {
 }
 
 fn check_setup(setup: &Setup) -> Result<(), EntryError> {
-    if setup.zero.iter().any(|c| !c.is_finite()) {
+    if setup.zero.at.iter().any(|c| !c.is_finite()) {
         return Err(refuse("zero_x", "der Nullpunkt muss aus endlichen Zahlen bestehen"));
+    }
+    if setup.zero.follows && !is_box(setup.zero.mode) {
+        return Err(refuse("follows", "nur ein Nullpunkt an einem Kasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
     }
     if Post::builtin(&setup.post).is_none() {
         return Err(refuse("post", format!("keine Steuerung `{}`; es gibt {}", setup.post, Post::BUILTIN.join(", "))));
@@ -365,13 +396,21 @@ fn kind_name(kind: ToolKind) -> String {
 
 /// Adds `setup`'s and the tool's fields to an operation's own fields, for an entry that accepts
 /// `keys`. The call itself may not give them: in a job they come from the setup and the tool.
-pub(crate) fn fill(job: &JobFile, setup: &Setup, entry: &str, keys: &[&str], params: &mut Map<String, Value>) -> Result<(), EntryError> {
+/// `zero` is the setup's zero in model coordinates as [`zero::current`] gives it now.
+pub(crate) fn fill(
+    job: &JobFile,
+    setup: &Setup,
+    zero: [f64; 3],
+    entry: &str,
+    keys: &[&str],
+    params: &mut Map<String, Value>,
+) -> Result<(), EntryError> {
     if let Some(key) = SETUP_FIELDS.iter().chain(TOOL_FIELDS).find(|k| params.contains_key(**k)) {
         let from = if SETUP_FIELDS.contains(key) { "der Aufspannung" } else { "dem Werkzeug" };
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
     // The entries plan in the setup's frame (see `turn`), so the zero is turned the same way.
-    let zero = setup.orientation.to_setup(setup.zero);
+    let zero = setup.orientation.to_setup(zero);
     let values = [("zero_x", json!(zero[0])), ("zero_y", json!(zero[1])), ("zero_z", json!(zero[2])), ("post", json!(setup.post))];
     for (key, value) in values {
         if keys.contains(&key) {
@@ -440,12 +479,20 @@ pub(crate) struct SetupInput {
     /// Takes the setup out of the job; it must have no operations and not be the only one.
     #[serde(default)]
     remove: bool,
-    #[serde(default)]
-    zero_x: f64,
-    #[serde(default)]
-    zero_y: f64,
-    #[serde(default)]
-    zero_z: f64,
+    /// Where the zero comes from; none: `axes` when a coordinate is given, else unchanged (a new
+    /// setup: the model origin).
+    zero: Option<ZeroMode>,
+    /// The zero's coordinates for `point` and `axes`, in the model (mm); none: unchanged (a new
+    /// setup: 0). A picked `geometry` fills them.
+    zero_x: Option<f64>,
+    zero_y: Option<f64>,
+    zero_z: Option<f64>,
+    /// The box side each axis of a box zero takes; none: unchanged (a new setup: `min`).
+    box_x: Option<BoxSide>,
+    box_y: Option<BoxSide>,
+    box_z: Option<BoxSide>,
+    /// A box zero is found again from the model before each program; none: unchanged.
+    follows: Option<bool>,
     #[serde(default = "crate::linuxcnc")]
     post: String,
     /// 1 to 6 for G54 to G59; 0 or none: the post's default.
@@ -463,6 +510,45 @@ pub(crate) fn default_job() -> String {
     "job".into()
 }
 
+fn is_box(mode: ZeroMode) -> bool {
+    matches!(mode, ZeroMode::ModelBox | ZeroMode::StockBox)
+}
+
+/// The zero `input` asks for, given the one the setup had (`was`, none for a new setup): what the
+/// call leaves out stays as it was. A box zero is resolved from the model now and keeps that
+/// point; one that follows is resolved again before each program.
+fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<&ZeroSetup>) -> Result<ZeroSetup, EntryError> {
+    let given = [input.zero_x, input.zero_y, input.zero_z];
+    let numbers = given.iter().any(Option::is_some);
+    let mode = input.zero.or(numbers.then_some(ZeroMode::Axes)).or(was.map(|z| z.mode)).unwrap_or_default();
+    let old = was.copied().unwrap_or_default();
+    let corner =
+        zero::BoxCorner { x: input.box_x.unwrap_or(old.corner.x), y: input.box_y.unwrap_or(old.corner.y), z: input.box_z.unwrap_or(old.corner.z) };
+    let follows = input.follows.unwrap_or(old.follows && is_box(mode));
+    if follows && !is_box(mode) {
+        return Err(refuse("follows", "nur ein Nullpunkt am Modellkasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
+    }
+    let at = match mode {
+        ZeroMode::ModelOrigin => {
+            if given.iter().flatten().any(|v| *v != 0.0) {
+                return Err(refuse("zero", "der Modellursprung ist X0 Y0 Z0; für andere Koordinaten `axes` oder `point` wählen"));
+            }
+            [0.0; 3]
+        }
+        ZeroMode::Point | ZeroMode::Axes => std::array::from_fn(|i| given[i].unwrap_or(old.at[i])),
+        ZeroMode::ModelBox | ZeroMode::StockBox => {
+            if let Some(i) = given.iter().position(Option::is_some) {
+                return Err(refuse(
+                    ["zero_x", "zero_y", "zero_z"][i],
+                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer und nichts ist gewählt; der Kasten gibt sie",
+                ));
+            }
+            zero::resolve(host, &ZeroSetup { mode, at: [0.0; 3], corner, follows })?
+        }
+    };
+    Ok(ZeroSetup { mode, at, corner, follows })
+}
+
 pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, EntryError> {
     let named = input.name.as_deref().map(str::trim).filter(|n| !n.is_empty());
     if input.new && input.remove {
@@ -472,7 +558,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         let name = setup_name(named.unwrap_or(FIRST_SETUP))?;
         let setup = Setup {
             name: name.clone(),
-            zero: [input.zero_x, input.zero_y, input.zero_z],
+            zero: zero_of(host, &input, None)?,
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
             coolant: input.coolant.unwrap_or(false),
@@ -524,6 +610,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 ),
             ));
         }
+        let zero = zero_of(host, &input, found.map(|i| &job.setups[i].zero))?;
         let operations = match found {
             Some(i) => std::mem::take(&mut job.setups[i].operations),
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
@@ -531,7 +618,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         };
         let setup = Setup {
             name: name.clone(),
-            zero: [input.zero_x, input.zero_y, input.zero_z],
+            zero,
             post: input.post,
             work_offset: input.work_offset.filter(|n| *n != 0),
             coolant,
@@ -737,11 +824,12 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     let mut operations = Vec::new();
     let mut listed = Vec::new();
     let mut canned: Option<(bool, usize)> = None;
+    let zero = zero::current(host, &setup.zero)?;
     for (i, op) in setup.operations.iter().enumerate().filter(|(_, op)| !op.skip) {
         let number = i + 1;
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        fill(job, setup, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
+        fill(job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
@@ -796,6 +884,23 @@ fn mm(v: f64) -> String {
     text.replace('.', ",")
 }
 
+/// What the tree adds to a box zero's point: which box, which corner, and whether it follows.
+fn zero_note(zero: &ZeroSetup) -> String {
+    let which = match zero.mode {
+        ZeroMode::ModelBox => "Modellkasten",
+        ZeroMode::StockBox => "Rohteilkasten",
+        ZeroMode::ModelOrigin | ZeroMode::Point | ZeroMode::Axes => return String::new(),
+    };
+    let side = |s: BoxSide| match s {
+        BoxSide::Min => "min",
+        BoxSide::Center => "Mitte",
+        BoxSide::Max => "max",
+    };
+    let c = zero.corner;
+    let follows = if zero.follows { ", folgt dem Modell" } else { "" };
+    format!(" ({which} X {} Y {} Z {}{follows})", side(c.x), side(c.y), side(c.z))
+}
+
 /// The job as a tree, one line each, as SolidCraftCAM's job list shows it: every setup with its
 /// controller, work offset and zero, the tools its operations use and its operations in order,
 /// then the job's tools.
@@ -807,8 +912,8 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         let current = if setup.name == job.current { " (aktuell)" } else { "" };
         let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
         lines.push(format!("{branch} {}{current} · {} · {offset}", setup.name, post_label(&setup.post)));
-        let [x, y, z] = setup.zero;
-        lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}", mm(x), mm(y), mm(z)));
+        let [x, y, z] = setup.zero.at;
+        lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)));
         if !setup.orientation.is_default() {
             lines.push(format!("{stem}├─ {}", setup.orientation.label()));
         }

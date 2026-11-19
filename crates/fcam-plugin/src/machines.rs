@@ -34,7 +34,6 @@ const MAX_ENDING: usize = 16;
 const MAX_MM: f64 = 1.0e6;
 
 /// The fields the `machine` entry takes, for `flat_input`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const MACHINE_KEYS: &[&str] = &[
     "name",
     "kind",
@@ -146,7 +145,6 @@ pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryE
 }
 
 /// `machine`: define, change or remove one machine and reply with the list in short.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value, EntryError> {
     let mut list = load(host)?;
     let name = checked_name(&input.name)?;

@@ -400,3 +400,12 @@ fn the_kind_defaults_to_a_mill() {
     assert_eq!(entry.machine.spindle_min, 1000.0);
     assert_eq!(program_folder(&entry).unwrap(), "Nur Fräse");
 }
+
+#[test]
+fn the_machine_entry_is_reached_through_execute() {
+    let mut folder = Folder::default();
+    let reply = crate::execute_with(&mut folder, "machine", &json!({"name": "Fräse 1", "spindle_max": 18000}).to_string()).unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["count"], 1, "{reply}");
+    assert!(folder.text().contains("\"spindle_max\": 18000"), "{}", folder.text());
+}
