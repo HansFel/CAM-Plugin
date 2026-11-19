@@ -181,7 +181,7 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
 
 /// FCam's main document in the open design, read in parts so each reply stays inside 1 MiB;
 /// `Null` when the design has none.
-fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
+pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let part = host.run(STORAGE_GET, json!({"offset": bytes.len(), "len": PART}))?;
