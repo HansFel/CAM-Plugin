@@ -208,3 +208,62 @@ fn rect_face_edges_plus_many() -> Vec<Value> {
     }
     edges
 }
+
+#[test]
+fn the_options_on_model_edges_give_the_same_toolpath_as_the_sketch_entry() {
+    let opts = json!({"depth": 5, "tool_diameter": 6, "stock_to_leave": 0.5, "climb": false});
+    let mut e = json!({"body": "Body1", "face": "Extrude1.end"});
+    e.as_object_mut().unwrap().extend(opts.as_object().unwrap().clone());
+    let out = run(&mut host_with(rect_face_edges()), e).unwrap();
+    let ends = feed_ends(&gcode(&out));
+    // Tool radius 3 plus 0.5 mm stock: 3.5 mm off the 40 × 30 profile.
+    let min_x = ends.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+    assert!((min_x + 3.5).abs() < 1e-9, "{min_x}");
+    // The same options on the sketch entry give the same feed moves.
+    let mut s = json!({"sketch": "S"});
+    s.as_object_mut().unwrap().extend(opts.as_object().unwrap().clone());
+    let sk = crate::execute_with(&mut sketch_host(), "sketch", &s.to_string()).unwrap();
+    let sk: Value = serde_json::from_str(&sk).unwrap();
+    assert_eq!(ends, feed_ends(&gcode(&sk)), "same toolpath as the sketch entry with the same options");
+}
+
+#[test]
+fn leads_and_tabs_work_on_model_edges_too_and_still_read_back() {
+    let out = run(
+        &mut host_with(rect_face_edges()),
+        json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6, "tabs": 4, "lead_radius": 3}),
+    )
+    .unwrap();
+    let g = gcode(&out);
+    assert_eq!(out["readback"]["within"], true, "{g}");
+    // The lead-in is an arc; each of the four tabs is crossed once at Z 5 + 5/3 = 6.6667.
+    let first = g
+        .lines()
+        .map(|l| l.split(['(', ';']).next().unwrap_or(""))
+        .find(|l| matches!(word(l, 'G').map(|v| v as i64), Some(1..=3)) && (word(l, 'X').is_some() || word(l, 'Y').is_some()))
+        .unwrap();
+    assert!(first.contains("G2") || first.contains("G3"), "the lead arc: {first}");
+    // Each tab is crossed at modal Z 6.6667 (5 + 5/3).
+    let (mut zz, mut feeding, mut crossings) = (0.0, false, 0);
+    for line in g.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|v| v as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let (nx, ny, nz) = (word(line, 'X'), word(line, 'Y'), word(line, 'Z'));
+        zz = nz.unwrap_or(zz);
+        if feeding && (nx.is_some() || ny.is_some()) && (zz - 6.6667).abs() < 1e-3 {
+            crossings += 1;
+        }
+    }
+    assert_eq!(crossings, 4, "{g}");
+    // Tabs on an inside contour are refused with their field.
+    let e = run(
+        &mut host_with(rect_face_edges()),
+        json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6, "side": "inside", "tabs": 2}),
+    )
+    .unwrap_err();
+    assert_eq!(e.field, "tabs");
+}

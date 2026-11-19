@@ -12,12 +12,17 @@
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
-use fcam_core::{Cut, Feeds, Heights, Operation, Program, Side, Tool, ToolKind, drill, verify};
+use fcam_core::{
+    CamError, ContourParams, Cut, Feeds, Heights, Lead, Leads, Operation, Program, Side, Tabs, Tool, ToolKind, contour_with_tabs, drill, verify,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use super::{EntryError, Flat, Host, Kind, Planned, contour_plan, input, linuxcnc, one, pocket_plan, post_planned, refuse};
+use super::{
+    ContourInput, EntryError, Flat, Host, Job, Kind, Planned, TOLERANCE, contour_plan, heights, input, linuxcnc, one, plan_one, pocket_plan,
+    post_planned, refuse, regions,
+};
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -31,7 +36,176 @@ const RETRACT_GAP: f64 = 2.0;
 const SIZE_TOL: f64 = 0.01;
 
 /// The keys of the sketch entries besides [`Flat`]'s.
-pub(crate) const SKETCH_KEYS: &[&str] = &["sketch", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
+pub(crate) const SKETCH_KEYS: &[&str] = &[
+    "sketch",
+    "profiles",
+    "stepdown",
+    "stepover",
+    "side",
+    "kind",
+    "climb",
+    "stock_to_leave",
+    "ramp_angle",
+    "lead_radius",
+    "tabs",
+    "tab_width",
+    "tab_height",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+];
+
+/// Most holding tabs per loop the entries take.
+pub(crate) const MAX_TABS: u32 = 32;
+
+/// The contour and pocket options of the `sketch` and model-edges entries: climb, stock to
+/// leave, ramp, lead arcs and holding tabs. Every one is optional in the input; the defaults
+/// (climb, no stock, straight plunge, no leads, no tabs) keep the program byte for byte.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MillingOptions {
+    pub(crate) climb: bool,
+    /// Material left on the wall (mm).
+    pub(crate) stock_to_leave: f64,
+    /// Steepest ramp into each depth pass (degrees, 0..=45); 0 plunges.
+    pub(crate) ramp_angle: f64,
+    /// Lead-in/out arc radius (mm); 0: straight plunge.
+    pub(crate) lead_radius: f64,
+    pub(crate) tabs: Tabs,
+}
+
+impl MillingOptions {
+    /// Validates the entry's optional fields, refusing each with its field name (German, like the
+    /// other refusals). `kind`/`side` say where the tabs and lead are allowed: tabs only on an
+    /// outside contour, the lead arc only on a contour.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        climb: Option<bool>,
+        stock_to_leave: Option<f64>,
+        ramp_angle: Option<f64>,
+        lead_radius: Option<f64>,
+        tabs: Option<u32>,
+        tab_width: Option<f64>,
+        tab_height: Option<f64>,
+        kind: Kind,
+        side: Side,
+        depth: f64,
+        tool_diameter: f64,
+    ) -> Result<MillingOptions, EntryError> {
+        let stock_to_leave = match stock_to_leave {
+            None => 0.0,
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            Some(_) => return Err(refuse("stock_to_leave", "das Aufmaß muss 0 mm oder mehr sein")),
+        };
+        let ramp_angle = match ramp_angle {
+            None => 0.0,
+            Some(v) if v.is_finite() && (0.0..=45.0).contains(&v) => v,
+            Some(_) => return Err(refuse("ramp_angle", "der Rampenwinkel muss zwischen 0 und 45 Grad liegen")),
+        };
+        let lead_radius = match lead_radius {
+            None => 0.0,
+            // 0 is no lead: straight plunge.
+            Some(v) if v.is_finite() && (0.0..=1.0e4).contains(&v) => v,
+            Some(_) => return Err(refuse("lead_radius", "der Bogenradius muss 0 bis 10000 mm sein")),
+        };
+        if kind == Kind::Pocket && lead_radius > 0.0 {
+            return Err(refuse("lead_radius", "eine Tasche hat keinen Eintauchbogen; der ist einer Kontur vorbehalten"));
+        }
+        let count = tabs.unwrap_or(0);
+        if count > MAX_TABS {
+            return Err(refuse("tabs", format!("höchstens {MAX_TABS} Stege pro Kontur")));
+        }
+        let tabs = if count == 0 {
+            Tabs::default()
+        } else {
+            if kind == Kind::Pocket {
+                return Err(refuse("tabs", "eine Tasche hat keine Stege; sie sind einer Kontur vorbehalten"));
+            }
+            if side != Side::Outside {
+                return Err(refuse("tabs", "Stege gehen nur an einer Außenkontur (side outside)"));
+            }
+            let width = match tab_width {
+                // By default a tab is one tool diameter wide.
+                None => tool_diameter,
+                Some(v) if v.is_finite() && (0.0..=1.0e4).contains(&v) && v > 0.0 => v,
+                Some(_) => return Err(refuse("tab_width", "die Stegbreite muss über 0 und höchstens 10000 mm sein")),
+            };
+            let height = match tab_height {
+                // By default a tab keeps a third of the depth.
+                None => depth / 3.0,
+                Some(v) if v.is_finite() && v > 0.0 => v,
+                Some(_) => return Err(refuse("tab_height", "die Steghöhe muss über 0 mm sein")),
+            };
+            if height > depth {
+                return Err(refuse("tab_height", "die Steghöhe darf die Frästiefe nicht übersteigen"));
+            }
+            Tabs { count, spacing: 0.0, width, height }
+        };
+        Ok(MillingOptions { climb: climb.unwrap_or(true), stock_to_leave, ramp_angle, lead_radius, tabs })
+    }
+
+    /// Whether a contour needs the leads/tabs path instead of the plain one.
+    pub(crate) fn has_contour_extras(&self) -> bool {
+        self.ramp_angle > 0.0 || self.lead_radius > 0.0 || !self.tabs.is_empty()
+    }
+
+    /// The fields the flat `contour` and `pocket` inputs already take themselves.
+    pub(crate) fn apply_common(&self, map: &mut serde_json::Map<String, Value>) {
+        map.insert("climb".into(), json!(self.climb));
+        map.insert("stock_to_leave".into(), json!(self.stock_to_leave));
+    }
+
+    /// The lead arcs: a quarter turn of `lead_radius` onto and off the contour, or the plain
+    /// plunge when no radius is given.
+    fn leads(&self) -> Leads {
+        if self.lead_radius > 0.0 {
+            let arc = Lead::Arc { radius: self.lead_radius, sweep: std::f64::consts::FRAC_PI_2 };
+            Leads { lead_in: arc, lead_out: arc, overlap: 0.0 }
+        } else {
+            Leads::default()
+        }
+    }
+}
+
+/// A core "the tool does not fit" with stock to leave set is the stock's fault: name the field.
+pub(crate) fn remap_fit(e: EntryError, opts: &MillingOptions) -> EntryError {
+    if opts.stock_to_leave > 0.0 && e.reason.contains("does not fit") {
+        refuse("stock_to_leave", format!("so viel Aufmaß lässt dem Werkzeug keinen Platz mehr: {}", e.reason))
+    } else {
+        e
+    }
+}
+
+/// [`contour_plan`] with the options the flat `contour` input does not take (ramp, lead arcs,
+/// tabs): the same plan built on `fcam_core::contour_with_tabs`, so readback, compensation and
+/// verify behave identically.
+pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> Result<Planned, EntryError> {
+    let regions = regions(&input.polygon, &[], &input.regions)?;
+    let tool = input.tool.tool(ToolKind::FlatEndmill);
+    let cut = Cut {
+        heights: heights(input.top, input.bottom, input.clearance, input.retract),
+        feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
+        stepdown: input.stepdown,
+    };
+    let params = ContourParams {
+        side: input.side,
+        climb: opts.climb,
+        stock_to_leave: opts.stock_to_leave,
+        tolerance: TOLERANCE,
+        ramp_angle: opts.ramp_angle.to_radians(),
+    };
+    let path = contour_with_tabs(&regions, &tool, &params, &opts.leads(), &opts.tabs, &cut, None).map_err(|e: CamError| remap_fit(e.into(), opts))?;
+    let name = input.name.unwrap_or_else(|| "Contour".into());
+    let job = Job {
+        name,
+        tool,
+        spindle_rpm: input.spindle_rpm,
+        coolant: input.coolant,
+        post: &input.post,
+        canned_cycles: None,
+        work_offset: input.work_offset,
+    };
+    plan_one(job, path, &cut.heights)
+}
 
 pub(crate) fn host_reply<T: serde::de::DeserializeOwned>(command: &str, value: Value) -> Result<T, EntryError> {
     serde_json::from_value(value).map_err(|e| EntryError::host(command, format!("its reply was not what FCam reads: {e}")))
@@ -459,6 +633,20 @@ pub(crate) struct SketchInput {
     stepover: Option<f64>,
     /// Contour only.
     side: Option<Side>,
+    /// Climb milling; by default yes (contour and pocket).
+    climb: Option<bool>,
+    /// Material left on the wall (mm); by default 0 (contour and pocket).
+    stock_to_leave: Option<f64>,
+    /// Steepest ramp into each depth pass (degrees, 0..=45); 0 plunges (contour and pocket).
+    ramp_angle: Option<f64>,
+    /// Lead-in/out arc radius (mm); 0 plunges straight down (contour only).
+    lead_radius: Option<f64>,
+    /// Holding tabs per loop (contour, outside only); 0: none.
+    tabs: Option<u32>,
+    /// Tab length along the wall (mm); by default the tool diameter.
+    tab_width: Option<f64>,
+    /// Tab height up from the cut's bottom (mm); by default a third of the depth.
+    tab_height: Option<f64>,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -730,7 +918,23 @@ fn sketch_pocket_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> 
         map.insert("stepover".into(), json!(stepover));
     }
     map.insert("name".into(), json!(format!("{} pocket", input.sketch)));
-    let mut planned = pocket_plan(self::input(Value::Object(map))?)?;
+    let opts = MillingOptions::new(
+        input.climb,
+        input.stock_to_leave,
+        input.ramp_angle,
+        input.lead_radius,
+        input.tabs,
+        input.tab_width,
+        input.tab_height,
+        Kind::Pocket,
+        Side::Outside,
+        input.flat.depth,
+        input.flat.tool_diameter,
+    )?;
+    opts.apply_common(&mut map);
+    // `PocketInput` takes the ramp angle in degrees and converts it itself.
+    map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+    let mut planned = pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?;
     planned.extra.insert("profiles".into(), json!(used));
     Ok(planned)
 }
@@ -740,9 +944,31 @@ fn sketch_contour_plan(host: &mut dyn Host, input: SketchInput, strict: bool) ->
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
     let (mut map, used) = sketch_input(host, &input)?;
-    map.insert("side".into(), json!(input.side.unwrap_or(Side::Outside)));
+    let side = input.side.unwrap_or(Side::Outside);
+    map.insert("side".into(), json!(side));
     map.insert("name".into(), json!(format!("{} contour", input.sketch)));
-    let mut planned = contour_plan(self::input(Value::Object(map))?)?;
+    let opts = MillingOptions::new(
+        input.climb,
+        input.stock_to_leave,
+        input.ramp_angle,
+        input.lead_radius,
+        input.tabs,
+        input.tab_width,
+        input.tab_height,
+        Kind::Contour,
+        side,
+        input.flat.depth,
+        input.flat.tool_diameter,
+    )?;
+    opts.apply_common(&mut map);
+    let contour: ContourInput = self::input(Value::Object(map))?;
+    // With ramp, lead arcs or tabs the plan goes through `contour_with_tabs`; otherwise the flat
+    // `contour_plan` keeps today's program byte for byte.
+    let mut planned = if opts.has_contour_extras() {
+        contour_plan_opts(contour, &opts).map_err(|e| remap_fit(e, &opts))?
+    } else {
+        contour_plan(contour).map_err(|e| remap_fit(e, &opts))?
+    };
     planned.extra.insert("profiles".into(), json!(used));
     Ok(planned)
 }

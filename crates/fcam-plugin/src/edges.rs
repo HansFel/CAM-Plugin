@@ -14,9 +14,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use super::model::{ends, highest_point, host_reply, near, reversed};
+use super::model::{MillingOptions, contour_plan_opts, ends, highest_point, host_reply, near, remap_fit, reversed};
 use super::slot::{chain, mm};
-use super::{EntryError, Flat, Host, Kind, Planned, contour_plan, input, pocket_plan, post_planned, refuse};
+use super::{ContourInput, EntryError, Flat, Host, Kind, Planned, contour_plan, input, pocket_plan, post_planned, refuse};
 
 /// Points closer than this are the same (mm).
 const SAME: f64 = 0.001;
@@ -27,8 +27,26 @@ const CLEARANCE_GAP: f64 = 10.0;
 
 /// The keys of [`ModelEdgesInput`] besides [`Flat`]'s: every key of [`model::SKETCH_KEYS`] except
 /// `sketch`, plus `body`, `edges` and `face`.
-pub(crate) const MODEL_EDGES_KEYS: &[&str] =
-    &["body", "edges", "face", "profiles", "stepdown", "stepover", "side", "kind", "zero_x", "zero_y", "zero_z"];
+pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
+    "body",
+    "edges",
+    "face",
+    "profiles",
+    "stepdown",
+    "stepover",
+    "side",
+    "kind",
+    "climb",
+    "stock_to_leave",
+    "ramp_angle",
+    "lead_radius",
+    "tabs",
+    "tab_width",
+    "tab_height",
+    "zero_x",
+    "zero_y",
+    "zero_z",
+];
 
 /// Machining model edges or one model face, with the `sketch` entry's machining fields.
 #[derive(Deserialize)]
@@ -49,6 +67,20 @@ pub(crate) struct ModelEdgesInput {
     stepover: Option<f64>,
     /// Contour only.
     side: Option<Side>,
+    /// Climb milling; by default yes (contour and pocket).
+    climb: Option<bool>,
+    /// Material left on the wall (mm); by default 0 (contour and pocket).
+    stock_to_leave: Option<f64>,
+    /// Steepest ramp into each depth pass (degrees, 0..=45); 0 plunges (contour and pocket).
+    ramp_angle: Option<f64>,
+    /// Lead-in/out arc radius (mm); 0 plunges straight down (contour only).
+    lead_radius: Option<f64>,
+    /// Holding tabs per loop (contour, outside only); 0: none.
+    tabs: Option<u32>,
+    /// Tab length along the wall (mm); by default the tool diameter.
+    tab_width: Option<f64>,
+    /// Tab height up from the cut's bottom (mm); by default a third of the depth.
+    tab_height: Option<f64>,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -218,18 +250,40 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, input: ModelEdgesInput) -> R
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
     map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("edges", e.to_string()))?);
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
-    let mut planned = match input.kind.unwrap_or(Kind::Contour) {
+    let kind = input.kind.unwrap_or(Kind::Contour);
+    let side = input.side.unwrap_or(Side::Outside);
+    let opts = MillingOptions::new(
+        input.climb,
+        input.stock_to_leave,
+        input.ramp_angle,
+        input.lead_radius,
+        input.tabs,
+        input.tab_width,
+        input.tab_height,
+        kind,
+        side,
+        input.flat.depth,
+        input.flat.tool_diameter,
+    )?;
+    opts.apply_common(&mut map);
+    let mut planned = match kind {
         Kind::Contour => {
-            map.insert("side".into(), json!(input.side.unwrap_or(Side::Outside)));
+            map.insert("side".into(), json!(side));
             map.insert("name".into(), json!(format!("{} contour", input.body)));
-            contour_plan(self::input(Value::Object(map))?)?
+            let contour: ContourInput = self::input(Value::Object(map))?;
+            if opts.has_contour_extras() {
+                contour_plan_opts(contour, &opts).map_err(|e| remap_fit(e, &opts))?
+            } else {
+                contour_plan(contour).map_err(|e| remap_fit(e, &opts))?
+            }
         }
         Kind::Pocket => {
             if let Some(stepover) = input.stepover {
                 map.insert("stepover".into(), json!(stepover));
             }
             map.insert("name".into(), json!(format!("{} pocket", input.body)));
-            pocket_plan(self::input(Value::Object(map))?)?
+            map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+            pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?
         }
     };
     match (given_edges, given_face) {

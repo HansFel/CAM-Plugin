@@ -441,3 +441,175 @@ fn a_jobs_drill_picks_the_hole_size_and_must_match_it() {
     assert_eq!(field(json!({"body": "Body1", "tool_diameter": 7.5})), "tool_diameter");
     assert_eq!(field(json!({"body": "Body1", "tool_diameter": 0})), "tool_diameter");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Contour and pocket options: climb, stock to leave, ramp, lead arcs, tabs
+
+/// A sketch of a 40 × 30 rectangle at Z 10, the same shape the model-edges tests machine.
+fn rect40() -> Recorded {
+    let plane = json!({"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let curves = vec![
+        line("l1", [0.0, 0.0], [40.0, 0.0]),
+        line("l2", [40.0, 0.0], [40.0, 30.0]),
+        line("l3", [40.0, 30.0], [0.0, 30.0]),
+        line("l4", [0.0, 30.0], [0.0, 0.0]),
+    ];
+    sketch(plane, curves, json!([{"index": 0, "area_mm2": 1200.0, "curves": ["l1", "l2", "l3", "l4"], "holes": []}]))
+}
+
+/// The feed moves that also change Z: (horizontal length, dz).
+fn ramp_moves(gcode: &str) -> Vec<(f64, f64)> {
+    let (mut x, mut y, mut z, mut feeding) = (0.0, 0.0, 0.0, false);
+    let mut out = Vec::new();
+    for line in gcode.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let (nx, ny, nz) = (word(line, 'X'), word(line, 'Y'), word(line, 'Z'));
+        let (px, py, pz) = (x, y, z);
+        x = nx.unwrap_or(x);
+        y = ny.unwrap_or(y);
+        z = nz.unwrap_or(z);
+        if feeding && nz.is_some() {
+            let horiz = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+            if horiz > 0.01 {
+                out.push((horiz, z - pz));
+            }
+        }
+    }
+    out
+}
+
+/// The signed area of the polygon through `ends`.
+fn signed_area(ends: &[(f64, f64)]) -> f64 {
+    ends.windows(2).map(|w| w[0].0 * w[1].1 - w[1].0 * w[0].1).sum::<f64>() / 2.0
+}
+
+#[test]
+fn stock_to_leave_moves_the_contour_off_the_wall() {
+    let out = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 3, "tool_diameter": 6, "stock_to_leave": 0.5})).unwrap();
+    let ends = feed_ends(&gcode(&out));
+    let min_x = ends.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+    let max_x = ends.iter().map(|e| e.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ends.iter().map(|e| e.1).fold(f64::INFINITY, f64::min);
+    let max_y = ends.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    // Tool radius 3 plus 0.5 mm stock: the corners lie 3.5 mm off the 40 × 30 profile.
+    assert!(
+        (min_x + 3.5).abs() < 1e-9 && (max_x - 43.5).abs() < 1e-9 && (min_y + 3.5).abs() < 1e-9 && (max_y - 33.5).abs() < 1e-9,
+        "{min_x} {max_x} {min_y} {max_y}"
+    );
+}
+
+#[test]
+fn a_lead_radius_puts_an_arc_onto_the_contour_and_still_reads_back() {
+    let out = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 3, "tool_diameter": 6, "lead_radius": 3})).unwrap();
+    let g = gcode(&out);
+    assert_eq!(out["readback"]["within"], true, "{g}");
+    // The first feed move with X or Y is the lead-in arc of radius 3.
+    let first = g
+        .lines()
+        .map(|l| l.split(['(', ';']).next().unwrap_or(""))
+        .find(|l| matches!(word(l, 'G').map(|v| v as i64), Some(1..=3)) && (word(l, 'X').is_some() || word(l, 'Y').is_some()))
+        .unwrap();
+    assert!((first.contains("G2") || first.contains("G3")) && (first.contains('I') || first.contains('J')), "the lead arc: {first}");
+}
+
+/// The feed moves at modal height `z` (within 1e-3) that also move in X or Y.
+fn feed_at_z(gcode: &str, z: f64) -> usize {
+    let (mut x, mut y, mut zz, mut feeding) = (0.0, 0.0, 0.0, false);
+    let mut n = 0;
+    for line in gcode.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let (nx, ny, nz) = (word(line, 'X'), word(line, 'Y'), word(line, 'Z'));
+        x = nx.unwrap_or(x);
+        y = ny.unwrap_or(y);
+        zz = nz.unwrap_or(zz);
+        if feeding && (nx.is_some() || ny.is_some()) && (zz - z).abs() < 1e-3 {
+            n += 1;
+        }
+    }
+    n
+}
+
+#[test]
+fn a_ramp_descends_along_the_loop_no_steeper_than_the_angle() {
+    let out = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 2, "stepdown": 2, "tool_diameter": 6, "ramp_angle": 5})).unwrap();
+    let ramps = ramp_moves(&gcode(&out));
+    let dz: f64 = ramps.iter().map(|r| r.1).sum();
+    let along: f64 = ramps.iter().map(|r| r.0).sum();
+    assert!((dz + 2.0).abs() < 1e-6, "the ramp descends the 2 mm stepdown: {ramps:?}");
+    // The offset loop is the 140 mm profile with corners rounded at the tool radius 3, so about
+    // 140 + 2π·3 = 158.85 mm; 2 mm over one full lap is 0.73°, within the 5° asked for, so the
+    // ramp spans the whole lap rather than plunging.
+    let lap = 140.0 + 2.0 * std::f64::consts::PI * 3.0;
+    assert!((along - lap).abs() < 2.0, "one lap of about {lap} mm: {along}");
+    for (h, d) in &ramps {
+        assert!(d.abs() / h <= 5f64.to_radians().tan() + 1e-9, "no steeper than 5°: {h} {d}");
+    }
+    // Without a ramp angle the same cut plunges straight down: no feed move with X/Y and Z.
+    let plain = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 2, "stepdown": 2, "tool_diameter": 6})).unwrap();
+    assert!(ramp_moves(&gcode(&plain)).is_empty());
+}
+
+#[test]
+fn tabs_lift_over_four_stretches_and_an_inside_contour_refuses_them() {
+    let out = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 5, "tool_diameter": 6, "tabs": 4})).unwrap();
+    let g = gcode(&out);
+    // One pass to Z 5; the tabs keep the default height of a third of the depth, so the tool
+    // crosses each of the four tabs at Z 5 + 5/3 = 6.6667.
+    assert_eq!(feed_at_z(&g, 6.6667), 4, "{g}");
+    let e = run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 5, "tool_diameter": 6, "side": "inside", "tabs": 2})).unwrap_err();
+    assert_eq!(e.field, "tabs");
+    assert!(e.reason.contains("Außenkontur"), "{e:?}");
+}
+
+#[test]
+fn climb_false_reverses_the_direction_of_travel() {
+    let a = feed_ends(&gcode(&run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 3, "tool_diameter": 6})).unwrap()));
+    let b = feed_ends(&gcode(&run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 3, "tool_diameter": 6, "climb": false})).unwrap()));
+    assert!(!a.is_empty() && a.len() == b.len(), "{} vs {}", a.len(), b.len());
+    assert!(signed_area(&a) * signed_area(&b) < 0.0, "{} vs {}", signed_area(&a), signed_area(&b));
+}
+
+#[test]
+fn the_option_defaults_keep_the_program_byte_for_byte() {
+    for mut p in [json!({"sketch": "S", "depth": 3, "tool_diameter": 6}), json!({"sketch": "S", "kind": "pocket", "depth": 3, "tool_diameter": 6})] {
+        let plain = gcode(&run(&mut rect40(), "sketch", p.clone()).unwrap());
+        p.as_object_mut()
+            .unwrap()
+            .extend(json!({"climb": true, "stock_to_leave": 0, "ramp_angle": 0, "lead_radius": 0, "tabs": 0}).as_object().unwrap().clone());
+        let with_defaults = gcode(&run(&mut rect40(), "sketch", p).unwrap());
+        assert_eq!(plain, with_defaults);
+    }
+}
+
+#[test]
+fn hostile_option_values_are_refused_with_their_field_name() {
+    let field = |extra: Value| {
+        let mut p = json!({"sketch": "S", "depth": 5, "tool_diameter": 6});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut rect40(), "sketch", p).unwrap_err().field
+    };
+    assert_eq!(field(json!({"ramp_angle": 46})), "ramp_angle");
+    assert_eq!(field(json!({"ramp_angle": -1})), "ramp_angle");
+    assert_eq!(field(json!({"stock_to_leave": -0.5})), "stock_to_leave");
+    assert_eq!(field(json!({"lead_radius": -3})), "lead_radius");
+    assert_eq!(field(json!({"tabs": 33})), "tabs");
+    assert_eq!(field(json!({"tabs": 4, "tab_height": 6})), "tab_height");
+    assert_eq!(field(json!({"tabs": 4, "tab_width": 0})), "tab_width");
+    assert_eq!(field(json!({"kind": "pocket", "tabs": 2})), "tabs");
+    assert_eq!(field(json!({"kind": "pocket", "lead_radius": 3})), "lead_radius");
+    // Stock that leaves the tool no room names `stock_to_leave`, not the toolpath.
+    let e =
+        run(&mut rect40(), "sketch", json!({"sketch": "S", "depth": 3, "tool_diameter": 6, "side": "inside", "stock_to_leave": 100})).unwrap_err();
+    assert_eq!(e.field, "stock_to_leave");
+    assert!(e.reason.contains("Aufmaß"), "{e:?}");
+}
