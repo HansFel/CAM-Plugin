@@ -31,9 +31,15 @@ impl Host for Fake {
                 self.next_id += 1;
                 let id = self.next_id;
                 self.timeline.push(json!({"id": id, "name": args["name"], "type": "Sketch"}));
-                Ok(json!({"feature": id, "name": args["name"], "bodies": []}))
+                Ok(json!({"sketch": id, "name": args["name"], "projected": null, "attachment": null}))
             }
-            "timeline.delete" | "sketch.options" | "sketch.line3d" | "sketch.arc3d" | "sketch.finish" => Ok(json!({})),
+            "timeline.delete" => {
+                if let Some(feature) = args["feature"].as_u64() {
+                    self.timeline.retain(|row| row["id"].as_u64() != Some(feature));
+                }
+                Ok(json!({}))
+            }
+            "sketch.options" | "sketch.line3d" | "sketch.arc3d" | "sketch.finish" => Ok(json!({})),
             other => Err(EntryError::host(other, "not recorded")),
         }
     }
@@ -74,6 +80,21 @@ fn host_with(operations: Value) -> Fake {
     host
 }
 
+impl Fake {
+    /// The timeline the design has before the call; the next sketch gets its highest id + 1.
+    fn with_timeline(mut self, rows: Value) -> Fake {
+        self.timeline = rows.as_array().cloned().unwrap_or_default();
+        self.next_id = self.timeline.iter().filter_map(|row| row["id"].as_u64()).max().unwrap_or(0);
+        self
+    }
+
+    /// FCam's data in the design document (`jobs`, `previews`) as it was before the call.
+    fn with_document(mut self, document: Value) -> Fake {
+        self.storage.document = document;
+        self
+    }
+}
+
 fn preview_call(host: &mut Fake, params: Value) -> Result<Value, EntryError> {
     let input: PreviewInput = serde_json::from_value(params).unwrap();
     preview(host, input)
@@ -101,6 +122,10 @@ fn a_rect_contour_is_drawn_at_the_zero_in_model_coordinates() {
     let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
     assert_eq!(out["sketch"], "FCam Platte");
     assert_eq!(out["operations"], 1);
+    // The id the host gave back is recorded in FCam's own key of the design document.
+    assert_eq!(out["id"], json!(1));
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(1));
+    assert!(out.get("replaced").is_none() && out.get("kept").is_none(), "nothing to replace or keep: {out}");
     assert!(out["chains"].as_u64().unwrap() >= 1);
     assert!(out["points"].as_u64().unwrap() > 4);
     assert!(host.calls.iter().any(|(c, a)| c == "sketch.create" && a["name"] == "FCam Platte" && a["plane"] == "XY" && a["project_edges"] == false));
@@ -145,7 +170,7 @@ fn arcs_are_drawn_as_polylines_within_001_mm() {
 fn a_second_call_deletes_the_first_sketch_first() {
     let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)]));
     let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
-    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
     let deletes: Vec<&Value> = host.calls.iter().filter(|(c, _)| c == "timeline.delete").map(|(_, a)| a).collect();
     assert_eq!(deletes.len(), 1, "one older sketch deleted: {:?}", host.calls);
     assert_eq!(deletes[0]["feature"], json!(1), "the first preview sketch's id");
@@ -153,6 +178,77 @@ fn a_second_call_deletes_the_first_sketch_first() {
     let delete_at = host.calls.iter().position(|(c, _)| c == "timeline.delete").unwrap();
     assert_eq!(create_at.len(), 2);
     assert!(delete_at > create_at[0] && delete_at < create_at[1], "delete between the two creates");
+    // The record names the second sketch now, and the reply says the first one was replaced.
+    assert_eq!(out["id"], json!(2));
+    assert_eq!(out["replaced"], json!(true));
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(2));
+}
+
+#[test]
+fn a_sketch_fcam_did_not_create_survives_every_preview() {
+    // A sketch the user made and named like a preview, without a record: FCam must never delete it.
+    let mut host =
+        host_with(json!([rect_op("Rectangle contour", false, 2.5)])).with_timeline(json!([{"id": 7, "name": "FCam Platte", "type": "Sketch"}]));
+    let first = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    assert_eq!(first["id"], json!(8), "the new sketch is the next id");
+    assert_eq!(first["kept"], json!([7]), "the user's sketch is named as kept");
+    assert!(first["note"].as_str().unwrap_or_default().contains("von Hand löschen"), "{first}");
+    assert!(host.calls.iter().all(|(c, a)| c != "timeline.delete" || a["feature"] != json!(7)));
+    // The second call deletes exactly the first preview (8), not the user's sketch (7).
+    let second = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let deletes: Vec<u64> = host.calls.iter().filter(|(c, _)| c == "timeline.delete").filter_map(|(_, a)| a["feature"].as_u64()).collect();
+    assert_eq!(deletes, vec![8], "only the recorded preview went");
+    assert_eq!(second["kept"], json!([7]));
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(9));
+    assert_eq!(host.timeline.len(), 2, "the user's sketch and the new preview: {:?}", host.timeline);
+}
+
+#[test]
+fn a_record_of_a_sketch_that_is_gone_is_dropped_without_an_error() {
+    // The design still records id 99, but the timeline no longer has it (deleted by hand).
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)])).with_document(json!({"previews": {"FCam Platte": 99}}));
+    let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    assert!(host.calls.iter().all(|(c, _)| c != "timeline.delete"), "nothing to delete: {:?}", host.calls);
+    assert_eq!(out["id"], json!(1));
+    assert_eq!(out.get("replaced"), None);
+    // The stale id is gone from the record; the new preview is in it instead.
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(1));
+}
+
+#[test]
+fn a_recorded_sketch_is_replaced_even_after_it_was_renamed() {
+    // The record is the proof of ownership, so a preview sketch the user renamed is still FCam's
+    // and the next call replaces it; nothing is matched by name.
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)]))
+        .with_timeline(json!([{"id": 7, "name": "Meine Vorschau", "type": "Sketch"}]))
+        .with_document(json!({"previews": {"FCam Platte": 7}}));
+    let out = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let deletes: Vec<u64> = host.calls.iter().filter(|(c, _)| c == "timeline.delete").filter_map(|(_, a)| a["feature"].as_u64()).collect();
+    assert_eq!(deletes, vec![7], "deleted by recorded id, not by name");
+    assert_eq!(out["replaced"], json!(true));
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(8));
+}
+
+#[test]
+fn the_job_data_is_unchanged_after_a_preview() {
+    let jobs = json!({"Andere": {"format": "fcam-job", "version": 3, "keep": true}});
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 2.5)])).with_document(json!({"jobs": jobs.clone()}));
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    assert_eq!(host.storage.document["jobs"], jobs, "the preview patches only its own key");
+    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(2));
+    assert_eq!(host.storage.writes, 2, "one record per successful preview");
+}
+
+#[test]
+fn a_refused_preview_leaves_the_record_as_it_was() {
+    let document = json!({"previews": {"FCam Platte": 1, "FCam Andere": 2}});
+    let mut host = host_with(json!([rect_op("Rectangle contour", false, 0.01)])).with_document(document.clone());
+    let e = preview_call(&mut host, json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.field, "number");
+    assert_eq!(host.storage.document, document, "a refused call changes nothing");
+    assert_eq!(host.storage.writes, 0);
+    assert!(host.calls.is_empty(), "no host command ran: {:?}", host.calls);
 }
 
 #[test]
