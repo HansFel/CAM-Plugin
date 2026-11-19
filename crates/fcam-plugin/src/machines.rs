@@ -1,0 +1,532 @@
+//! The machine list: a personal, persistent list of the machines FCam posts for.
+//!
+//! The list is one pretty-JSON file in the granted `cam` folder
+//! ([`MACHINES_FILE`]), like the tool library. Each machine carries its travel, spindle range,
+//! fastest feed, power, post, the plasma torch data and the folder its programs go to. A missing
+//! file is an empty list, so the first `machine` call creates it.
+//!
+//! A program is checked against its machine before it is written ([`check_program`]): the spindle
+//! speed and every feed through [`Machine::overload`], and how far an operation reaches through
+//! [`fcam_core::reach`]. Refusals name the operation, what it asks for and the machine's limit.
+
+use fcam_core::{MAX_MACHINE_NAME, Machine, MachineKind, Move, Overload, Post, Program, ToolKind, reach};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::{EntryError, Host, refuse};
+use crate::job::{CAM_GRANT, READ_FILE};
+
+/// The list in the granted `cam` folder.
+pub(crate) const MACHINES_FILE: &str = "maschinen.fcam-machines.json";
+/// Most machines one list holds.
+pub(crate) const MAX_MACHINES: usize = 100;
+
+const FORMAT: &str = "fcam-machines";
+/// 1: one row per machine, the machine as `fcam_core::Machine`.
+const VERSION: u32 = 1;
+/// The host writes at most 1 MiB per call.
+const MAX_BYTES: usize = 1024 * 1024;
+/// Longest program folder name.
+const MAX_FOLDER: usize = 64;
+/// Longest program ending.
+const MAX_ENDING: usize = 16;
+/// Largest travel, speed or feed (mm, 1/min, mm/min); `Machine::validate`'s own limit.
+const MAX_MM: f64 = 1.0e6;
+
+/// The fields the `machine` entry takes, for `flat_input`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const MACHINE_KEYS: &[&str] = &[
+    "name",
+    "kind",
+    "x_min",
+    "x_max",
+    "y_min",
+    "y_max",
+    "z_min",
+    "z_max",
+    "spindle_min",
+    "spindle_max",
+    "max_feed",
+    "power",
+    "post",
+    "folder",
+    "program_ending",
+    "kerf",
+    "torch_feed",
+    "pierce_height",
+    "cut_height",
+    "pierce_delay",
+    "remove",
+];
+
+/// One row of the list: the machine and where its programs go.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MachineEntry {
+    pub(crate) machine: Machine,
+    /// The sub-folder of `cam/programme/` its programs are written to; default: its name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) folder: Option<String>,
+    /// The ending its programs get; default: the post's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) program_ending: Option<String>,
+}
+
+/// The machine list as it is saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MachineList {
+    pub(crate) format: String,
+    pub(crate) version: u32,
+    pub(crate) machines: Vec<MachineEntry>,
+}
+
+/// `machine` ("Maschine"): define, change or remove one machine of the list.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MachineInput {
+    name: String,
+    /// `mill` or `plasma`; by default a mill.
+    #[serde(default)]
+    kind: MachineKind,
+    x_min: Option<f64>,
+    x_max: Option<f64>,
+    y_min: Option<f64>,
+    y_max: Option<f64>,
+    z_min: Option<f64>,
+    z_max: Option<f64>,
+    spindle_min: Option<f64>,
+    spindle_max: Option<f64>,
+    /// The fastest feed the axes move at (mm/min).
+    max_feed: Option<f64>,
+    /// The spindle motor's rated power (kW); empty: unknown.
+    power: Option<f64>,
+    /// A built-in post; empty: `plasma` for a plasma table, else `linuxcnc`.
+    post: Option<String>,
+    /// The sub-folder of `cam/programme/` its programs go to; empty: its name.
+    folder: Option<String>,
+    /// The ending its programs get; empty: the post's.
+    program_ending: Option<String>,
+    /// Plasma only: the kerf width (mm).
+    kerf: Option<f64>,
+    /// Plasma only: the cutting feed (mm/min).
+    torch_feed: Option<f64>,
+    /// Plasma only: the pierce height over the sheet (mm).
+    pierce_height: Option<f64>,
+    /// Plasma only: the cut height over the sheet (mm).
+    cut_height: Option<f64>,
+    /// Plasma only: the wait at the pierce height (s).
+    pierce_delay: Option<f64>,
+    #[serde(default)]
+    remove: bool,
+}
+
+/// The list; a missing file is an empty list, not an error.
+pub(crate) fn load(host: &mut dyn Host) -> Result<MachineList, EntryError> {
+    let bytes = match host.read_file(CAM_GRANT, MACHINES_FILE) {
+        Ok(bytes) => bytes,
+        // SolidCraft answers a read of a missing file with "no such file" on `path`; only that
+        // answer means "no list yet". Any other read error stays an error.
+        Err(e) if is_missing(&e) => return Ok(MachineList { format: FORMAT.into(), version: VERSION, machines: Vec::new() }),
+        Err(e) => return Err(e),
+    };
+    parse(&bytes)
+}
+
+/// Writes the list as pretty JSON with LF; a list that does not pass [`check`] is not written.
+pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryError> {
+    check(list)?;
+    let mut text =
+        serde_json::to_string_pretty(list).map_err(|e| refuse("machine", format!("die Maschinenliste lässt sich nicht schreiben: {e}")))?;
+    text.push('\n');
+    if text.len() > MAX_BYTES {
+        return Err(refuse("machine", "die Maschinenliste wäre größer als 1 MiB"));
+    }
+    host.write_file(CAM_GRANT, MACHINES_FILE, text.as_bytes())
+}
+
+/// `machine`: define, change or remove one machine and reply with the list in short.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value, EntryError> {
+    let mut list = load(host)?;
+    let name = checked_name(&input.name)?;
+    if input.remove {
+        let before = list.machines.len();
+        list.machines.retain(|entry| entry.machine.name != name);
+        if list.machines.len() == before {
+            return Err(refuse("name", format!("die Maschinenliste hat keine Maschine `{name}`")));
+        }
+    } else {
+        let entry = build(&input, name)?;
+        let existing = list.machines.iter().position(|e| e.machine.name == entry.machine.name);
+        if existing.is_none() && list.machines.len() >= MAX_MACHINES {
+            return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
+        }
+        match existing {
+            Some(i) => list.machines[i] = entry,
+            None => list.machines.push(entry),
+        }
+        list.machines.sort_by(|a, b| a.machine.name.cmp(&b.machine.name));
+    }
+    save(host, &list)?;
+    Ok(summary(&list))
+}
+
+/// The checked folder a machine's programs are written to: its own, else its name.
+pub(crate) fn program_folder(entry: &MachineEntry) -> Result<String, EntryError> {
+    match &entry.folder {
+        Some(folder) => checked_folder(folder, "folder", "der Programmordner"),
+        None => checked_folder(&entry.machine.name, "name", "der Name der Maschine (der Programmordner)"),
+    }
+}
+
+/// Checks a setup's `program` against its machine before the program is written: the kind fits,
+/// the spindle speed and every feed are within the machine's, and each operation stays inside
+/// the travel. The refusals name the operation (number and name), the value wanted and the limit.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn check_program(entry: &MachineEntry, program: &Program) -> Result<(), EntryError> {
+    let machine = &entry.machine;
+    machine.validate().map_err(|e| refuse("machine", format!("die Maschine `{}` ist so nicht gültig: {e}", machine.name)))?;
+    for (i, operation) in program.operations.iter().enumerate() {
+        let number = i + 1;
+        let torch = operation.tool.kind == ToolKind::Plasma;
+        if torch && machine.kind != MachineKind::Plasma {
+            return Err(refuse(
+                "machine",
+                format!(
+                    "Maschine `{}` ist `{}`; Bearbeitung {number} ({}) schneidet mit einem Plasmabrenner",
+                    machine.name,
+                    machine.kind.key(),
+                    operation.name
+                ),
+            ));
+        }
+        if !torch && machine.kind == MachineKind::Plasma {
+            return Err(refuse(
+                "machine",
+                format!(
+                    "Maschine `{}` ist `plasma`; Bearbeitung {number} ({}) fräst mit einem Werkzeug statt zu schneiden",
+                    machine.name, operation.name
+                ),
+            ));
+        }
+        let fastest = operation.path.moves.iter().filter_map(Move::feed).fold(0.0, f64::max);
+        if let Some(overload) = machine.overload(operation.spindle_rpm, fastest, None).into_iter().next() {
+            let (field, what) = match overload {
+                Overload::SpindleFast { wanted, max } => {
+                    ("spindle_rpm", format!("will {wanted:.0} 1/min; die Maschine dreht höchstens {max:.0} 1/min"))
+                }
+                Overload::SpindleSlow { wanted, min } => {
+                    ("spindle_rpm", format!("will {wanted:.0} 1/min; die Maschine dreht mindestens {min:.0} 1/min"))
+                }
+                Overload::Feed { wanted, max } => ("feed", format!("fährt {wanted:.0} mm/min; die Maschine fährt höchstens {max:.0} mm/min")),
+                Overload::Power { needed, have } => ("power", format!("braucht {needed:.2} kW; die Maschine hat {have:.2} kW")),
+            };
+            return Err(refuse(field, format!("Maschine `{}`: Bearbeitung {number} ({}) {what}", machine.name, operation.name)));
+        }
+        let Some((low, high)) = reach(&operation.path) else { continue };
+        for ((axis, [lo, hi]), (a, b)) in [("X", machine.x), ("Y", machine.y), ("Z", machine.z)].into_iter().zip(low.into_iter().zip(high)) {
+            let span = b - a;
+            if span > hi - lo + 1e-6 {
+                return Err(refuse(
+                    "machine",
+                    format!(
+                        "Maschine `{}`: Bearbeitung {number} ({}) spannt {span:.3} mm entlang {axis}; sie fährt {:.3} mm",
+                        machine.name,
+                        operation.name,
+                        hi - lo
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a read error is the host's "no such file" for `path`, the only answer that means an
+/// empty list (SolidCraft: `InvalidInput` on `path`, "no such file").
+fn is_missing(error: &EntryError) -> bool {
+    error.command.as_deref() == Some(READ_FILE) && error.reason.to_ascii_lowercase().contains("no such file")
+}
+
+/// The list as one short row per machine, for the entry's reply.
+fn summary(list: &MachineList) -> Value {
+    let rows: Vec<Value> = list
+        .machines
+        .iter()
+        .map(|entry| {
+            json!({
+                "name": &entry.machine.name,
+                "kind": entry.machine.kind.key(),
+                "post": &entry.machine.post,
+                "folder": program_folder(entry).unwrap_or_default(),
+            })
+        })
+        .collect();
+    json!({"file": MACHINES_FILE, "format": list.format, "version": list.version, "count": rows.len(), "machines": rows})
+}
+
+/// One machine from the entry's fields: the machine's own defaults for what the call leaves empty.
+fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError> {
+    let kind = input.kind;
+    let mut machine = match kind {
+        MachineKind::Plasma => Machine::plasma(name.clone()),
+        _ => Machine::new(name.clone()),
+    };
+    machine.kind = kind;
+    machine.x = checked_axis(input.x_min, input.x_max, "x", "X", machine.x)?;
+    machine.y = checked_axis(input.y_min, input.y_max, "y", "Y", machine.y)?;
+    machine.z = checked_axis(input.z_min, input.z_max, "z", "Z", machine.z)?;
+    machine.spindle_min = input.spindle_min.unwrap_or(machine.spindle_min);
+    machine.spindle_max = input.spindle_max.unwrap_or(machine.spindle_max);
+    machine.max_feed = input.max_feed.unwrap_or(machine.max_feed);
+    machine.spindle_power = input.power.or(machine.spindle_power);
+    machine.post = Some(checked_post(input.post.as_deref(), kind)?);
+    machine.torch = match kind {
+        MachineKind::Plasma => {
+            let mut torch = machine.torch.unwrap_or_default();
+            if let Some(v) = input.kerf {
+                torch.kerf = v;
+            }
+            if let Some(v) = input.torch_feed {
+                torch.feed = v;
+            }
+            if let Some(v) = input.pierce_height {
+                torch.pierce_height = v;
+            }
+            if let Some(v) = input.cut_height {
+                torch.cut_height = v;
+            }
+            if let Some(v) = input.pierce_delay {
+                torch.pierce_delay = v;
+            }
+            Some(torch)
+        }
+        _ => {
+            let given = [
+                ("kerf", input.kerf),
+                ("torch_feed", input.torch_feed),
+                ("pierce_height", input.pierce_height),
+                ("cut_height", input.cut_height),
+                ("pierce_delay", input.pierce_delay),
+            ];
+            if let Some((field, _)) = given.into_iter().find(|(_, v)| v.is_some()) {
+                return Err(refuse(field, format!("Brennerdaten gehören zu einem Plasma-Tisch; diese Maschine ist `{}`", kind.key())));
+            }
+            None
+        }
+    };
+    check_limits(&machine)?;
+    check_torch(&machine)?;
+    machine.validate().map_err(|e| refuse("name", format!("die Maschine ist so nicht gültig: {e}")))?;
+    let folder = match input.folder.as_deref() {
+        Some(folder) if !folder.trim().is_empty() => Some(checked_folder(folder, "folder", "der Programmordner")?),
+        _ => None,
+    };
+    let program_ending = match input.program_ending.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        Some(ending) => Some(checked_ending(ending)?),
+        None => None,
+    };
+    let entry = MachineEntry { machine, folder, program_ending };
+    // The folder a program is written to is checked now, not only when it is written.
+    program_folder(&entry)?;
+    Ok(entry)
+}
+
+/// The whole list as it is read and before it is written.
+fn check(list: &MachineList) -> Result<(), EntryError> {
+    if list.format != FORMAT {
+        return Err(refuse("machine", format!("`{MACHINES_FILE}` ist keine FCam-Maschinenliste")));
+    }
+    if list.version > VERSION {
+        return Err(refuse("machine", format!("`{MACHINES_FILE}` ist von einem neueren FCam (Version {})", list.version)));
+    }
+    if list.machines.len() > MAX_MACHINES {
+        return Err(refuse("machine", format!("`{MACHINES_FILE}` hält höchstens {MAX_MACHINES} Maschinen")));
+    }
+    let mut names: Vec<String> = Vec::with_capacity(list.machines.len());
+    for entry in &list.machines {
+        let name = checked_name(&entry.machine.name)?;
+        if names.iter().any(|seen| seen.eq_ignore_ascii_case(&name)) {
+            return Err(refuse("name", format!("`{name}` steht zweimal in der Maschinenliste")));
+        }
+        names.push(name);
+        if entry.machine.post.is_none() {
+            return Err(refuse("post", format!("Maschine `{}` hat keinen Post", entry.machine.name)));
+        }
+        check_limits(&entry.machine)?;
+        check_torch(&entry.machine)?;
+        entry.machine.validate().map_err(|e| refuse("name", format!("die Maschine `{}` ist so nicht gültig: {e}", entry.machine.name)))?;
+        if let Some(expected) = &entry.machine.post {
+            let post = checked_post(Some(expected.as_str()), entry.machine.kind)?;
+            if post != *expected {
+                return Err(refuse("post", format!("`{expected}` heißt `{post}`; schreibe `{post}`")));
+            }
+        }
+        program_folder(entry)?;
+        if let Some(ending) = &entry.program_ending {
+            checked_ending(ending)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads the file's bytes; anything but our format, a newer version or a sound list is refused.
+fn parse(bytes: &[u8]) -> Result<MachineList, EntryError> {
+    if bytes.len() > MAX_BYTES {
+        return Err(refuse("machine", format!("`{MACHINES_FILE}` ist größer als 1 MiB")));
+    }
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| refuse("machine", format!("`{MACHINES_FILE}` ist kein JSON: {e}")))?;
+    if value.get("format").and_then(Value::as_str) != Some(FORMAT) {
+        return Err(refuse("machine", format!("`{MACHINES_FILE}` ist keine FCam-Maschinenliste")));
+    }
+    match value.get("version").and_then(Value::as_u64) {
+        Some(v) if v > u64::from(VERSION) => {
+            return Err(refuse("machine", format!("`{MACHINES_FILE}` ist von einem neueren FCam (Version {v})")));
+        }
+        Some(_) => {}
+        None => return Err(refuse("machine", format!("`{MACHINES_FILE}` hat keine Version"))),
+    }
+    let list: MachineList = serde_json::from_value(value).map_err(|e| refuse("machine", format!("`{MACHINES_FILE}` ist beschädigt: {e}")))?;
+    check(&list)?;
+    Ok(list)
+}
+
+/// A machine name: one line, 1 to [`MAX_MACHINE_NAME`] bytes, no surrounding spaces.
+fn checked_name(name: &str) -> Result<String, EntryError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || name.len() > MAX_MACHINE_NAME || name.chars().any(char::is_control) {
+        return Err(refuse(
+            "name",
+            format!("der Name muss 1 bis {MAX_MACHINE_NAME} Zeichen lang sein, ohne Leerzeichen am Rand und ohne Steuerzeichen"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// One axis' travel: finite, within 1e6 mm, its highest end above its lowest.
+fn checked_axis(min: Option<f64>, max: Option<f64>, key: &str, label: &str, default: [f64; 2]) -> Result<[f64; 2], EntryError> {
+    let lo = min.unwrap_or(default[0]);
+    let hi = max.unwrap_or(default[1]);
+    if !(lo.is_finite() && lo.abs() <= MAX_MM) {
+        return Err(refuse(&format!("{key}_min"), format!("das tiefste Ende der {label}-Reise muss eine endliche Zahl bis 1 000 000 mm sein")));
+    }
+    if !(hi.is_finite() && hi.abs() <= MAX_MM) {
+        return Err(refuse(&format!("{key}_max"), format!("das höchste Ende der {label}-Reise muss eine endliche Zahl bis 1 000 000 mm sein")));
+    }
+    if !(hi > lo) {
+        return Err(refuse(&format!("{key}_max"), format!("das höchste Ende der {label}-Reise muss über dem tiefsten liegen")));
+    }
+    Ok([lo, hi])
+}
+
+/// The machine's speeds, feed and power as a machine can have them.
+fn check_limits(machine: &Machine) -> Result<(), EntryError> {
+    for (key, label, [lo, hi]) in [("x", "X", machine.x), ("y", "Y", machine.y), ("z", "Z", machine.z)] {
+        checked_axis(Some(lo), Some(hi), key, label, [lo, hi])?;
+    }
+    if !(machine.spindle_min.is_finite() && machine.spindle_min >= 0.0 && machine.spindle_min <= MAX_MM) {
+        return Err(refuse("spindle_min", "die langsamste Drehzahl muss zwischen 0 und 1 000 000 1/min liegen"));
+    }
+    if !(machine.spindle_max.is_finite() && machine.spindle_max > 0.0 && machine.spindle_max <= MAX_MM) {
+        return Err(refuse("spindle_max", "die schnellste Drehzahl muss über 0 und höchstens 1 000 000 1/min liegen"));
+    }
+    if machine.spindle_max < machine.spindle_min {
+        return Err(refuse("spindle_max", "die schnellste Drehzahl darf nicht unter der langsamsten liegen"));
+    }
+    if !(machine.max_feed.is_finite() && machine.max_feed > 0.0 && machine.max_feed <= MAX_MM) {
+        return Err(refuse("max_feed", "der schnellste Vorschub muss über 0 und höchstens 1 000 000 mm/min liegen"));
+    }
+    if let Some(power) = machine.spindle_power
+        && !(power.is_finite() && power > 0.0 && power <= 1000.0)
+    {
+        return Err(refuse("power", "die Leistung muss über 0 und höchstens 1000 kW liegen"));
+    }
+    Ok(())
+}
+
+/// The torch data: only a plasma table has them, and a plasma table has all of them.
+fn check_torch(machine: &Machine) -> Result<(), EntryError> {
+    match (&machine.torch, machine.kind) {
+        (None, MachineKind::Plasma) => {
+            Err(refuse("kerf", "ein Plasma-Tisch braucht seine Brennerdaten (Fugenbreite, Schneidvorschub, Einstech- und Schnitthöhe, Einstechzeit)"))
+        }
+        (Some(_), kind) if kind != MachineKind::Plasma => {
+            Err(refuse("kind", format!("Brennerdaten gehören zu einem Plasma-Tisch; diese Maschine ist `{}`", kind.key())))
+        }
+        (Some(torch), _) => {
+            if !(torch.kerf.is_finite() && torch.kerf > 0.0 && torch.kerf <= 50.0) {
+                return Err(refuse("kerf", "die Fugenbreite muss über 0 und höchstens 50 mm sein"));
+            }
+            if !(torch.feed.is_finite() && torch.feed > 0.0 && torch.feed <= MAX_MM) {
+                return Err(refuse("torch_feed", "der Schneidvorschub muss über 0 und höchstens 1 000 000 mm/min liegen"));
+            }
+            if !(torch.cut_height.is_finite() && torch.cut_height > 0.0 && torch.cut_height <= 100.0) {
+                return Err(refuse("cut_height", "die Schnitthöhe muss über 0 und höchstens 100 mm über dem Blech liegen"));
+            }
+            if !(torch.pierce_height.is_finite() && torch.pierce_height >= torch.cut_height && torch.pierce_height <= 100.0) {
+                return Err(refuse("pierce_height", "die Einstechhöhe muss mindestens die Schnitthöhe und höchstens 100 mm sein"));
+            }
+            if !(torch.pierce_delay.is_finite() && (0.0..=60.0).contains(&torch.pierce_delay)) {
+                return Err(refuse("pierce_delay", "die Einstechzeit liegt zwischen 0 und 60 Sekunden"));
+            }
+            Ok(())
+        }
+        (None, _) => Ok(()),
+    }
+}
+
+/// A built-in post of the machine's kind; the name is the post's own spelling.
+fn checked_post(name: Option<&str>, kind: MachineKind) -> Result<String, EntryError> {
+    let name = name.map(str::trim).filter(|n| !n.is_empty()).map(str::to_owned).unwrap_or_else(|| default_post(kind));
+    let Some(post) = Post::builtin(&name) else {
+        return Err(refuse("post", format!("es gibt keinen Post `{name}`; es gibt {}", Post::BUILTIN.join(", "))));
+    };
+    if post.machine != kind {
+        return Err(refuse(
+            "post",
+            format!("der Post `{}` ist für die Maschinenart `{}`; diese Maschine ist `{}`", post.name, post.machine.key(), kind.key()),
+        ));
+    }
+    Ok(post.name)
+}
+
+fn default_post(kind: MachineKind) -> String {
+    match kind {
+        MachineKind::Plasma => "plasma".into(),
+        _ => "linuxcnc".into(),
+    }
+}
+
+/// A program folder: one plain name, no folder separator and no `..`, not a Windows device name.
+fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryError> {
+    let name = value.trim();
+    let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+'));
+    if name.is_empty() || name != value || name.chars().count() > MAX_FOLDER || !plain {
+        return Err(refuse(
+            field,
+            format!(
+                "{what} muss ein einfacher Name aus höchstens {MAX_FOLDER} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein, ohne Ordner und ohne `..`"
+            ),
+        ));
+    }
+    if crate::DEVICE_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
+        return Err(refuse(field, format!("`{name}` ist unter Windows ein Gerätename; wähle einen anderen {what}")));
+    }
+    Ok(name.to_owned())
+}
+
+/// A program ending: letters and digits, no dot.
+fn checked_ending(value: &str) -> Result<String, EntryError> {
+    let ending = value.trim();
+    if ending.is_empty() || ending != value || ending.chars().count() > MAX_ENDING || !ending.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(refuse(
+            "program_ending",
+            format!("die Endung muss 1 bis {MAX_ENDING} Buchstaben oder Ziffern haben, ohne Punkt und ohne Leerzeichen am Rand"),
+        ));
+    }
+    Ok(ending.to_owned())
+}
+
+#[cfg(test)]
+mod tests;
