@@ -22,7 +22,6 @@ use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
 use super::turn::{Orientation, Turned};
-use super::zero;
 use super::{EntryError, Host, entry_keys, plan_entry, refuse};
 
 /// Most points one call draws, over all operations.
@@ -84,7 +83,9 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
     };
 
     // Plan every chosen operation against the current model, as the job's post does.
-    let zero = zero::current(host, &setup.zero)?;
+    // The zero as the post finds it, a zero on the stock box included.
+    let index = job.setups.iter().position(|s| std::ptr::eq(s, setup)).unwrap_or(0);
+    let zero = job::setup_zero(host, &job, index)?;
     let mut chains: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut points = 0usize;
     for (number, op) in &chosen {

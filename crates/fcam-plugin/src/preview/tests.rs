@@ -17,6 +17,8 @@ struct Fake {
     calls: Vec<(String, Value)>,
     timeline: Vec<Value>,
     next_id: u64,
+    /// The bodies `document.inspect` lists, with their boxes.
+    bodies: Value,
 }
 
 impl Host for Fake {
@@ -26,7 +28,7 @@ impl Host for Fake {
         }
         self.calls.push((command.to_owned(), args.clone()));
         match command {
-            "document.inspect" => Ok(json!({"name": "T", "bodies": [], "timeline": self.timeline})),
+            "document.inspect" => Ok(json!({"name": "T", "bodies": self.bodies, "timeline": self.timeline})),
             "sketch.create" => {
                 self.next_id += 1;
                 let id = self.next_id;
@@ -75,7 +77,8 @@ fn rect_op(name: &str, skip: bool, stepdown: f64) -> Value {
 }
 
 fn host_with(operations: Value) -> Fake {
-    let mut host = Fake { storage: Storage::default(), files: BTreeMap::new(), calls: Vec::new(), timeline: Vec::new(), next_id: 0 };
+    let mut host =
+        Fake { storage: Storage::default(), files: BTreeMap::new(), calls: Vec::new(), timeline: Vec::new(), next_id: 0, bodies: json!([]) };
     host.files.insert(("cam".to_owned(), "Platte.fcam.json".to_owned()), job_bytes(operations));
     host
 }
@@ -287,4 +290,23 @@ fn a_turned_setup_draws_its_path_back_in_model_coordinates() {
     assert_eq!(super::world(Vec3 { x: 0.0, y: 0.0, z: -100.0 }, zero, Orientation::PlusX), [-50.0, 0.0, 20.0]);
     assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusX), [50.0, 3.0, 24.0]);
     assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusZ), [53.0, 4.0, 20.0]);
+}
+
+#[test]
+fn a_zero_on_the_stock_box_is_drawn_where_the_post_puts_it() {
+    // One body 0..60 × 0..40 × 0..10, stock 5 mm round it: the zero sits on the stock's top
+    // corner (-5, -5, 15), so the contour's work x -3..43 is model x -8..38.
+    let job = json!({"format": "fcam-job", "version": 4, "name": "Platte", "current": "Aufspannung 1",
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "setups": [{"name": "Aufspannung 1", "post": "linuxcnc", "coolant": false,
+            "zero": {"mode": "stock_box", "at": [0.0, 0.0, 0.0], "box": {"x": "min", "y": "min", "z": "max"}, "follows": true},
+            "stock": {"kind": "model_box", "margin": 5.0},
+            "operations": [rect_op("Rectangle contour", false, 5.0)]}]});
+    let mut host = host_with(json!([])).with_document(json!({"jobs": {"Platte": job}}));
+    host.bodies = json!([{"name": "Body1", "bbox": {"min": [0.0, 0.0, 0.0], "max": [60.0, 40.0, 10.0]}}]);
+    preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let pts = line3d_points(&host);
+    let min_x = pts.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_x + 8.0).abs() < 1e-9 && (max_y - 28.0).abs() < 1e-9, "{min_x} {max_y}");
 }

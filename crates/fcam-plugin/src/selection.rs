@@ -510,7 +510,7 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
     };
     if wants_body {
         let name = body(&items)?
-            .ok_or_else(|| refuse("body", "Körper eintragen (z. B. Body1) oder vorher eine Fläche, Kante oder den Körper im Modell auswählen"))?;
+            .ok_or_else(|| refuse("body", "den Körper, eine Fläche oder eine Kante im Modell auswählen (in Skripten: `body`, z. B. Body1)"))?;
         fields.insert("body".into(), Value::String(name));
     }
     if wants_at && let Some(at) = positions(&items)? {

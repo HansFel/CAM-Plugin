@@ -23,6 +23,7 @@ mod stock;
 #[cfg(test)]
 mod testhost;
 mod turn;
+mod view;
 mod zero;
 
 use fcam_core::{
@@ -362,7 +363,15 @@ fn sketch_route(params: Value) -> (Value, bool) {
 fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, EntryError> {
     Ok(match entry {
         "about" => about(),
-        "setup" => job::setup(host, input(params)?)?,
+        "setup" => {
+            let mut params = params;
+            let turn = view::wanted(&mut params)?;
+            let mut reply = job::setup(host, input(params)?)?;
+            if let Some(o) = turn {
+                view::look(host, o, &mut reply);
+            }
+            reply
+        }
         "tool" => job::tool(host, input(params)?)?,
         "machine" => machines::machine(host, flat_input(params, machines::MACHINE_KEYS)?)?,
         "job" => job::job(host, input(params)?)?,

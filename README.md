@@ -54,6 +54,10 @@ and again before each program, naming the axis and the millimetres missing. A wo
 on the stock's box (`stock_box`) and follow it. Job version 4 stores the stock; a job without one
 reads as the box round the model.
 
+A new job or a setup whose orientation is set turns the view to look from where the tool comes
+(`+z`: from above, `-z`: from below, `+x`: from the right, and so on); `turn_view: false` leaves
+the view as it is. The view is display only and never an undo step.
+
 The `tool` entry also keeps a personal tool library in the `cam` folder
 (`werkzeuge.fcam-tools.json`, `ziel: library`), and copies a tool from it into a job (`take`).
 
