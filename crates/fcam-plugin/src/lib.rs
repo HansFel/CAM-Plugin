@@ -22,6 +22,7 @@ mod slot;
 mod stock;
 #[cfg(test)]
 mod testhost;
+mod toolpick;
 mod turn;
 mod view;
 mod zero;
@@ -253,17 +254,22 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
 /// with `add`, appends it to that setup.
 fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value) -> Result<Value, EntryError> {
     let mut job = job::load(host, name)?;
-    let Value::Object(recorded) = params else {
+    let Value::Object(mut recorded) = params else {
         return Err(refuse("params", "the fields must be a JSON object"));
     };
     let s = job.setup_index(None)?;
-    let mut fields = recorded.clone();
     let zero = job::setup_zero(host, &job, s)?;
+    // A tool the job lacks comes from the library; a hole entry without one chooses it.
+    let picked = toolpick::tool_for(host, &mut job, s, zero, entry, &mut recorded)?;
+    let mut fields = recorded.clone();
     job::fill(&job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
     let mut result = post_planned(planned)?;
+    if let Some(picked) = picked {
+        result["tool"] = picked;
+    }
     if add {
         job.setups[s].operations.push(job::OperationRecord { name: op_name, entry: entry.into(), skip: false, params: recorded });
         job::save(host, &job)?;
@@ -1353,6 +1359,15 @@ mod tests {
                     ("integer", false) => &["minimum", "maximum"],
                     ("boolean", false) => &[],
                     ("string", true) => &["enum"],
+                    // A choice with shown titles (SolidCraft 0.45): each option a value and a title.
+                    ("string", false) if p.get("oneOf").is_some() => {
+                        for option in p["oneOf"].as_array().unwrap() {
+                            let keys: Vec<&str> = option.as_object().unwrap().keys().map(String::as_str).collect();
+                            assert!(option["const"].is_string() && option["title"].is_string(), "{name}.{key}: {option}");
+                            assert!(keys.iter().all(|k| ["const", "title", "description"].contains(k)), "{name}.{key}: {option}");
+                        }
+                        &["oneOf"]
+                    }
                     ("string", false) => &["minLength", "maxLength"],
                     // A selection field (SolidCraft 0.44): version 1, categories the app knows.
                     ("array", false) => {

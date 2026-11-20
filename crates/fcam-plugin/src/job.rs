@@ -384,7 +384,7 @@ pub(crate) fn save(host: &mut dyn Host, job: &JobFile) -> Result<(), EntryError>
 }
 
 /// The tool kinds an operation entry cuts with, by its own fields.
-fn tool_kinds(entry: &str, params: &Map<String, Value>) -> &'static [ToolKind] {
+pub(crate) fn tool_kinds(entry: &str, params: &Map<String, Value>) -> &'static [ToolKind] {
     let kind = params.get("kind").and_then(Value::as_str);
     match entry {
         "hole-pattern" | "model-holes" => &[ToolKind::Drill, ToolKind::CentreDrill, ToolKind::Reamer],
@@ -398,7 +398,7 @@ fn tool_kinds(entry: &str, params: &Map<String, Value>) -> &'static [ToolKind] {
     }
 }
 
-fn kind_name(kind: ToolKind) -> String {
+pub(crate) fn kind_name(kind: ToolKind) -> String {
     serde_json::to_value(kind).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
@@ -434,11 +434,9 @@ pub(crate) fn fill(
             v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| refuse("tool_number", "die Werkzeugnummer ist eine ganze Zahl ab 1"))?
         }
     };
-    let tool = job
-        .tools
-        .iter()
-        .find(|t| t.number == number)
-        .ok_or_else(|| refuse("tool_number", format!("T{number} ist nicht im Job `{}`; lege es zuerst mit „Werkzeug“ an", job.name)))?;
+    let tool = job.tools.iter().find(|t| t.number == number).ok_or_else(|| {
+        refuse("tool_number", format!("T{number} ist weder im Job `{}` noch in der Werkzeugliste; lege es zuerst mit „Werkzeug“ an", job.name))
+    })?;
     let kinds = tool_kinds(entry, params);
     if !kinds.contains(&tool.kind) {
         let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
@@ -796,6 +794,20 @@ pub(crate) struct ToolEntryInput {
     /// stay empty.
     #[serde(default)]
     take: bool,
+    /// What the entry does: define (the default, with `take` and `remove` as before), list the
+    /// library with what each tool suits, or take every suitable library tool into the job.
+    #[serde(default)]
+    action: ToolAction,
+}
+
+/// The `tool` entry's action.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ToolAction {
+    #[default]
+    Define,
+    List,
+    TakeSuitable,
 }
 
 /// Where the `tool` entry acts.
@@ -862,6 +874,14 @@ fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, En
 }
 
 pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, EntryError> {
+    if input.action != ToolAction::Define && (input.take || input.remove) {
+        return Err(refuse("action", "„übernehmen“ und „entfernen“ gehören zur Aktion „Anlegen/Ändern“"));
+    }
+    match input.action {
+        ToolAction::List => return crate::toolpick::list(host, &input.job),
+        ToolAction::TakeSuitable => return crate::toolpick::take_suitable(host, &input.job),
+        ToolAction::Define => {}
+    }
     if input.ziel == ToolTarget::Library {
         return library_tool(host, &input);
     }

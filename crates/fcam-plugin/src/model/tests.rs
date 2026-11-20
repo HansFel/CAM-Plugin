@@ -48,6 +48,12 @@ fn through(faces: &mut Vec<Value>, edges: &mut Vec<Value>, name: &str, at: [f64;
 }
 
 fn plate() -> Recorded {
+    Recorded { replies: plate_replies(), calls: Vec::new() }
+}
+
+/// The plate's `model.faces`, `model.edges` and `document.inspect` replies, for other modules'
+/// tests too.
+pub(crate) fn plate_replies() -> BTreeMap<String, Value> {
     let mut faces = vec![
         plane_face("F2:top", [0.0, 0.0, 1.0]),
         plane_face("F2:start", [0.0, 0.0, -1.0]),
@@ -71,15 +77,14 @@ fn plate() -> Recorded {
     // A Ø4 hole drilled into the front face, along Y.
     faces.push(bore_face("F11:bore:side:0", [10.0, -40.0], 2.0, [0.0, 1.0, 0.0]));
     edges.push(rim("F2:side:l1", "F11:bore:side:0", [10.0, -40.0], 5.0));
-    let replies = BTreeMap::from([
+    BTreeMap::from([
         ("model.faces".to_owned(), json!({"body": "Body1", "faces": faces})),
         ("model.edges".to_owned(), json!({"body": "Body1", "edges": edges})),
         (
             "document.inspect".to_owned(),
             json!({"name": "Platte", "bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 25]}, "volume_mm3": 1.0}]}),
         ),
-    ]);
-    Recorded { replies, calls: Vec::new() }
+    ])
 }
 
 fn run(host: &mut Recorded, entry: &str, params: Value) -> Result<Value, EntryError> {

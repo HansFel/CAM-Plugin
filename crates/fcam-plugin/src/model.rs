@@ -33,7 +33,7 @@ const CLEARANCE_GAP: f64 = 10.0;
 /// Above a hole's top, where each peck starts (mm).
 const RETRACT_GAP: f64 = 2.0;
 /// Holes this close in diameter are one size (mm).
-const SIZE_TOL: f64 = 0.01;
+pub(crate) const SIZE_TOL: f64 = 0.01;
 
 /// The keys of the sketch entries besides [`Flat`]'s.
 pub(crate) const SKETCH_KEYS: &[&str] = &[
@@ -661,7 +661,7 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
 }
 
 /// The hole sizes and how many holes each has, smallest first.
-fn sizes(bores: &[Bore]) -> Vec<(f64, usize)> {
+pub(crate) fn sizes(bores: &[Bore]) -> Vec<(f64, usize)> {
     let mut sizes: Vec<(f64, usize)> = Vec::new();
     for b in bores {
         match sizes.iter_mut().find(|(d, _)| (d - b.diameter).abs() <= SIZE_TOL) {
@@ -1035,4 +1035,4 @@ fn sketch_contour_plan(host: &mut dyn Host, input: SketchInput, strict: bool) ->
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

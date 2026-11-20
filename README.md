@@ -60,6 +60,13 @@ the view as it is. The view is display only and never an undo step.
 
 The `tool` entry also keeps a personal tool library in the `cam` folder
 (`werkzeuge.fcam-tools.json`, `ziel: library`), and copies a tool from it into a job (`take`).
+An operation that names a tool the job lacks takes it from the library. `model-holes` and
+`model-bore` without a tool number choose one: the job's tools first, then the library's, each
+tried by planning the operation; the first that plans is taken (drills by number, milling cutters
+from the largest down). `action: list` shows the library with what each tool suits: holes of its
+size in the model, holes it can mill on a helix, and the job's operations that plan with it.
+`action: take_suitable` takes every suitable tool into the job, except one whose number the job
+already uses for another tool.
 
 `scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
 

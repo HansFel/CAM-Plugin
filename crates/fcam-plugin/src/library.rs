@@ -32,13 +32,18 @@ pub(crate) struct ToolLibrary {
     pub(crate) tools: Vec<Tool>,
 }
 
+/// A library with no tools, as a missing file reads.
+pub(crate) fn empty() -> ToolLibrary {
+    ToolLibrary { format: FORMAT.into(), version: VERSION, tools: Vec::new() }
+}
+
 /// The library. A missing file is an empty library, not an error.
 pub(crate) fn load(host: &mut dyn Host) -> Result<ToolLibrary, EntryError> {
     let bytes = match host.read_file(CAM_GRANT, TOOLS_FILE) {
         Ok(bytes) => bytes,
         // SolidCraft answers a read of a missing file with "no such file" on `path`; only that
         // answer means "no library yet". Any other read error stays an error.
-        Err(e) if is_missing(&e) => return Ok(ToolLibrary { format: FORMAT.into(), version: VERSION, tools: Vec::new() }),
+        Err(e) if is_missing(&e) => return Ok(empty()),
         Err(e) => return Err(e),
     };
     parse(&bytes)

@@ -186,7 +186,7 @@ fn a_tool_the_job_lacks_or_of_the_wrong_kind_is_refused() {
     let mut folder = platte();
     let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3}))).unwrap_err();
     assert_eq!(e.field, "tool_number");
-    assert!(e.reason.contains("T3 ist nicht im Job"), "{}", e.reason);
+    assert!(e.reason.contains("T3 ist weder im Job `Platte` noch in der Werkzeugliste"), "{}", e.reason);
     let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 2}))).unwrap_err();
     assert_eq!(e.field, "tool_number");
     assert!(e.reason.contains("drill") && e.reason.contains("flat_endmill"), "{}", e.reason);
