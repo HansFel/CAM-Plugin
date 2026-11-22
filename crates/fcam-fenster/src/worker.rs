@@ -6,10 +6,14 @@ use crate::control::{Connection, Fcam, control_dir, find_port, read_token};
 use crate::model::{self, Action, Overview};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How often the worker looks for SolidCraft again while it has none.
+/// How often the worker looks for SolidCraft again while it has none, and looks at the `cam`
+/// folder's lists again while it watches them.
 const RETRY: Duration = Duration::from_secs(2);
+/// How long the worker watches the tool library and the machine list after a click that may
+/// change them: a form applied in the app writes the file and sends no design event.
+const WATCH_FILES: Duration = Duration::from_secs(180);
 
 pub enum Request {
     Refresh,
@@ -36,6 +40,8 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut generation = 0u64;
     let mut design = None;
     let mut last_problem = String::new();
+    let mut shown: Option<Overview> = None;
+    let mut watch_files_until: Option<Instant> = None;
     loop {
         if fcam.is_none() {
             match connect(port) {
@@ -57,7 +63,19 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
         }
         let first = match requests.recv_timeout(RETRY) {
             Ok(r) => r,
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                // Quietly: a changed tree is shown, an unchanged one or an error is not.
+                if watch_files_until.is_some_and(|t| Instant::now() < t)
+                    && let Some(f) = fcam.as_mut()
+                    && let Ok(overview) = f.run("overview", json!({"data": true}), None).and_then(|r| model::parse(&r))
+                    && shown.as_ref() != Some(&overview)
+                {
+                    design = overview.design.clone();
+                    shown = Some(overview.clone());
+                    send(Update::Data(Box::new(overview)));
+                }
+                continue;
+            }
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Everything queued now, in order; refreshes folded into one at the end.
@@ -77,6 +95,9 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                         send(Update::Message { ok: false, text: "keine Verbindung zu SolidCraft".to_owned() });
                         continue;
                     };
+                    if action.touches_files() {
+                        watch_files_until = Some(Instant::now() + WATCH_FILES);
+                    }
                     send(Update::Busy(true));
                     let outcome = act(f, &action, design.as_ref());
                     send(Update::Busy(false));
@@ -97,6 +118,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             match f.run("overview", json!({"data": true}), None).and_then(|r| model::parse(&r)) {
                 Ok(overview) => {
                     design = overview.design.clone();
+                    shown = Some(overview.clone());
                     send(Update::Data(Box::new(overview)));
                 }
                 Err(e) => {
@@ -148,9 +170,9 @@ fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Res
     match action {
         Action::Edit { entry, form } => f.open_form(entry, form).map(|r| action.done(&r)),
         _ => {
-            let params = action.job_params().ok_or_else(|| "keine Job-Aktion".to_owned())?;
+            let (entry, params) = action.call().ok_or_else(|| "keine FCam-Aktion".to_owned())?;
             let expected = if action.edits() { design } else { None };
-            f.run("job", params, expected).map(|r| action.done(&r))
+            f.run(entry, params, expected).map(|r| action.done(&r))
         }
     }
 }

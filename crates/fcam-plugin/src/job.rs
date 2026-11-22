@@ -877,7 +877,8 @@ fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, En
     if input.remove {
         library::remove(&mut lib, input.number)?;
     } else {
-        library::define(&mut lib, tool_of(input)?)?;
+        let old = lib.tools.iter().find(|t| t.number == input.number).cloned();
+        library::define(&mut lib, keep_unshown(tool_of(input)?, old.as_ref()))?;
     }
     library::save(host, &lib)?;
     let tools: Vec<Value> = lib
@@ -929,15 +930,83 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
             return Err(refuse("number", format!("T{number} ist nicht im Job")));
         }
     } else {
-        let tool = tool_of(&input)?;
+        let fresh = tool_of(&input)?;
         match job.tools.iter_mut().find(|t| t.number == number) {
-            Some(slot) => *slot = tool,
-            None => job.tools.push(tool),
+            Some(slot) => *slot = keep_unshown(fresh, Some(slot)),
+            None => job.tools.push(fresh),
         }
         job.tools.sort_by_key(|t| t.number);
     }
     save(host, &job)?;
     Ok(summary(&job))
+}
+
+/// A tool changed through the `tool` entry keeps what the entry's fields do not set, so a form
+/// opened from the tree loses nothing it did not show: the description, shank, lengths, stick-out
+/// and holder always; the plunge feed, stepdown, stepover, the cutting data by material and a
+/// torch's heights only while kind and diameter stay, as they belong to that cutter. A
+/// combination `Tool::validate` refuses falls back to the entry's fields alone.
+fn keep_unshown(fresh: Tool, old: Option<&Tool>) -> Tool {
+    let Some(old) = old else { return fresh };
+    let mut kept = fresh.clone();
+    kept.description.clone_from(&old.description);
+    kept.shank_diameter = old.shank_diameter;
+    kept.overall_length = old.overall_length;
+    kept.stick_out = old.stick_out;
+    kept.holder.clone_from(&old.holder);
+    if old.kind == fresh.kind && (old.diameter - fresh.diameter).abs() < 1e-9 {
+        kept.plunge_feed = old.plunge_feed;
+        kept.stepdown = old.stepdown;
+        kept.stepover = old.stepover;
+        kept.cutting.clone_from(&old.cutting);
+        kept.pierce_height = old.pierce_height;
+        kept.cut_height = old.cut_height;
+        kept.pierce_delay = old.pierce_delay;
+    }
+    if kept.validate().is_ok() { kept } else { fresh }
+}
+
+/// The kinds the `tool` form offers (its `kind` field's choices in `plugin.json`); a tool of
+/// another kind is not opened in it, as the form could not show its kind.
+pub(crate) const TOOL_FORM_KINDS: &[&str] =
+    &["flat_endmill", "ball_endmill", "bull_nose", "drill", "centre_drill", "reamer", "tap", "thread_mill", "chamfer", "v_bit"];
+
+/// The fields the `tool` form opens with to change tool `t` of job `job`, or of the library when
+/// `job` is `None`; `null` for a kind the form does not offer.
+pub(crate) fn tool_form(t: &Tool, job: Option<&str>) -> Value {
+    let kind = kind_name(t.kind);
+    if !TOOL_FORM_KINDS.contains(&kind.as_str()) {
+        return Value::Null;
+    }
+    let mut form = Map::new();
+    match job {
+        Some(job) => {
+            form.insert("job".into(), json!(job));
+            form.insert("ziel".into(), json!("job"));
+        }
+        None => {
+            form.insert("ziel".into(), json!("library"));
+        }
+    }
+    form.insert("number".into(), json!(t.number));
+    form.insert("kind".into(), json!(kind));
+    form.insert("diameter".into(), json!(t.diameter));
+    form.insert("flute_length".into(), json!(t.flute_length));
+    form.insert("flutes".into(), json!(t.flutes));
+    let optional = [
+        ("corner_radius", t.corner_radius),
+        ("tip_angle", t.tip_angle),
+        ("tip_diameter", t.tip_diameter),
+        ("pitch", t.pitch),
+        ("feed", t.feed),
+        ("spindle_rpm", t.spindle_rpm),
+    ];
+    for (key, value) in optional {
+        if let Some(v) = value {
+            form.insert(key.into(), json!(v));
+        }
+    }
+    Value::Object(form)
 }
 
 /// The tool number an operation cuts with (1 when it names none).
@@ -1361,7 +1430,7 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
             for (i, t) in lib.tools.iter().enumerate() {
                 lines.push(format!("{} {}", if i + 1 == lib.tools.len() { "└─" } else { "├─" }, tool_line(t)));
             }
-            json!({"tools": lib.tools.iter().map(tool_data).collect::<Vec<_>>()})
+            json!({"tools": lib.tools.iter().map(|t| tool_data(t, None)).collect::<Vec<_>>()})
         }
         Err(e) => {
             lines.push(format!("└─ nicht lesbar: {}", e.reason));
@@ -1379,7 +1448,9 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
             for (i, m) in list.machines.iter().enumerate() {
                 lines.push(format!("{} {}", if i + 1 == list.machines.len() { "└─" } else { "├─" }, machine_line(m)));
             }
-            json!({"machines": list.machines.iter().map(|m| json!({"name": m.machine.name, "line": machine_line(m)})).collect::<Vec<_>>()})
+            let rows: Vec<Value> =
+                list.machines.iter().map(|m| json!({"name": m.machine.name, "line": machine_line(m), "form": crate::machines::form(m)})).collect();
+            json!({"machines": rows})
         }
         Err(e) => {
             lines.push(format!("└─ nicht lesbar: {}", e.reason));
@@ -1398,9 +1469,10 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
 /// The name of the overview's data, for the FCam window, which checks it before reading on.
 pub(crate) const OVERVIEW_DATA: &str = "fcam-overview";
 
-/// One tool as the overview's data: its number and kind, and the line the tree shows.
-fn tool_data(t: &Tool) -> Value {
-    json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t)})
+/// One tool as the overview's data: its number and kind, the line the tree shows, and the fields
+/// the `tool` form opens with to change it (of job `job`, or of the library).
+fn tool_data(t: &Tool, job: Option<&str>) -> Value {
+    json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t), "form": tool_form(t, job)})
 }
 
 /// A job as the overview's data: each setup with its operations, each operation with the entry
@@ -1440,7 +1512,7 @@ fn job_data_of(job: &JobFile) -> Value {
             json!({"name": setup.name, "current": setup.name == job.current, "about": about, "operations": operations})
         })
         .collect();
-    json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(tool_data).collect::<Vec<_>>()})
+    json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Some(&job.name))).collect::<Vec<_>>()})
 }
 
 /// One machine of the list in the overview: kind, travel, spindle, feed and post.

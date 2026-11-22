@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use fcam_core::{Machine, MachineKind, Move, Operation, Program, Tool, ToolKind, Toolpath};
+use fcam_core::{Machine, MachineKind, Move, Operation, Program, RotaryAxis, Tool, ToolKind, Toolpath};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
@@ -408,4 +408,31 @@ fn the_machine_entry_is_reached_through_execute() {
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["count"], 1, "{reply}");
     assert!(folder.text().contains("\"spindle_max\": 18000"), "{}", folder.text());
+}
+
+#[test]
+fn a_machine_opened_in_its_form_comes_back_unchanged_with_its_rotary_axis() {
+    let mut folder = Folder::default();
+    run(&mut folder, mill()).unwrap();
+    run(&mut folder, plasma()).unwrap();
+    // The entry has no rotary axis field: one written into the file stays through a change.
+    let mut list = load(&mut folder).unwrap();
+    let with_a = Some(RotaryAxis::Limited { min: -120.0, max: 120.0 });
+    list.machines.iter_mut().filter(|m| m.machine.kind == MachineKind::Mill).for_each(|m| m.machine.a = with_a);
+    save(&mut folder, &list).unwrap();
+    let before = load(&mut folder).unwrap();
+    for entry in &before.machines {
+        let form = super::form(entry);
+        assert_eq!(form["name"], json!(entry.machine.name));
+        run(&mut folder, form).unwrap();
+    }
+    assert_eq!(load(&mut folder).unwrap(), before);
+    let plasma_form = super::form(&before.machines[0]);
+    assert_eq!(
+        (plasma_form["kind"].as_str(), plasma_form.get("spindle_max").is_none(), plasma_form["kerf"].as_f64()),
+        (Some("plasma"), true, Some(1.5))
+    );
+    let mut lathe = before.machines[1].clone();
+    lathe.machine.kind = MachineKind::Lathe;
+    assert_eq!(super::form(&lathe), Value::Null);
 }

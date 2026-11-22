@@ -161,13 +161,65 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
             return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
         }
         match existing {
-            Some(i) => list.machines[i] = entry,
+            Some(i) => {
+                // The entry has no fields for a rotary axis: a changed machine of the same kind keeps its own.
+                let mut entry = entry;
+                if list.machines[i].machine.kind == entry.machine.kind {
+                    entry.machine.a = list.machines[i].machine.a;
+                }
+                list.machines[i] = entry;
+            }
             None => list.machines.push(entry),
         }
         list.machines.sort_by(|a, b| a.machine.name.cmp(&b.machine.name));
     }
     save(host, &list)?;
     Ok(summary(&list))
+}
+
+/// The fields the `machine` form opens with to change `entry`; `null` for a lathe, which the form
+/// does not offer.
+pub(crate) fn form(entry: &MachineEntry) -> Value {
+    let m = &entry.machine;
+    if m.kind == MachineKind::Lathe {
+        return Value::Null;
+    }
+    let mut form = json!({
+        "name": m.name,
+        "kind": m.kind.key(),
+        "x_min": m.x[0], "x_max": m.x[1],
+        "y_min": m.y[0], "y_max": m.y[1],
+        "z_min": m.z[0], "z_max": m.z[1],
+        "max_feed": m.max_feed,
+    });
+    if m.kind != MachineKind::Plasma {
+        form["spindle_min"] = json!(m.spindle_min);
+        form["spindle_max"] = json!(m.spindle_max);
+    }
+    let optional = [
+        ("power", m.spindle_power.map(|p| json!(p))),
+        ("post", m.post.as_ref().map(|p| json!(p))),
+        ("folder", entry.folder.as_ref().map(|f| json!(f))),
+        ("program_ending", entry.program_ending.as_ref().map(|e| json!(e))),
+    ];
+    for (key, value) in optional {
+        if let Some(v) = value {
+            form[key] = v;
+        }
+    }
+    if let Some(t) = &m.torch {
+        let torch = [
+            ("kerf", t.kerf),
+            ("torch_feed", t.feed),
+            ("pierce_height", t.pierce_height),
+            ("cut_height", t.cut_height),
+            ("pierce_delay", t.pierce_delay),
+        ];
+        for (key, v) in torch {
+            form[key] = json!(v);
+        }
+    }
+    form
 }
 
 /// The checked folder a machine's programs are written to: its own, else its name.

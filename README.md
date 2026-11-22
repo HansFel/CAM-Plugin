@@ -50,7 +50,16 @@ are ordinary FCam calls: "Ändern" opens the operation's form in SolidCraft (`ui
 operations go into, and "Programm schreiben" posts the setup into the `cam` folder. Each change
 is sent with the revision the tree showed (`expected_design`): when the design changed in
 between, the app refuses it and the window reloads instead of acting on the wrong operation.
-Every action is one undo step in SolidCraft. The app's channel must be on (Preferences ›
+Every change of a job is one undo step in SolidCraft.
+The tools and machines can be changed there as well (FCam 0.27 on): each tool of a job or of
+the library and each machine has "Ändern", which opens the `tool` or `machine` form filled with
+it, and "Entfernen" (asked twice; a job's tool an operation still uses is refused); "Neues
+Werkzeug" and "Neue Maschine" open an empty form, and a library tool goes into a job with "In den
+Job …". The library and the machine list are files in the `cam` folder and send no design event,
+so after such a click the window looks at them again every two seconds for three minutes, until a
+form applied in the app shows. A tool whose kind the form does not offer (T-slot cutter, plasma
+torch) and a lathe have no "Ändern". Changing a job's tool is one undo step in SolidCraft. The
+app's channel must be on (Preferences ›
 Assistant › "Let AI agents connect", the default, or `--control PORT`).
 
 A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
@@ -94,6 +103,9 @@ from the largest down). `action: list` shows the library with what each tool sui
 size in the model, holes it can mill on a helix, and the job's operations that plan with it.
 `action: take_suitable` takes every suitable tool into the job, except one whose number the job
 already uses for another tool.
+A tool changed through the entry keeps what its fields do not set (description, shank, lengths,
+holder; while its kind and diameter stay, also the plunge feed, stepdown, stepover and the cutting
+data by material), so a form opened on it loses nothing; a machine keeps its rotary axis.
 
 A corner-radius end mill (`kind: bull_nose`, "Eckradius" `corner_radius`, above 0 and at most half
 the diameter) cuts contours, pockets, slots and facing like a flat end mill; the contour leaves a

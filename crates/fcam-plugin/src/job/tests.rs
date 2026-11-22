@@ -1,5 +1,6 @@
 use crate::testhost::Storage;
 use crate::{EntryError, Host, execute_with};
+use fcam_core::{Tool, ToolKind};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -987,4 +988,56 @@ fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
     assert_eq!(data["library"], json!({"tools": []}));
     assert_eq!(data["machines"], json!({"machines": []}));
     assert!(run(&mut folder, "overview", json!({"data": 1})).is_err());
+}
+
+#[test]
+fn each_tool_of_the_tree_opens_in_its_form_and_comes_back_unchanged() {
+    let mut folder = platte();
+    let lib = json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10, "flute_length": 25, "corner_radius": 1, "feed": 900});
+    run(&mut folder, "tool", lib).unwrap();
+    let data = run(&mut folder, "overview", json!({"data": true})).unwrap()["data"].clone();
+    let t2 = &data["jobs"][0]["tools"][1]["form"];
+    assert_eq!(
+        *t2,
+        json!({"job": "Platte", "ziel": "job", "number": 2, "kind": "drill", "diameter": 5.0, "flute_length": 30.0, "flutes": 2, "feed": 150.0, "spindle_rpm": 3000.0})
+    );
+    let t7 = &data["library"]["tools"][0]["form"];
+    assert_eq!(
+        *t7,
+        json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10.0, "flute_length": 25.0, "flutes": 2, "corner_radius": 1.0, "feed": 900.0})
+    );
+    // Apply without a change: the same tree again.
+    run(&mut folder, "tool", t2.clone()).unwrap();
+    run(&mut folder, "tool", t7.clone()).unwrap();
+    let again = run(&mut folder, "overview", json!({"data": true})).unwrap()["data"].clone();
+    assert_eq!(again, data);
+}
+
+#[test]
+fn a_changed_tool_keeps_what_its_form_does_not_show_while_it_stays_that_cutter() {
+    let mut old = Tool::new(3, ToolKind::FlatEndmill, 8.0, 25.0);
+    old.description = "VHM 3 Schneiden".into();
+    old.stick_out = Some(40.0);
+    old.stepover = Some(3.0);
+    old.plunge_feed = Some(200.0);
+    let mut fresh = Tool::new(3, ToolKind::FlatEndmill, 8.0, 25.0);
+    fresh.feed = Some(1200.0);
+    let kept = super::keep_unshown(fresh.clone(), Some(&old));
+    assert_eq!((kept.description.as_str(), kept.stick_out, kept.stepover, kept.plunge_feed), ("VHM 3 Schneiden", Some(40.0), Some(3.0), Some(200.0)));
+    assert_eq!(kept.feed, Some(1200.0), "the form's own fields win");
+    // Another diameter is another cutter: its stepover and plunge feed are not carried over.
+    fresh.diameter = 4.0;
+    let other = super::keep_unshown(fresh.clone(), Some(&old));
+    assert_eq!((other.description.as_str(), other.stepover, other.plunge_feed), ("VHM 3 Schneiden", None, None));
+    assert_eq!(super::keep_unshown(fresh.clone(), None), fresh);
+}
+
+#[test]
+fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
+    let manifest: Value = serde_json::from_str(include_str!("../../../../plugin/plugin.json")).unwrap();
+    let entry = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "tool").unwrap();
+    let kinds: Vec<&str> = entry["input_schema"]["properties"]["kind"]["enum"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(kinds, super::TOOL_FORM_KINDS);
+    // A kind the form does not offer is not opened in it.
+    assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), None), Value::Null);
 }

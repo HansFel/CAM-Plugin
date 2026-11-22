@@ -1,5 +1,5 @@
 //! The overview's data as FCam 0.26 gives it (`overview` with `data: true`, format
-//! `fcam-overview` version 1), and the job actions the window sends back.
+//! `fcam-overview` version 1), and the FCam calls the window's buttons make.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -66,6 +66,10 @@ pub struct ToolRow {
     #[serde(default)]
     pub kind: String,
     pub line: String,
+    /// The fields the `tool` form opens with to change it (FCam 0.27 on); none for a kind the
+    /// form does not offer.
+    #[serde(default)]
+    pub form: Option<Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -88,6 +92,9 @@ pub struct MachineList {
 pub struct MachineRow {
     pub name: String,
     pub line: String,
+    /// The fields the `machine` form opens with to change it (FCam 0.27 on).
+    #[serde(default)]
+    pub form: Option<Value>,
 }
 
 /// The overview from an `overview` result; an older FCam (no `data`) or another format is said.
@@ -108,10 +115,24 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
 /// What a click asks FCam to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    /// Open the operation's form in the app.
+    /// Open entry `entry`'s form in the app with `form`: an operation, a tool or a machine to
+    /// change, or a new one.
     Edit {
         entry: String,
         form: Value,
+    },
+    /// Remove tool `number` from job `job`, or from the library when `job` is `None`.
+    RemoveTool {
+        job: Option<String>,
+        number: u32,
+    },
+    /// Copy library tool `number` into job `job` (replacing the job's tool of that number).
+    TakeTool {
+        job: String,
+        number: u32,
+    },
+    RemoveMachine {
+        name: String,
     },
     Skip {
         job: String,
@@ -142,23 +163,39 @@ pub enum Action {
 }
 
 impl Action {
-    /// The `job` entry's fields for an action that edits or posts; `None` for [`Action::Edit`].
-    pub fn job_params(&self) -> Option<Value> {
+    /// The FCam entry and its fields for an action that runs one; `None` for [`Action::Edit`],
+    /// which opens a form instead.
+    pub fn call(&self) -> Option<(&'static str, Value)> {
         Some(match self {
             Action::Edit { .. } => return None,
             Action::Skip { job, setup, number, skip } => {
-                json!({"job": job, "setup": setup, "kind": if *skip { "skip" } else { "unskip" }, "number": number})
+                ("job", json!({"job": job, "setup": setup, "kind": if *skip { "skip" } else { "unskip" }, "number": number}))
             }
-            Action::Move { job, setup, number, to } => json!({"job": job, "setup": setup, "kind": "move", "number": number, "to": to}),
-            Action::Remove { job, setup, number } => json!({"job": job, "setup": setup, "kind": "remove", "number": number}),
-            Action::Current { job, setup } => json!({"job": job, "setup": setup, "kind": "current"}),
-            Action::Post { job, setup } => json!({"job": job, "setup": setup, "kind": "post", "save": true}),
+            Action::Move { job, setup, number, to } => ("job", json!({"job": job, "setup": setup, "kind": "move", "number": number, "to": to})),
+            Action::Remove { job, setup, number } => ("job", json!({"job": job, "setup": setup, "kind": "remove", "number": number})),
+            Action::Current { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "current"})),
+            Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
+            Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
+            Action::RemoveTool { job: None, number } => ("tool", json!({"ziel": "library", "number": number, "remove": true})),
+            Action::TakeTool { job, number } => ("tool", json!({"job": job, "number": number, "take": true})),
+            Action::RemoveMachine { name } => ("machine", json!({"name": name, "remove": true})),
         })
     }
 
     /// Whether the action changes the design (and so is sent with the revision it was made on).
+    /// The library and the machine list are files in the `cam` folder, not the design.
     pub fn edits(&self) -> bool {
-        !matches!(self, Action::Edit { .. } | Action::Post { .. })
+        !matches!(self, Action::Edit { .. } | Action::Post { .. } | Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. })
+    }
+
+    /// Whether the action may change the `cam` folder's lists, which send no design event: the
+    /// window then looks again for a while (a form applied later in the app).
+    pub fn touches_files(&self) -> bool {
+        match self {
+            Action::Edit { entry, .. } => entry == "tool" || entry == "machine",
+            Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. } => true,
+            _ => false,
+        }
     }
 
     /// What the status line says once it is done.
@@ -169,6 +206,10 @@ impl Action {
             Action::Skip { number, skip: false, .. } => format!("Bearbeitung {number} wieder dabei"),
             Action::Move { number, to, .. } => format!("Bearbeitung {number} an Stelle {to}"),
             Action::Remove { number, .. } => format!("Bearbeitung {number} entfernt"),
+            Action::RemoveTool { job: Some(job), number } => format!("T{number} aus dem Job „{job}“ entfernt"),
+            Action::RemoveTool { job: None, number } => format!("T{number} aus der Werkzeugbibliothek entfernt"),
+            Action::TakeTool { job, number } => format!("T{number} in den Job „{job}“ übernommen"),
+            Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
             Action::Post { .. } => match result.get("file").and_then(Value::as_str) {
                 Some(file) => format!("Programm geschrieben: cam/{file}"),
