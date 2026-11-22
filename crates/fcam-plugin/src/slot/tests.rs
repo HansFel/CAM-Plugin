@@ -251,3 +251,17 @@ fn refusals_name_their_field() {
     assert_eq!(bad(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "stepdown": 0})).field, "stepdown");
     assert_eq!(bad(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "spare": 1})).field, "params");
 }
+
+#[test]
+fn a_bottom_picked_on_the_model_sets_the_slot_depth_below_the_sketch_plane() {
+    // The sketch lies at Z0: a bottom at Z-3 is the program of depth 3, stepdown and all.
+    let typed = gcode(&run(&mut one_line(), json!({"sketch": "S", "depth": 3, "stepdown": 1, "tool_diameter": 6})).unwrap());
+    let picked = gcode(&run(&mut one_line(), json!({"sketch": "S", "bottom_z": -3, "depth": 8, "stepdown": 1, "tool_diameter": 6})).unwrap());
+    assert_eq!(picked, typed);
+    // Without a stepdown the cut is one pass to the picked bottom, as to a typed depth.
+    let one = gcode(&run(&mut one_line(), json!({"sketch": "S", "depth": 3, "tool_diameter": 6})).unwrap());
+    assert_eq!(gcode(&run(&mut one_line(), json!({"sketch": "S", "bottom_z": -3, "tool_diameter": 6})).unwrap()), one);
+    // A bottom at or above the top is refused on the pick's field; no depth at all on `depth`.
+    assert_eq!(run(&mut one_line(), json!({"sketch": "S", "bottom_z": 0, "tool_diameter": 6})).unwrap_err().field, "depth_at");
+    assert_eq!(run(&mut one_line(), json!({"sketch": "S", "tool_diameter": 6})).unwrap_err().field, "depth");
+}

@@ -100,10 +100,22 @@ pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value
 }
 
 /// [`sketch_edge`] before posting.
-pub(crate) fn sketch_edge_plan(host: &mut dyn Host, input: EdgeInput) -> Result<Planned, EntryError> {
+pub(crate) fn sketch_edge_plan(host: &mut dyn Host, mut input: EdgeInput) -> Result<Planned, EntryError> {
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
+        // A chamfer's depth comes from its width and the cone, so there is no bottom to pick.
+        EdgeKind::Chamfer if input.flat.bottom_z.is_some() => {
+            Err(refuse(crate::selection::DEPTH_AT, "„Tiefe bis“ gilt nur für die Gravur; eine Fase ergibt sich aus ihrer Breite"))
+        }
         EdgeKind::Chamfer => chamfer_plan(host, &input),
-        EdgeKind::Engrave => engrave_plan(host, &input),
+        EdgeKind::Engrave => {
+            // A picked bottom gives the depth below the top (by default the sketch plane).
+            if input.flat.bottom_z.is_some() {
+                let zero = [input.zero_x, input.zero_y, input.zero_z];
+                let (_, _, plane_z) = inspect_sketch(host, &input.sketch, zero)?;
+                input.flat.resolve_bottom(plane_z, input.zero_z)?;
+            }
+            engrave_plan(host, &input)
+        }
     }
 }
 

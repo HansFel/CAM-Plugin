@@ -261,3 +261,19 @@ fn refusals_name_their_field() {
     let e = bad(&mut rect(), json!({"sketch": "S", "depth": 1, "tool_diameter": 12, "width": 1, "spare": 1}));
     assert_eq!(e.field, "params");
 }
+
+#[test]
+fn an_engraving_takes_its_depth_from_a_picked_bottom_and_a_chamfer_refuses_one() {
+    let base = json!({"sketch": "S", "kind": "engrave", "tool_diameter": 3, "tip_angle": 60});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let typed = run(&mut one_line(), with(json!({"depth": 0.3}))).unwrap();
+    assert_eq!(run(&mut one_line(), with(json!({"bottom_z": -0.3}))).unwrap()["gcode"], typed["gcode"]);
+    assert_eq!(run(&mut one_line(), with(json!({"bottom_z": 0.5}))).unwrap_err().field, "depth_at");
+    // A chamfer's depth comes from its width: a picked bottom is refused on the pick's field.
+    let chamfer = json!({"sketch": "S", "kind": "chamfer", "width": 1, "tool_diameter": 6, "tool_kind": "chamfer", "tip_angle": 90, "bottom_z": -2});
+    assert_eq!(run(&mut rect(), chamfer).unwrap_err().field, "depth_at");
+}

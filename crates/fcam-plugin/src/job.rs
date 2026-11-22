@@ -1058,6 +1058,32 @@ pub(crate) fn form_params(job: &str, number: usize, op: &OperationRecord) -> Val
     Value::Object(params)
 }
 
+/// One of the job's tools in one line: number, kind, diameter, flute length, feed and speed.
+pub(crate) fn tool_line(t: &Tool) -> String {
+    let feed = t.feed.map(|f| format!(" · F{}", mm(f))).unwrap_or_default();
+    let speed = t.spindle_rpm.map(|n| format!(" · S{}", mm(n))).unwrap_or_default();
+    format!("T{} {} Ø{} · Schneide {}{feed}{speed}", t.number, kind_name(t.kind), mm(t.diameter), mm(t.flute_length))
+}
+
+/// The `tool` dialog's values with a material: the starting feed and speed [`tool_of`] fills an
+/// empty feed and speed with, and the material; `None` when the values give none (no material,
+/// no diameter, or a tool without cutting data).
+pub(crate) fn suggested_speeds(values: &Map<String, Value>) -> Option<(f64, f64, String)> {
+    let mut values = values.clone();
+    values.remove("feed");
+    values.remove("spindle_rpm");
+    let input: ToolEntryInput = serde_json::from_value(Value::Object(values)).ok()?;
+    let material = input.material.clone().filter(|m| !m.is_empty())?;
+    let tool = tool_of(&input).ok()?;
+    Some((tool.feed?, tool.spindle_rpm?, material))
+}
+
+/// Job `name` from FCam's main document, checked; `None` when the document has none of that name.
+pub(crate) fn from_document(document: &Value, name: &str) -> Option<Result<JobFile, EntryError>> {
+    let saved = document.get(JOBS)?.get(name)?;
+    Some(serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name)))
+}
+
 /// The program name of setup `s`: the job's name, with the setup's when the job has several.
 fn program_name(job: &JobFile, s: usize) -> String {
     let name = match job.setups.get(s) {
@@ -1155,7 +1181,7 @@ fn post_label(post: &str) -> &str {
 }
 
 /// A length for the tree: at most three decimals, no trailing zeros, a decimal comma.
-fn mm(v: f64) -> String {
+pub(crate) fn mm(v: f64) -> String {
     let text = format!("{:.3}", v);
     let text = text.trim_end_matches('0').trim_end_matches('.');
     let text = if text == "-0" { "0" } else { text };
@@ -1244,9 +1270,7 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         lines.push("└─ Werkzeuge des Jobs".to_owned());
         for (i, t) in job.tools.iter().enumerate() {
             let mark = if i + 1 == job.tools.len() { "└─" } else { "├─" };
-            let feed = t.feed.map(|f| format!(" · F{}", mm(f))).unwrap_or_default();
-            let speed = t.spindle_rpm.map(|n| format!(" · S{}", mm(n))).unwrap_or_default();
-            lines.push(format!("   {mark} T{} {} Ø{} · Schneide {}{feed}{speed}", t.number, kind_name(t.kind), mm(t.diameter), mm(t.flute_length)));
+            lines.push(format!("   {mark} {}", tool_line(t)));
         }
     }
     lines

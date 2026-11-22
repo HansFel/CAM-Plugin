@@ -67,7 +67,7 @@ pub(crate) fn sketch_slot(host: &mut dyn Host, input: SlotInput) -> Result<Value
 }
 
 /// [`sketch_slot`] before posting.
-pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<Planned, EntryError> {
+pub(crate) fn sketch_slot_plan(host: &mut dyn Host, mut input: SlotInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
@@ -84,7 +84,8 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<
     if !(input.flat.flute_length.is_finite() && input.flat.flute_length > 0.0) {
         return Err(refuse("flute_length", "the flute length must be above 0 mm"));
     }
-    if !(input.flat.depth.is_finite() && input.flat.depth > 0.0) {
+    // A depth picked on the model (`bottom_z`) is checked once the sketch plane is known.
+    if input.flat.bottom_z.is_none() && !(input.flat.depth.is_finite() && input.flat.depth > 0.0) {
         return Err(refuse("depth", "the depth must be above 0 mm"));
     }
     if let Some(width) = input.width {
@@ -107,8 +108,8 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<
         return Err(refuse("ramp_angle", "the ramp angle must be between 0 and 90 degrees"));
     }
     let stepdown = match input.stepdown {
-        None => input.flat.depth,
-        Some(s) if s.is_finite() && s > 0.0 => s,
+        None => None,
+        Some(s) if s.is_finite() && s > 0.0 => Some(s),
         Some(_) => return Err(refuse("stepdown", "the stepdown must be above 0 mm")),
     };
     let feed = match input.flat.feed {
@@ -125,6 +126,8 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, input: SlotInput) -> Result<
     // The sketch, solved and lying flat (parallel to XY), as in `sketch_regions`.
     let (reply, frame, plane_z) = inspect_sketch(host, &input.sketch, zero)?;
     let (paths, used) = sketch_paths(&reply, &frame, &input.sketch, input.curves.as_deref())?;
+    input.flat.resolve_bottom(plane_z, input.zero_z)?;
+    let stepdown = stepdown.unwrap_or(input.flat.depth);
 
     // Heights: the cut runs from `top` down to `top - depth`; the tool travels above every body.
     let top = input.flat.top.unwrap_or(plane_z);

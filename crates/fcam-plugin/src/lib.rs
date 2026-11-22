@@ -9,6 +9,7 @@
 
 mod bore;
 mod cutting;
+mod dialog;
 mod edge;
 mod edges;
 mod face;
@@ -130,6 +131,10 @@ pub trait Host {
     }
 }
 
+/// FCam's plugin id, as its manifest gives it: the wasm host calls name their data by it.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) const PLUGIN_ID: &str = "fcam";
+
 /// The host call that opens a filled form (`forms@0.1`).
 pub(crate) const OPEN_FORM: &str = "forms.open";
 /// An operation entry's field that replaces operation N of the current setup instead of adding one
@@ -213,6 +218,12 @@ impl From<CamError> for EntryError {
 /// Runs `entry` with `params` (a JSON object) and no design, and returns its JSON result.
 pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
     execute_with(&mut NoHost, entry, params)
+}
+
+/// The dialog hook (`dialog@0.1`): hints and computed defaults for `entry`'s open dialog with its
+/// current `values` (a JSON object), reading the design through `host`. It never edits.
+pub fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> Result<String, EntryError> {
+    dialog::update_fields(host, entry, values)
 }
 
 /// Runs `entry` with `params` (a JSON object), reading the design through `host`.
@@ -878,7 +889,7 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 // with the G-code as a list of lines, readable in the dialog's JSON view.
 
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
-const DEPTH_PICK_ENTRIES: &[&str] = &["sketch"];
+const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
@@ -1146,9 +1157,10 @@ pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, Entr
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 mod guest {
-    wit_bindgen::generate!({ path: "wit", world: "command-plugin" });
+    wit_bindgen::generate!({ path: "wit", world: "command-dialog-plugin" });
 
     use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
+    use exports::craft::plugin::dialog_provider::Guest as DialogGuest;
     use exports::craft::plugin::entry::Guest;
     use serde_json::Value;
 
@@ -1201,7 +1213,9 @@ mod guest {
         }
 
         fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, super::EntryError> {
-            craft::plugin::storage::get_document(None, offset, len)
+            // FCam's own id: inside a run the host would take its own data without it, but the
+            // dialog hook runs outside one, where SolidCraft 0.46.2 needs the id named.
+            craft::plugin::storage::get_document(Some(super::PLUGIN_ID), offset, len)
                 .map(Some)
                 .map_err(|e| super::EntryError::host("storage.get-document", describe(&e)))
         }
@@ -1214,6 +1228,15 @@ mod guest {
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
             super::execute_with(&mut AppHost, &entry, &params).map_err(|e| match e.command {
+                Some(command) => PluginError::CommandFailed(CommandFailure { command, reason: e.reason }),
+                None => PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }),
+            })
+        }
+    }
+
+    impl DialogGuest for Fcam {
+        fn update_fields(entry: String, values: String) -> Result<String, PluginError> {
+            super::update_fields(&mut AppHost, &entry, &values).map_err(|e| match e.command {
                 Some(command) => PluginError::CommandFailed(CommandFailure { command, reason: e.reason }),
                 None => PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }),
             })
@@ -1480,6 +1503,12 @@ mod tests {
     }
 
     #[test]
+    fn the_plugin_id_fcam_names_its_data_by_is_the_manifests() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../plugin/plugin.json")).unwrap();
+        assert_eq!(manifest["id"], PLUGIN_ID);
+    }
+
+    #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // FCam needs SolidCraft 0.45 (plugin data), which takes a plugin.json of up to 64 KiB
@@ -1494,13 +1523,26 @@ mod tests {
     #[test]
     fn the_plugin_dialog_can_draw_every_entry() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        const NOTES: &[&str] = &["type", "title", "description", "default", "unit"];
+        const NOTES: &[&str] = &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when"];
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         for entry in manifest["runtime"]["entries"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
+            // A dialog hook (SolidCraft 0.46, `dialog@0.1`) only on an entry FCam's hook answers.
+            if entry.get("dialog_hook").is_some() {
+                assert!(entry["dialog_hook"] == true && (name == "tool" || OPERATION_ENTRIES.contains(&name)), "{name}: dialog_hook");
+                assert!(manifest["capabilities"].as_array().unwrap().contains(&json!("dialog@0.1")), "{name}: dialog_hook needs dialog@0.1");
+            }
             // Without a schema the host gives the entry an empty one.
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
-            assert!(schema.keys().all(|k| ["type", "properties", "required", "x-solidcraft-icon"].contains(&k.as_str())), "{name}: {schema:?}");
+            assert!(
+                schema.keys().all(|k| ["type", "additionalProperties", "properties", "required", "x-solidcraft-icon"].contains(&k.as_str())),
+                "{name}: {schema:?}"
+            );
+            // Other fields pass to FCam, which refuses an unknown one by name: scripts give `body`,
+            // `edges` or `sketch` without a pick, an edited operation's form sends them back, and
+            // `replace` says which operation it replaces. SolidCraft 0.46 checks a schema with
+            // conditions strictly unless it says so.
+            assert_eq!(schema.get("additionalProperties"), Some(&json!(true)), "{name}: additionalProperties");
             // The command's icon (SolidCraft 0.44): a plain relative path to an SVG the package
             // ships (`scripts/package.ps1` packs `plugin/icons`).
             if let Some(icon) = schema.get("x-solidcraft-icon") {
@@ -1554,8 +1596,87 @@ mod tests {
                 for k in p.as_object().unwrap().keys() {
                     assert!(NOTES.contains(&k.as_str()) || allowed.contains(&k.as_str()), "{name}.{key}: the dialog can't check `{k}`");
                 }
+                // A shown-when condition (SolidCraft 0.46) names another field of this entry that
+                // is a choice, and only values it offers.
+                if let Some(condition) = p.get("x-solidcraft-visible-when") {
+                    check_condition(name, key, condition, properties);
+                }
             }
         }
+    }
+
+    /// A condition never hides a field the chosen kind needs: the fields each kind reads, by the
+    /// entries' code, against the manifest's conditions.
+    #[test]
+    fn the_shown_fields_are_the_ones_each_kind_reads() {
+        let manifest: Value = serde_json::from_str(include_str!("../../../plugin/plugin.json")).unwrap();
+        let entry = |name: &str| manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap().clone();
+        fn shown(c: Option<&Value>, values: &serde_json::Map<String, Value>) -> bool {
+            let Some(c) = c else { return true };
+            if let Some(inner) = c.get("not") {
+                return !shown(Some(inner), values);
+            }
+            let v = values.get(c["field"].as_str().unwrap());
+            match (c.get("eq"), c.get("in")) {
+                (Some(want), _) => v == Some(want),
+                (_, Some(list)) => v.is_some_and(|v| list.as_array().unwrap().contains(v)),
+                _ => panic!("{c}"),
+            }
+        }
+        let cases: &[(&str, Value, &[&str], &[&str])] = &[
+            ("model-bore", json!({"kind": "helix"}), &["pitch", "climb", "stepdown"], &["thread_diameter", "left_hand"]),
+            ("model-bore", json!({"kind": "thread"}), &["pitch", "thread_diameter", "left_hand"], &["climb", "stepdown"]),
+            ("model-bore", json!({"kind": "tap"}), &["pitch", "thread_diameter"], &["climb", "stepdown", "left_hand"]),
+            ("sketch-edge", json!({"kind": "chamfer"}), &["width", "tip_offset", "side"], &["depth", "depth_at", "max_width"]),
+            ("sketch-edge", json!({"kind": "engrave"}), &["depth", "depth_at", "max_width"], &["width", "tip_offset", "side"]),
+            ("sketch", json!({"kind": "pocket"}), &["stepover", "depth", "depth_at"], &["side", "tabs", "lead_radius"]),
+            ("sketch", json!({}), &["side", "tabs", "lead_radius", "depth"], &["stepover"]),
+            ("tool", json!({"kind": "tap"}), &["pitch", "diameter"], &["tip_angle", "tip_diameter"]),
+            ("setup", json!({}), &["stock_min_x", "stock_diameter", "stock_body", "zero_x", "box_x"], &[]),
+            (
+                "setup",
+                json!({"stock_kind": "round", "zero": "model_box"}),
+                &["stock_diameter", "box_x"],
+                &["stock_min_x", "zero_x", "stock_inner_diameter"],
+            ),
+            ("job", json!({"kind": "edit"}), &["number"], &["to", "name", "file"]),
+        ];
+        for (name, values, visible, hidden) in cases {
+            let e = entry(name);
+            let props = e["input_schema"]["properties"].as_object().unwrap();
+            let values = values.as_object().unwrap();
+            for f in *visible {
+                assert!(shown(props[*f].get("x-solidcraft-visible-when"), values), "{name} {values:?}: `{f}` is hidden");
+            }
+            for f in *hidden {
+                assert!(!shown(props[*f].get("x-solidcraft-visible-when"), values), "{name} {values:?}: `{f}` is shown");
+            }
+        }
+    }
+
+    fn check_condition(name: &str, key: &str, c: &Value, properties: &serde_json::Map<String, Value>) {
+        if let Some(inner) = c.get("not") {
+            return check_condition(name, key, inner, properties);
+        }
+        for group in ["all", "any"] {
+            if let Some(list) = c.get(group) {
+                for inner in list.as_array().unwrap() {
+                    check_condition(name, key, inner, properties);
+                }
+                return;
+            }
+        }
+        let field = c["field"].as_str().unwrap_or_else(|| panic!("{name}.{key}: condition {c}"));
+        assert_ne!(field, key, "{name}.{key}: a field can't depend on itself");
+        let choices = properties.get(field).and_then(|f| f["enum"].as_array()).unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
+        let values: Vec<&Value> = match (c.get("eq"), c.get("in")) {
+            (Some(v), None) => vec![v],
+            (None, Some(list)) => list.as_array().unwrap().iter().collect(),
+            _ => panic!("{name}.{key}: condition {c}"),
+        };
+        assert!(values.iter().all(|v| choices.contains(v)), "{name}.{key}: {c} names a value `{field}` does not offer");
+        // A field shown by a condition must not itself steer one (no chains to reason about).
+        assert!(properties[field].get("x-solidcraft-visible-when").is_none(), "{name}.{key}: `{field}` is itself conditional");
     }
 
     /// A job fills an operation's setup and tool fields from `entry_keys`; an entry that parses

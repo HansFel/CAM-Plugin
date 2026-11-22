@@ -76,9 +76,11 @@ setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` on
 Without the folder (the dialog's preview has none) the program is still shown, and `file_note`
 says why it was not written.
 
-`sketch` (contour or pocket) also has `depth_at` ("Tiefe bis"): one horizontal face, straight
-horizontal edge or sketch point picked on the model is the cut's bottom, instead of a typed depth.
-The job records it as `bottom_z` (the model Z), so the operation is planned again without the pick.
+`sketch` (contour or pocket), `sketch-slot` and the engraving of `sketch-edge` also have
+`depth_at` ("Tiefe bis"): one horizontal face, straight horizontal edge or sketch point picked on
+the model is the cut's bottom, instead of a typed depth. The job records it as `bottom_z` (the
+model Z), so the operation is planned again without the pick. A chamfer's depth comes from its
+width, so a chamfer refuses a picked bottom.
 
 Model edges picked for `sketch` are recorded with their numbers and their names from
 `model.edges` (`edge_names`). When the job plans the operation again, the name decides: an edge
@@ -93,6 +95,19 @@ its picks; SolidCraft checks the picks against the model as it is now and marks 
 longer fit. Apply replaces the operation in place, keeping its name, as one undo step; its setup
 becomes the current one. A script changes an operation the same way by calling its entry with
 `job` and `replace: N`; outside the app `edit` says so instead of opening a form.
+
+The dialogs show only the fields that fit the choices made (`x-solidcraft-visible-when`,
+SolidCraft 0.46): a contour's side, leads and tabs, a pocket's stepover, a chamfer's or an
+engraving's sizes, a helix's or a thread's fields, the cone and thread sizes of the tools that
+have them, the stock and zero fields of the chosen stock and zero, a plasma table's torch data,
+and each job action's own fields. The conditions keep a field whenever the controlling choice is
+left out, so a script that leaves out `kind`, or a setup that keeps its stock "as before", loses
+none of its fields.
+
+A dialog hook (`dialog@0.1`) adds what a condition cannot work out: in "Werkzeug" the starting feed
+and spindle speed for the chosen material and tool, as defaults (exactly what the entry fills in
+when they are left empty), and in each operation which tool its number is in the job, or that the
+job lacks it. The hook only reads.
 
 The commands have their own icons (`plugin/icons/`, packed as `fcam/icons/`), shown on SolidCraft's
 ribbon, in the menus and in the dialog's header.
