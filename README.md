@@ -79,6 +79,16 @@ without a flat face (r = D/2) may contour and cut slots as wide as itself, but n
 face. The helix of `model-bore` still wants a flat end mill. Without a job the flat entries take
 the same `corner_radius` beside `tool_diameter`.
 
+Roughing and finishing are two operations of the job, each with its own tool. The roughing
+contour or pocket (`rect`, `sketch`, model edges and faces) leaves `stock_to_leave` ("Aufmaß
+Wand") on the walls and `floor_stock` ("Aufmaß Boden") on the floor: it stops that far above the
+bottom. The finishing pass (`finish: true`, "Schlichtgang") goes to size: a contour as before, a
+pocket first its floor at the bottom in one level, then every wall, islands too, along the
+boundary in the given stepdowns (by default the whole depth in one). Both go straight down
+into what the roughing cleared, so the stock left should be small. A finishing pass takes no
+floor stock.
+The program names it (`Rectangle pocket finish`).
+
 `job` with `kind: post` writes the program into the `cam` folder: under `file` when it is given,
 otherwise under the job's name (with the setup's when the job has several) and the ending of the
 setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program.

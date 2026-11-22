@@ -902,3 +902,20 @@ fn a_corner_radius_end_mill_mills_contours_and_pockets_and_its_flat_limits_the_s
     let e = run(&mut folder, "hole-pattern", json!({"job": "Platte", "tool_number": 3, "depth": 4})).unwrap_err();
     assert_eq!(e.field, "tool_number");
 }
+
+#[test]
+fn a_job_roughs_a_pocket_with_stock_and_finishes_it_with_another_tool() {
+    let mut folder = platte();
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 3, "diameter": 4, "flute_length": 20, "feed": 500, "spindle_rpm": 15000})).unwrap();
+    let pocket = json!({"kind": "pocket", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "job": "Platte"});
+    run(&mut folder, "rect", with(pocket.clone(), json!({"tool_number": 1, "stock_to_leave": 0.3, "floor_stock": 0.2}))).unwrap();
+    run(&mut folder, "rect", with(pocket.clone(), json!({"tool_number": 3, "finish": true}))).unwrap();
+    let ops = folder.job("Platte")["setups"][0]["operations"].clone();
+    assert_eq!(ops[1]["name"], "Rectangle pocket finish");
+    assert_eq!(ops[1]["params"]["finish"], true);
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    let g = lines(&posted).join("\n");
+    assert!(g.contains("T1 M6") && g.contains("T3 M6") && g.contains("Z-4.8") && g.contains("Z-5"), "{g}");
+    let e = run(&mut folder, "rect", with(pocket, json!({"tool_number": 1, "stock_to_leave": -1}))).unwrap_err();
+    assert_eq!(e.field, "stock_to_leave");
+}

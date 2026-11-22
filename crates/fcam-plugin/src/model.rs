@@ -50,6 +50,8 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "tabs",
     "tab_width",
     "tab_height",
+    "floor_stock",
+    "finish",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -181,8 +183,9 @@ pub(crate) fn remap_fit(e: EntryError, opts: &MillingOptions) -> EntryError {
 pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &[], &input.regions)?;
     let tool = input.tool.tool(ToolKind::FlatEndmill)?;
+    let bottom = crate::rough_bottom(input.top, input.bottom, input.floor_stock, input.finish)?;
     let cut = Cut {
-        heights: heights(input.top, input.bottom, input.clearance, input.retract),
+        heights: heights(input.top, bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
@@ -194,7 +197,7 @@ pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> R
         ramp_angle: opts.ramp_angle.to_radians(),
     };
     let path = contour_with_tabs(&regions, &tool, &params, &opts.leads(), &opts.tabs, &cut, None).map_err(|e: CamError| remap_fit(e.into(), opts))?;
-    let name = input.name.unwrap_or_else(|| "Contour".into());
+    let name = crate::finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
     let job = Job {
         name,
         tool,
@@ -708,6 +711,11 @@ pub(crate) struct SketchInput {
     tab_width: Option<f64>,
     /// Tab height up from the cut's bottom (mm); by default a third of the depth.
     tab_height: Option<f64>,
+    /// Material left on the floor (mm), for a finishing pass after this one.
+    floor_stock: Option<f64>,
+    /// The finishing pass (see [`crate::PocketInput`]).
+    #[serde(default)]
+    finish: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -952,6 +960,7 @@ fn sketch_input(host: &mut dyn Host, input: &mut SketchInput) -> Result<(serde_j
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
     map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("sketch", e.to_string()))?);
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
+    crate::finishing(&mut map, input.finish, input.floor_stock);
     Ok((map, used))
 }
 

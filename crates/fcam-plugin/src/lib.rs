@@ -622,6 +622,40 @@ pub(crate) fn area_stepover(tool: &Tool, given: Option<f64>, share: f64) -> Resu
     }
 }
 
+/// The bottom a contour or pocket cuts to: `bottom`, or `floor_stock` above it when roughing for
+/// a finishing pass. A finishing pass goes to size, so it takes no floor stock.
+pub(crate) fn rough_bottom(top: f64, bottom: f64, floor_stock: f64, finish: bool) -> Result<f64, EntryError> {
+    if !(floor_stock.is_finite() && floor_stock >= 0.0) {
+        return Err(refuse("floor_stock", "das Aufmaß am Boden muss 0 mm oder mehr sein"));
+    }
+    if floor_stock == 0.0 {
+        return Ok(bottom);
+    }
+    if finish {
+        return Err(refuse("floor_stock", "der Schlichtgang geht auf Maß; das Aufmaß am Boden gehört zum Schruppen davor"));
+    }
+    let raised = bottom + floor_stock;
+    if !(raised < top - 1e-9) {
+        return Err(refuse("floor_stock", "das Aufmaß am Boden muss kleiner als die Tiefe sein"));
+    }
+    Ok(raised)
+}
+
+/// The finishing fields of the contour and pocket entries, handed on to the flat inputs.
+pub(crate) fn finishing(map: &mut serde_json::Map<String, Value>, finish: bool, floor_stock: Option<f64>) {
+    if finish {
+        map.insert("finish".into(), json!(true));
+    }
+    if let Some(f) = floor_stock {
+        map.insert("floor_stock".into(), json!(f));
+    }
+}
+
+/// The operation's name, marked when it is the finishing pass.
+pub(crate) fn finish_name(name: String, finish: bool) -> String {
+    if finish { format!("{name} finish") } else { name }
+}
+
 /// A contour in work coordinates (mm): the part's outline as a polygon or as regions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -652,6 +686,13 @@ pub(crate) struct ContourInput {
     post: String,
     work_offset: Option<u8>,
     name: Option<String>,
+    /// Material left on the floor for a finishing pass (mm): the cut stops that far above `bottom`.
+    #[serde(default)]
+    floor_stock: f64,
+    /// The finishing pass, to size: a contour as before; a pocket's floor at `bottom` in one
+    /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
+    #[serde(default)]
+    finish: bool,
 }
 
 /// A pocket in work coordinates (mm): the area to clear as a polygon with islands, or as regions.
@@ -690,6 +731,13 @@ pub(crate) struct PocketInput {
     post: String,
     work_offset: Option<u8>,
     name: Option<String>,
+    /// Material left on the floor for a finishing pass (mm): the cut stops that far above `bottom`.
+    #[serde(default)]
+    floor_stock: f64,
+    /// The finishing pass, to size: a contour as before; a pocket's floor at `bottom` in one
+    /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
+    #[serde(default)]
+    finish: bool,
 }
 
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
@@ -847,14 +895,15 @@ fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
 pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &[], &input.regions)?;
     let tool = input.tool.tool(ToolKind::FlatEndmill)?;
+    let bottom = rough_bottom(input.top, input.bottom, input.floor_stock, input.finish)?;
     let cut = Cut {
-        heights: heights(input.top, input.bottom, input.clearance, input.retract),
+        heights: heights(input.top, bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
     let params = ContourParams { side: input.side, climb: input.climb, stock_to_leave: input.stock_to_leave, tolerance: TOLERANCE, ramp_angle: 0.0 };
     let path = contour(&regions, &tool, &params, &cut)?;
-    let name = input.name.unwrap_or_else(|| "Contour".into());
+    let name = finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
     let job = Job {
         name,
         tool,
@@ -867,6 +916,24 @@ pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
     plan_one(job, path, &cut.heights)
 }
 
+/// A pocket's finishing pass: first the floor, cleared at the bottom in one level (the tool goes
+/// down through what the roughing cut), then every wall, islands too, along the boundary in the
+/// cut's depth passes. Both straight down: the roughing left only its stock to cut.
+fn pocket_finish(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut) -> Result<fcam_core::Toolpath, EntryError> {
+    let depth = cut.heights.top - cut.heights.bottom;
+    let floor = Cut { stepdown: depth.max(1e-6), ..*cut };
+    let mut path = pocket(regions, tool, &PocketParams { ramp_angle: 0.0, ..*params }, &floor)?;
+    let walls = ContourParams {
+        side: Side::Inside,
+        climb: params.climb,
+        stock_to_leave: params.stock_to_leave,
+        tolerance: params.tolerance,
+        ramp_angle: 0.0,
+    };
+    path.append(contour(regions, tool, &walls, cut)?);
+    Ok(path)
+}
+
 fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
     post_program_plan(pocket_plan(input)?)
 }
@@ -875,8 +942,9 @@ fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
 pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &input.holes, &input.regions)?;
     let tool = input.tool.tool(ToolKind::FlatEndmill)?;
+    let bottom = rough_bottom(input.top, input.bottom, input.floor_stock, input.finish)?;
     let cut = Cut {
-        heights: heights(input.top, input.bottom, input.clearance, input.retract),
+        heights: heights(input.top, bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
@@ -890,8 +958,8 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         tolerance: TOLERANCE,
         ramp_angle: input.ramp_angle.to_radians(),
     };
-    let path = pocket(&regions, &tool, &params, &cut)?;
-    let name = input.name.unwrap_or_else(|| "Pocket".into());
+    let path = if input.finish { pocket_finish(&regions, &tool, &params, &cut)? } else { pocket(&regions, &tool, &params, &cut)? };
+    let name = finish_name(input.name.unwrap_or_else(|| "Pocket".into()), input.finish);
     let job = Job {
         name,
         tool,
@@ -946,7 +1014,7 @@ const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 /// of a struct with a flattened part, so [`flat_input`] does.
 const FLAT_KEYS: &[&str] =
     &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
-const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind"];
+const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
 
@@ -1058,6 +1126,13 @@ pub(crate) struct RectInput {
     side: Option<Side>,
     /// Pocket only: distance between passes (mm).
     stepover: Option<f64>,
+    /// Material left on the wall (mm); by default 0.
+    stock_to_leave: Option<f64>,
+    /// Material left on the floor (mm), for a finishing pass after this one.
+    floor_stock: Option<f64>,
+    /// The finishing pass (see [`PocketInput::finish`]).
+    #[serde(default)]
+    finish: bool,
     #[serde(flatten)]
     flat: Flat,
 }
@@ -1075,6 +1150,14 @@ impl RectInput {
         let mut map = self.flat.common(600.0, 12000.0)?;
         map.insert("polygon".into(), self.polygon()?);
         map.insert("stepdown".into(), json!(self.stepdown.unwrap_or(self.flat.depth)));
+        match self.stock_to_leave {
+            None => {}
+            Some(v) if v.is_finite() && v >= 0.0 => {
+                map.insert("stock_to_leave".into(), json!(v));
+            }
+            Some(_) => return Err(refuse("stock_to_leave", "das Aufmaß muss 0 mm oder mehr sein")),
+        }
+        finishing(&mut map, self.finish, self.floor_stock);
         Ok(map)
     }
 }
@@ -1423,6 +1506,78 @@ mod tests {
         for (x, y) in feed_ends(&island) {
             assert!(!(x > 12.0 + 1e-6 && x < 28.0 - 1e-6 && y > 7.0 + 1e-6 && y < 23.0 - 1e-6), "a cut ends on the island at {x} {y}");
         }
+    }
+
+    /// Where every feed move of a program ends, in X, Y and Z, modal values carried over.
+    fn feed_points(gcode: &str) -> Vec<[f64; 3]> {
+        let (mut at, mut feeding) = ([0.0; 3], false);
+        let mut ends = Vec::new();
+        for line in gcode.lines() {
+            let line = line.split(['(', ';']).next().unwrap_or("");
+            match word(line, 'G').map(|g| g as i64) {
+                Some(0) => feeding = false,
+                Some(1..=3) => feeding = true,
+                _ => {}
+            }
+            let new = [word(line, 'X'), word(line, 'Y'), word(line, 'Z')];
+            for (a, n) in at.iter_mut().zip(new) {
+                *a = n.unwrap_or(*a);
+            }
+            if feeding && new.iter().any(Option::is_some) {
+                ends.push(at);
+            }
+        }
+        ends
+    }
+
+    #[test]
+    fn roughing_leaves_floor_stock_and_the_finishing_pass_cuts_the_floor_then_the_walls_to_size() {
+        // Roughing: 0.5 mm on the floor and 0.3 mm on the walls of the 40 × 30 pocket, 4 deep.
+        let mut rough = pocket_square();
+        rough["floor_stock"] = json!(0.5);
+        rough["stock_to_leave"] = json!(0.3);
+        let pts = feed_points(&gcode("pocket", rough.clone()));
+        let lowest = pts.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+        assert!((lowest + 3.5).abs() < 1e-6, "the roughing stops 0.5 above Z -4: {lowest}");
+        assert!(pts.iter().all(|p| p[0] >= 3.3 - 1e-6 && p[0] <= 36.7 + 1e-6), "0.3 mm stays on the walls");
+
+        // Finishing: the floor at Z -4 in one level, then the walls in two passes (stepdown 2),
+        // the tool's edge on the wall.
+        let mut finish = pocket_square();
+        finish["finish"] = json!(true);
+        let out = run("pocket", finish.clone()).unwrap();
+        let g = out["gcode"].as_str().unwrap();
+        assert_eq!(out["readback"]["within"], true);
+        assert!(g.contains("Pocket finish"), "{g}");
+        let mut levels: Vec<f64> = feed_points(g).iter().map(|p| p[2]).filter(|z| *z < -1e-6).collect();
+        levels.dedup();
+        assert_eq!(levels, [-4.0, -2.0, -4.0], "{g}");
+        let walls: Vec<[f64; 3]> = feed_points(g).into_iter().filter(|p| (p[2] + 2.0).abs() < 1e-6).collect();
+        assert!(!walls.is_empty());
+        let on_wall = |p: &[f64; 3]| [p[0] - 3.0, p[0] - 37.0, p[1] - 3.0, p[1] - 27.0].iter().any(|d| d.abs() < 1e-6);
+        assert!(walls.iter().all(on_wall), "the wall pass runs a radius off the walls: {walls:?}");
+
+        // With an island, the wall pass goes round it too.
+        let mut island = finish.clone();
+        island["holes"] = json!([[[15, 10], [25, 10], [25, 20], [15, 20]]]);
+        let pts = feed_points(&gcode("pocket", island));
+        assert!(pts.iter().any(|p| (p[2] + 2.0).abs() < 1e-6 && (p[0] - 12.0).abs() < 1e-6), "the island's wall at X 12");
+
+        // A finishing pass takes no floor stock; a floor stock is less than the depth.
+        let mut both = finish;
+        both["floor_stock"] = json!(0.2);
+        assert_eq!(run("pocket", both).unwrap_err().field, "floor_stock");
+        rough["floor_stock"] = json!(4);
+        assert_eq!(run("pocket", rough.clone()).unwrap_err().field, "floor_stock");
+        rough["floor_stock"] = json!(-1);
+        assert_eq!(run("pocket", rough).unwrap_err().field, "floor_stock");
+        // A contour roughs to the floor stock and finishes as before, marked as the finish.
+        let mut contour = square();
+        contour["floor_stock"] = json!(1);
+        assert!(gcode("contour", contour).contains("Z-4") && !gcode("contour", square()).contains("Z-4"));
+        let mut contour = square();
+        contour["finish"] = json!(true);
+        assert!(gcode("contour", contour).contains("Contour finish"));
     }
 
     #[test]

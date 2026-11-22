@@ -44,6 +44,8 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "tabs",
     "tab_width",
     "tab_height",
+    "floor_stock",
+    "finish",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -88,6 +90,11 @@ pub(crate) struct ModelEdgesInput {
     tab_width: Option<f64>,
     /// Tab height up from the cut's bottom (mm); by default a third of the depth.
     tab_height: Option<f64>,
+    /// Material left on the floor (mm), for a finishing pass after this one.
+    floor_stock: Option<f64>,
+    /// The finishing pass (see [`crate::PocketInput`]).
+    #[serde(default)]
+    finish: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -293,6 +300,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
     map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("edges", e.to_string()))?);
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
+    crate::finishing(&mut map, input.finish, input.floor_stock);
     let kind = input.kind.unwrap_or(Kind::Contour);
     let side = input.side.unwrap_or(Side::Outside);
     let opts = MillingOptions::new(
