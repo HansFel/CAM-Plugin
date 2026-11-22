@@ -167,6 +167,14 @@ impl Host for Turned<'_> {
     fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
         self.host.read_file(grant, path)
     }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.document_part(offset, len)
+    }
+
+    fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
+        self.host.open_form(entry, params)
+    }
 }
 
 #[cfg(test)]

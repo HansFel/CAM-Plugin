@@ -26,10 +26,11 @@ const MAX_EDGES: usize = 2_000;
 const CLEARANCE_GAP: f64 = 10.0;
 
 /// The keys of [`ModelEdgesInput`] besides [`Flat`]'s: every key of [`model::SKETCH_KEYS`] except
-/// `sketch`, plus `body`, `edges` and `face`.
+/// `sketch`, plus `body`, `edges`, `edge_names` and `face`.
 pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "body",
     "edges",
+    "edge_names",
     "face",
     "profiles",
     "stepdown",
@@ -55,6 +56,12 @@ pub(crate) struct ModelEdgesInput {
     body: String,
     /// Edge indices (`"3, 7, 12"`); exactly one of `edges` and `face`.
     edges: Option<String>,
+    /// The edges' names from `model.edges`, one per index, as FCam records them when the edges
+    /// are picked (0.21 on). When given, a name decides which edge is meant: an edge the model
+    /// numbers differently now is still found, and one the model no longer has is refused, so
+    /// a changed model never has another edge machined in its place.
+    #[serde(default)]
+    edge_names: Option<Vec<String>>,
     /// A face name from `model.faces`: every edge around it.
     face: Option<String>,
     /// Accepted because the grouped `sketch` entry's key list has it; ignored here.
@@ -110,6 +117,34 @@ struct EdgeRow {
     end: Option<[f64; 3]>,
 }
 
+/// The recorded edges by their names: each name must be exactly one of the body's edges now. The
+/// index beside it is what the edge was numbered when it was picked; the model may number it
+/// differently since, and the name decides.
+fn named_edges<'a>(rows: &'a [EdgeRow], body: &str, indices: &[usize], names: &[String]) -> Result<Vec<&'a EdgeRow>, EntryError> {
+    if names.len() != indices.len() {
+        return Err(refuse("edges", format!("{} Kantennummern, aber {} Kantennamen; die Kanten neu auswählen", indices.len(), names.len())));
+    }
+    let mut chosen = Vec::with_capacity(names.len());
+    for (index, name) in indices.iter().zip(names) {
+        let mut found = rows.iter().filter(|r| r.name.as_deref() == Some(name.as_str()));
+        match (found.next(), found.next()) {
+            (Some(row), None) => chosen.push(row),
+            (None, _) => {
+                return Err(refuse(
+                    "edges",
+                    format!(
+                        "die gewählte Kante {index} (`{name}`) gibt es in `{body}` nicht mehr: das Modell hat sich geändert; die Kanten neu auswählen"
+                    ),
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(refuse("edges", format!("`{body}` hat mehrere Kanten namens `{name}`; die Kanten neu auswählen")));
+            }
+        }
+    }
+    Ok(chosen)
+}
+
 /// The `sketch` entry with `edges` or `face` given: contour or pocket from model edges or a model
 /// face.
 pub(crate) fn model_edges(host: &mut dyn Host, input: ModelEdgesInput) -> Result<Value, EntryError> {
@@ -141,17 +176,24 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     // The chosen edges: the indices given, or every edge around the face.
     let chosen: Vec<&EdgeRow> = match (given_edges, given_face) {
         (Some(list), _) => {
-            let mut rows = Vec::new();
+            let mut indices = Vec::new();
             for part in list.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
                 let index: usize =
                     part.parse().map_err(|_| refuse("edges", format!("`{part}` ist keine Kantennummer; sie sind z. B. `3, 7, 12`")))?;
-                rows.push(
-                    *by_index.get(&index).ok_or_else(|| {
-                        refuse("edges", format!("Kante {index} gibt es nicht; `{}` hat 0 bis {}", input.body, reply.edges.len() - 1))
-                    })?,
-                );
+                indices.push(index);
             }
-            rows
+            match input.edge_names.as_deref() {
+                Some(names) => named_edges(&reply.edges, &input.body, &indices, names)?,
+                None => {
+                    let mut rows = Vec::new();
+                    for index in indices {
+                        rows.push(*by_index.get(&index).ok_or_else(|| {
+                            refuse("edges", format!("Kante {index} gibt es nicht; `{}` hat 0 bis {}", input.body, reply.edges.len() - 1))
+                        })?);
+                    }
+                    rows
+                }
+            }
         }
         (None, Some(face)) => {
             let rows: Vec<&EdgeRow> =

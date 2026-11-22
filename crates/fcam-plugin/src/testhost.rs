@@ -14,6 +14,18 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
+    /// Up to `len` bytes (at most 1 MiB) of the main document's saved JSON from `offset`, as
+    /// `storage.get-document` gives them: empty past its end or without a document.
+    pub(crate) fn part(&self, offset: u64, len: u32) -> Vec<u8> {
+        if self.document.is_null() {
+            return Vec::new();
+        }
+        let bytes = serde_json::to_vec(&self.document).unwrap_or_default();
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
+        let end = start.saturating_add(len.min(1024 * 1024) as usize).min(bytes.len());
+        bytes[start..end].to_vec()
+    }
+
     /// Answers a `storage.*` command, or `None` for every other command.
     pub(crate) fn handle(&mut self, command: &str, args: &Value) -> Option<Result<Value, EntryError>> {
         match command {

@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 struct Folder {
     storage: Storage,
     files: BTreeMap<(String, String), Vec<u8>>,
+    /// The parts read through `get-document`, once the host has it (SolidCraft 0.46.1 on); `None`
+    /// for a host without it.
+    parts: Option<usize>,
 }
 
 impl Host for Folder {
@@ -26,6 +29,12 @@ impl Host for Folder {
             .get(&(grant.into(), path.into()))
             .cloned()
             .ok_or_else(|| EntryError::host(super::READ_FILE, format!("files.read:{grant}: {path}: no such file")))
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        let Some(parts) = self.parts.as_mut() else { return Ok(None) };
+        *parts += 1;
+        Ok(Some(self.storage.part(offset, len)))
     }
 }
 
@@ -86,7 +95,7 @@ fn a_new_setup_writes_a_versioned_job_into_the_design() {
     assert!(folder.files.is_empty(), "no job file in the folder: {:?}", folder.files.keys());
     assert_eq!(
         folder.storage.document,
-        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 4, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
+        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 5, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
     );
 }
 
@@ -105,17 +114,30 @@ fn several_jobs_share_the_design_and_a_saved_job_keeps_no_old_field() {
 }
 
 #[test]
-fn the_design_document_is_read_in_one_call_and_one_past_a_reply_is_refused_by_name() {
-    // SolidCraft 0.46.1 retired `storage.get`'s parts (the test host refuses them as it does):
-    // the document comes in one plain call, here with 900 KB of a job-free key beside the job.
+fn the_design_document_is_read_in_parts_and_without_them_in_one_reply() {
+    // SolidCraft 0.46.1 gives a plugin's main document in parts of 1 MiB (`get-document`): 1.6 MB
+    // of a job-free key beside the job come in two parts and an empty one.
     let mut folder = platte();
-    folder.storage.document["padding"] = json!("x".repeat(900_000));
+    folder.parts = Some(0);
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
     let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
     assert_eq!(listed["tools"].as_array().unwrap().len(), 2);
-    // Past the 1 MiB one reply may be, FCam says so on `job` instead of failing in the host.
-    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    assert_eq!(folder.parts, Some(3));
+    // A design without FCam data is an empty part: no job, and the hint how to start one.
+    let mut empty = Folder { parts: Some(0), ..Folder::default() };
+    let e = run(&mut empty, "setup", json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("files.read-file"));
+    // Past the host's 16 MiB FCam says so on `job`.
+    folder.storage.document["padding"] = json!("x".repeat(17_000_000));
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert_eq!(e.field, "job");
+    assert!(e.reason.contains("größer als 16 MiB"), "{e:?}");
+    // A host without parts gives the document in one `storage.get` reply, of at most 1 MiB.
+    folder.parts = None;
+    folder.storage.document["padding"] = json!("x".repeat(900_000));
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("größer als 1 MiB"), "{e:?}");
 }
 
@@ -328,11 +350,11 @@ fn the_setups_work_offset_reaches_the_program() {
 fn a_saved_job_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
     let mut folder = platte();
     let mut job = folder.job("Platte");
-    job["version"] = json!(5);
+    job["version"] = json!(6);
     folder.storage.put_job("Platte", job.clone());
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
     assert!(e.reason.contains("neueren FCam"), "{}", e.reason);
-    job["version"] = json!(4);
+    job["version"] = json!(5);
     job["stock"] = json!({});
     folder.storage.put_job("Platte", job);
     let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
@@ -392,7 +414,7 @@ fn a_version_1_job_is_read_as_its_first_setup_and_written_back_as_the_current_ve
     // The first change writes the new layout.
     run(&mut folder, "job", json!({"job": "Alt", "kind": "rename", "number": 1, "name": "Kontur"})).unwrap();
     let job = folder.job("Alt");
-    assert_eq!(job["version"], 4);
+    assert_eq!(job["version"], 5);
     assert_eq!(job["setups"][0]["name"], "Aufspannung 1");
     assert_eq!(job["setups"][0]["coolant"], true);
     assert_eq!(job["setups"][0]["operations"][0]["name"], "Kontur");
@@ -759,7 +781,7 @@ fn a_version_2_zero_is_read_as_its_axes_and_a_setup_change_without_one_keeps_it(
     // A change that names no zero keeps it; one coordinate changes only its axis.
     run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc"})).unwrap();
     assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 3.0]));
-    assert_eq!(folder.job("Platte")["version"], 4);
+    assert_eq!(folder.job("Platte")["version"], 5);
     run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 7.5})).unwrap();
     assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 7.5]));
 }

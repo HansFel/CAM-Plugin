@@ -2,7 +2,7 @@
 //!
 //! The entries are plain functions from JSON to JSON ([`execute`]), so they are tested natively.
 //! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
-//! (`wit/plugin.wit`, taken unchanged from SolidCraft), for the app's plugin host to call.
+//! (`wit/plugin.wit`, `craft:plugin@0.2.0`, taken unchanged from SolidCraft), for the app's plugin host to call.
 //!
 //! Most entries read only their parameters. The `model-*` and `sketch` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
@@ -111,7 +111,32 @@ pub trait Host {
         let _ = (grant, path);
         Err(EntryError::host(job::READ_FILE, "this host has no folders to read from"))
     }
+
+    /// Up to `len` bytes of FCam's main document in the open design, its saved JSON, from
+    /// `offset`: `craft:plugin/storage.get-document` on `wasm32`; empty past its end or when the
+    /// design has none. `None`: this host has no such call, and [`job::read_document`] asks
+    /// `storage.get` instead.
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        let _ = (offset, len);
+        Ok(None)
+    }
+
+    /// Asks the app to open entry `entry`'s form filled with `params`, after this run:
+    /// `craft:plugin/forms.open` on `wasm32`. A program's call (a script, an agent) gets the app's
+    /// refusal, as a host without forms does.
+    fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
+        let _ = (entry, params);
+        Err(EntryError::host(OPEN_FORM, "only the app opens forms; run the entry with its fields instead"))
+    }
 }
+
+/// The host call that opens a filled form (`forms@0.1`).
+pub(crate) const OPEN_FORM: &str = "forms.open";
+/// An operation entry's field that replaces operation N of the current setup instead of adding one
+/// (what `job`'s `edit` form sends back).
+pub(crate) const REPLACE: &str = "replace";
+/// The selection fields an operation keeps with its record.
+const PICK_FIELDS: &[&str] = &[selection::PICKS, selection::DEPTH_AT];
 
 /// The host call that writes into the granted folder (`job::CAM_GRANT`).
 const WRITE_FILE: &str = "files.write-file";
@@ -194,6 +219,9 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let mut save = true;
+    let mut replace: Option<usize> = None;
+    let mut picks_before: Option<(serde_json::Map<String, Value>, Vec<String>)> = None;
+    let mut picked: Option<job::Picked> = None;
     let (file, job_name, add) = match params.as_object_mut() {
         Some(fields) => {
             let file = program_file(fields.remove("file").unwrap_or(Value::Null))?;
@@ -205,6 +233,15 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             }
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
             if OPERATION_ENTRIES.contains(&entry) {
+                replace = replace_number(fields.remove(REPLACE))?;
+                // The picks as the app sent them, before they are turned and read, and the fields
+                // there were before, so the job's record knows which fields came from them.
+                let raw: serde_json::Map<String, Value> = PICK_FIELDS
+                    .iter()
+                    .filter_map(|k| fields.get(*k).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).map(|v| ((*k).to_owned(), v.clone())))
+                    .collect();
+                let before: Vec<String> = fields.keys().cloned().collect();
+                picks_before = Some((raw, before));
                 // In a job the current setup's orientation turns the picked geometry and every
                 // model reply into the setup's frame (`turn`).
                 let turn = match job_name.as_ref().and_then(Value::as_str) {
@@ -229,6 +266,10 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             if entry == "setup" {
                 zero_from_selection(host, fields)?;
             }
+            if let Some((raw, before)) = picks_before.take().filter(|(raw, _)| !raw.is_empty()) {
+                let filled = fields.keys().filter(|k| !before.contains(k)).cloned().collect();
+                picked = Some(job::Picked { fields: raw, filled });
+            }
             (file, job_name, add)
         }
         None => (None, None, None),
@@ -240,8 +281,9 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 None => true,
                 Some(v) => v.as_bool().ok_or_else(|| refuse("add", "ist ja oder nein"))?,
             };
-            in_job(host, entry, &name, add, params)?
+            in_job(host, entry, &name, Change { add, replace, picked }, params)?
         }
+        None if replace.is_some() => return Err(refuse(REPLACE, "ersetzt eine Bearbeitung eines Jobs: `job` angeben")),
         None => run_entry(host, entry, params)?,
     };
     if let Some(name) = file {
@@ -279,14 +321,46 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
     Ok(())
 }
 
+/// `replace`'s value: none, or an operation number from 1.
+fn replace_number(value: Option<Value>) -> Result<Option<usize>, EntryError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n >= 1)
+            .map(Some)
+            .ok_or_else(|| refuse(REPLACE, "die Nummer der Bearbeitung, die ersetzt wird, ab 1")),
+    }
+}
+
+/// What an operation run in a job does to the job: `add` appends it to the current setup,
+/// `replace` puts it in place of operation N there instead; `picked` goes with its record.
+struct Change {
+    add: bool,
+    replace: Option<usize>,
+    picked: Option<job::Picked>,
+}
+
 /// Runs an operation entry with the job's current setup and its tools, shows its program and,
-/// with `add`, appends it to that setup.
-fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value) -> Result<Value, EntryError> {
+/// with `add`, appends it to that setup (with `replace`, puts it in place of that operation).
+fn in_job(host: &mut dyn Host, entry: &str, name: &str, change: Change, params: Value) -> Result<Value, EntryError> {
     let mut job = job::load(host, name)?;
     let Value::Object(mut recorded) = params else {
         return Err(refuse("params", "the fields must be a JSON object"));
     };
     let s = job.setup_index(None)?;
+    // The operation replaced: it must be there and be made by this entry.
+    if let Some(n) = change.replace {
+        let setup = &job.setups[s];
+        match setup.operations.get(n - 1) {
+            Some(op) if op.entry == entry => {}
+            Some(op) => {
+                return Err(refuse(REPLACE, format!("Bearbeitung {n} in `{}` ist eine `{}`, keine `{entry}`", setup.name, op.entry)));
+            }
+            None => return Err(refuse(REPLACE, format!("`{}` hat {} Bearbeitungen, nicht {n}", setup.name, setup.operations.len()))),
+        }
+    }
     let zero = job::setup_zero(host, &job, s)?;
     // A tool the job lacks comes from the library; a hole entry without one chooses it.
     let picked = toolpick::tool_for(host, &mut job, s, zero, entry, &mut recorded)?;
@@ -299,8 +373,22 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, add: bool, params: Value
     if let Some(picked) = picked {
         result["tool"] = picked;
     }
-    if add {
-        job.setups[s].operations.push(job::OperationRecord { name: op_name, entry: entry.into(), skip: false, params: recorded });
+    if let Some(n) = change.replace {
+        // In place: it keeps its name (the user may have renamed it) and whether it is skipped.
+        if let Some(op) = job.setups[s].operations.get_mut(n - 1) {
+            op.params = recorded;
+            op.picked = change.picked;
+        }
+        job::save(host, &job)?;
+        result["job"] = json!({"name": job.name, "setup": job.setups[s].name, "number": n, "replaced": true});
+    } else if change.add {
+        job.setups[s].operations.push(job::OperationRecord {
+            name: op_name,
+            entry: entry.into(),
+            skip: false,
+            params: recorded,
+            picked: change.picked,
+        });
         job::save(host, &job)?;
         let setup = &job.setups[s];
         result["job"] = json!({"name": job.name, "setup": setup.name, "number": setup.operations.len()});
@@ -356,6 +444,7 @@ const SKETCH_ENTRY_KEYS: &[&str] = &[
     "sketch",
     "body",
     "edges",
+    "edge_names",
     "face",
     "profiles",
     "stepdown",
@@ -385,7 +474,7 @@ fn sketch_route(params: Value) -> (Value, bool) {
         Some(_) => true,
     };
     let model = (given(&map, "edges") || given(&map, "face")) && !given(&map, "sketch");
-    let other: &[&str] = if model { &["sketch"] } else { &["body", "edges", "face"] };
+    let other: &[&str] = if model { &["sketch"] } else { &["body", "edges", "edge_names", "face"] };
     for key in other {
         if !given(&map, key) {
             map.remove(*key);
@@ -1073,6 +1162,7 @@ mod guest {
             PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) => s.clone(),
             PluginError::CommandFailed(f) => f.reason.clone(),
             PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
+            PluginError::Unsupported(s) => s.clone(),
             PluginError::Cancelled => "cancelled".into(),
         }
     }
@@ -1108,6 +1198,16 @@ mod guest {
                 };
                 super::EntryError::host(super::WRITE_FILE, reason)
             })
+        }
+
+        fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, super::EntryError> {
+            craft::plugin::storage::get_document(None, offset, len)
+                .map(Some)
+                .map_err(|e| super::EntryError::host("storage.get-document", describe(&e)))
+        }
+
+        fn open_form(&mut self, entry: &str, params: Value) -> Result<(), super::EntryError> {
+            craft::plugin::forms::open(entry, &params.to_string()).map_err(|e| super::EntryError::host(super::OPEN_FORM, describe(&e)))
         }
     }
 

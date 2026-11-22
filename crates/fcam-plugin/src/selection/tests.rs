@@ -16,6 +16,8 @@ struct Picks {
     storage: Storage,
     /// The commands run besides `selection.get`, in order.
     calls: Vec<String>,
+    /// The forms `forms.open` was asked to open: entry and fields.
+    forms: Vec<(String, Value)>,
 }
 
 impl Host for Picks {
@@ -60,6 +62,11 @@ impl Host for Picks {
 
     fn write_file(&mut self, _: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
         self.files.insert(path.into(), data.to_vec());
+        Ok(())
+    }
+
+    fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
+        self.forms.push((entry.into(), params));
         Ok(())
     }
 }
@@ -245,25 +252,31 @@ fn selected_hole_walls_become_positions_once_each() {
 #[test]
 fn selected_model_edges_or_one_planar_face_stand_for_the_sketch() {
     let edge = |i: u64| json!({"kind": "edge", "body": "Body1", "index": i, "name": "a|b"});
-    let mut host = picks(json!([edge(4), edge(2), edge(4), {"kind": "vertex", "body": "Body1", "point": [0, 0, 0]}]));
+    let mut host = picks(json!([edge(5), edge(3), edge(5), {"kind": "vertex", "body": "Body1", "point": [0, 0, 0]}]));
     let items = picked(&mut host).unwrap();
-    assert_eq!(edge_indices(&items), vec![4, 2]);
+    assert_eq!(edge_indices(&items), vec![5, 3]);
     let mut f = fields(json!({"depth": 2}));
-    fill_model_edges(&items, &mut f).unwrap();
-    assert_eq!((f["body"].as_str(), f["edges"].as_str(), f.get("face")), (Some("Body1"), Some("4, 2"), None));
+    fill_model_edges(&mut host, &items, &mut f).unwrap();
+    assert_eq!((f["body"].as_str(), f["edges"].as_str(), f.get("face")), (Some("Body1"), Some("5, 3"), None));
+    // Their names now, in pick order, so a job finds the same edges after the model changes.
+    assert_eq!(f["edge_names"], json!(["c|d", "a|b"]));
+    // An edge the model no longer has is refused on the selection field.
+    let items = picked(&mut picks(json!([edge(4)]))).unwrap();
+    assert!(fill_model_edges(&mut host, &items, &mut fields(json!({}))).unwrap_err().reason.contains("keine Kante 4"));
 
-    let items = picked(&mut picks(json!([top_face()]))).unwrap();
+    let mut host = picks(json!([top_face()]));
+    let items = picked(&mut host).unwrap();
     assert_eq!(plane_face(&items).unwrap().as_deref(), Some("Extrude1.end"));
     let mut f = fields(json!({}));
-    fill_model_edges(&items, &mut f).unwrap();
-    assert_eq!((f["face"].as_str(), f.get("edges")), (Some("Extrude1.end"), None));
+    fill_model_edges(&mut host, &items, &mut f).unwrap();
+    assert_eq!((f["face"].as_str(), f.get("edges"), f.get("edge_names")), (Some("Extrude1.end"), None, None));
 
     // A hole wall is no planar face; edges and a face together, two faces, or a face without a
     // name are refused by field; nothing usable says what to pick.
     let items = picked(&mut picks(json!([hole_wall()]))).unwrap();
-    assert_eq!(fill_model_edges(&items, &mut fields(json!({}))).unwrap_err().field, "sketch");
+    assert_eq!(fill_model_edges(&mut host, &items, &mut fields(json!({}))).unwrap_err().field, "sketch");
     let items = picked(&mut picks(json!([top_face(), edge(1)]))).unwrap();
-    assert_eq!(fill_model_edges(&items, &mut fields(json!({}))).unwrap_err().field, "edges");
+    assert_eq!(fill_model_edges(&mut host, &items, &mut fields(json!({}))).unwrap_err().field, "edges");
     let items = picked(&mut picks(json!([top_face(), top_face()]))).unwrap();
     assert_eq!(plane_face(&items).unwrap_err().field, "face");
     let unnamed = json!({"kind": "face", "body": "Body1", "surface": {"type": "plane", "point": [0, 0, 0], "normal": [0, 0, 1]}});
@@ -312,9 +325,10 @@ fn a_picked_face_is_named_from_model_faces_and_a_hole_wall_gives_its_position() 
 #[test]
 fn picked_edges_stand_for_the_sketch_and_a_typed_field_still_wins() {
     let edge = |i: u64| json!({"type": "edge", "body": "Body1", "index": i, "point": [0, 0, 20]});
-    let mut f = fields(json!({"geometry": [edge(4), edge(2)], "depth": 2}));
+    let mut f = fields(json!({"geometry": [edge(7), edge(3)], "depth": 2}));
     fill(&mut picks(json!([])), "sketch", &mut f).unwrap();
-    assert_eq!((f["body"].as_str(), f["edges"].as_str()), (Some("Body1"), Some("4, 2")));
+    assert_eq!((f["body"].as_str(), f["edges"].as_str()), (Some("Body1"), Some("7, 3")));
+    assert_eq!(f["edge_names"], json!(["e|f", "a|b"]));
 
     let mut f = fields(json!({"geometry": [pick_face(0)], "body": "Body7"}));
     fill(&mut picks(json!([])), "model-face", &mut f).unwrap();
@@ -380,4 +394,74 @@ fn the_depth_comes_from_one_horizontal_face_straight_edge_or_point() {
         let e = z(pick.clone()).unwrap_err();
         assert_eq!(e.field, "depth_at", "{pick}: {e:?}");
     }
+}
+
+#[test]
+fn an_operation_keeps_its_picks_and_its_form_opens_with_them_and_replaces_it_in_place() {
+    let mut host = picks(json!([]));
+    let run = |host: &mut Picks, entry: &str, params: Value| {
+        execute_with(host, entry, &params.to_string()).map(|r| serde_json::from_str::<Value>(&r).unwrap())
+    };
+    run(&mut host, "setup", json!({"job": "Platte", "new": true})).unwrap();
+    run(&mut host, "tool", json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5})).unwrap();
+    let p1 = json!({"type": "external_sketch_point", "sketch": 10, "id": "p1"});
+    let p2 = json!({"type": "external_sketch_point", "sketch": 10, "id": "p2"});
+    run(&mut host, "hole-pattern", json!({"job": "Platte", "geometry": [p1], "depth": 3, "tool_number": 1})).unwrap();
+    run(&mut host, "job", json!({"job": "Platte", "kind": "rename", "number": 1, "name": "Bohrung oben"})).unwrap();
+    let op = host.storage.job("Platte")["setups"][0]["operations"][0].clone();
+    // The job plans with the filled field; the picks go with the record, with what they filled.
+    assert_eq!(op["params"]["at"], "5, 5");
+    assert_eq!(op["picked"], json!({"fields": {"geometry": [p1]}, "filled": ["at"]}));
+
+    // `edit` asks the app for the operation's form: its fields, the picks in place of what
+    // they filled, the job, and `replace`.
+    run(&mut host, "job", json!({"job": "Platte", "kind": "edit", "number": 1})).unwrap();
+    let (entry, form) = host.forms.pop().unwrap();
+    assert_eq!(entry, "hole-pattern");
+    assert_eq!((form["geometry"].clone(), form.get("at"), form["depth"].clone()), (json!([p1]), None, json!(3)));
+    assert_eq!((form["job"].as_str(), form["replace"].as_u64(), form["add"].as_bool()), (Some("Platte"), Some(1), Some(true)));
+
+    // Apply with another point: the operation changes in place, keeps its name, stays one.
+    let mut applied = form.clone();
+    applied["geometry"] = json!([p2]);
+    let reply = run(&mut host, "hole-pattern", applied).unwrap();
+    assert_eq!((reply["job"]["number"].as_u64(), reply["job"]["replaced"].as_bool()), (Some(1), Some(true)));
+    let ops = host.storage.job("Platte")["setups"][0]["operations"].clone();
+    assert_eq!(ops.as_array().unwrap().len(), 1);
+    assert_eq!((ops[0]["name"].as_str(), ops[0]["params"]["at"].as_str()), (Some("Bohrung oben"), Some("30, 10")));
+    assert_eq!(ops[0]["picked"]["fields"]["geometry"], json!([p2]));
+
+    // `replace` names an operation of this entry in the current setup, and needs the job.
+    let mut wrong = |extra: Value| {
+        let mut p = json!({"job": "Platte", "at": "1, 1", "depth": 3, "tool_number": 1});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut host, "hole-pattern", p).unwrap_err()
+    };
+    assert!(wrong(json!({"replace": 2})).reason.contains("nicht 2"));
+    assert_eq!(wrong(json!({"replace": 0})).field, "replace");
+    let mut alone = json!({"at": "1, 1", "depth": 3, "tool_number": 1, "tool_diameter": 5, "replace": 1});
+    assert_eq!(run(&mut host, "hole-pattern", alone.take()).unwrap_err().field, "replace");
+    run(&mut host, "rect", json!({"job": "Platte", "length": 10, "width": 10, "depth": 1, "tool_number": 1, "replace": 1})).unwrap_err();
+}
+
+#[test]
+fn edit_outside_the_app_says_how_a_script_changes_the_operation() {
+    // A program's call gets the host's refusal of `forms.open`; FCam names `replace`.
+    #[derive(Default)]
+    struct Script(Picks);
+    impl Host for Script {
+        fn run(&mut self, command: &str, params: Value) -> Result<Value, EntryError> {
+            self.0.run(command, params)
+        }
+    }
+    let mut host = Script::default();
+    let run = |host: &mut Script, entry: &str, params: Value| execute_with(host, entry, &params.to_string());
+    run(&mut host, "setup", json!({"job": "Platte", "new": true})).unwrap();
+    run(&mut host, "tool", json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5})).unwrap();
+    run(&mut host, "hole-pattern", json!({"job": "Platte", "at": "5, 5", "depth": 3, "tool_number": 1})).unwrap();
+    let e = run(&mut host, "job", json!({"job": "Platte", "kind": "edit", "number": 1})).unwrap_err();
+    assert_eq!(e.field, "kind");
+    assert!(e.reason.contains("replace: 1"), "{e:?}");
+    let e = run(&mut host, "job", json!({"job": "Platte", "kind": "edit", "number": 2})).unwrap_err();
+    assert_eq!(e.field, "number");
 }

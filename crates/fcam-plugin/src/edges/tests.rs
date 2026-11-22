@@ -267,3 +267,31 @@ fn leads_and_tabs_work_on_model_edges_too_and_still_read_back() {
     .unwrap_err();
     assert_eq!(e.field, "tabs");
 }
+
+#[test]
+fn recorded_edge_names_find_the_same_edges_after_the_model_numbers_them_anew_or_refuse() {
+    let names: Vec<String> = (0..4).map(|i| format!("Extrude1.end|Extrude1.side{i}")).collect();
+    let all = json!({"body": "Body1", "edges": "0, 1, 2, 3", "edge_names": names, "depth": 5, "tool_diameter": 6});
+    let before = gcode(&run(&mut host_with(rect_face_edges()), all.clone()).unwrap());
+    // The model now lists a new edge first, so every rim edge's number is one higher: by its
+    // index the job would cut edges 0 to 3 of the new list (one of them the new edge); by the
+    // recorded names it cuts the same rim as before.
+    let mut renumbered = vec![line_edge(0, "Pocket1.floor|Pocket1.wall0", [10.0, 10.0, 4.0], [20.0, 10.0, 4.0])];
+    for (i, mut row) in rect_face_edges().into_iter().enumerate() {
+        row["index"] = json!(i + 1);
+        renumbered.push(row);
+    }
+    assert_eq!(gcode(&run(&mut host_with(renumbered.clone()), all.clone()).unwrap()), before);
+    // Without names (a job of FCam up to 0.20) the numbers still decide, as they did.
+    let numbers_only = json!({"body": "Body1", "edges": "1, 2, 3, 4", "depth": 5, "tool_diameter": 6});
+    assert_eq!(gcode(&run(&mut host_with(renumbered.clone()), numbers_only).unwrap()), before);
+    // An edge the model no longer has is refused by name, never replaced by another.
+    renumbered.remove(2);
+    let e = run(&mut host_with(renumbered), all.clone()).unwrap_err();
+    assert_eq!(e.field, "edges");
+    assert!(e.reason.contains("Extrude1.end|Extrude1.side1") && e.reason.contains("nicht mehr"), "{}", e.reason);
+    // Names and numbers that do not pair up are refused.
+    let mut odd = all;
+    odd["edge_names"] = json!(["Extrude1.end|Extrude1.side0"]);
+    assert_eq!(run(&mut host_with(rect_face_edges()), odd).unwrap_err().field, "edges");
+}

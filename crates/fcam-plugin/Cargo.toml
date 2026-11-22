@@ -1,6 +1,6 @@
 [package]
 name = "fcam-plugin"
-description = "FCam as a SolidCraft command plugin (craft:plugin@0.1.0)"
+description = "FCam as a SolidCraft command plugin (craft:plugin@0.2.0)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

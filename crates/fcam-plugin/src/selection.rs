@@ -574,7 +574,7 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         fields.insert("at".into(), Value::String(at));
     }
     if wants_sketch && model_edges && sketch(&items)?.is_none() {
-        return fill_model_edges(&items, fields);
+        return fill_model_edges(host, &items, fields);
     }
     if wants_sketch {
         let name =
@@ -594,9 +594,10 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
 }
 
 /// For an entry that machines a sketch or model edges, with nothing typed and no sketch curve
-/// selected: the selected edges of one body fill `body` and `edges`, else one selected planar
-/// face fills `body` and `face`.
-fn fill_model_edges(items: &[Item], fields: &mut Map<String, Value>) -> Result<(), EntryError> {
+/// selected: the selected edges of one body fill `body` and `edges` (and `edge_names`, their
+/// names now, so a job finds the same edges after the model changes), else one selected planar
+/// face fills `body` and `face` (a face is kept by its name).
+fn fill_model_edges(host: &mut dyn Host, items: &[Item], fields: &mut Map<String, Value>) -> Result<(), EntryError> {
     let edges = edge_indices(items);
     let face = plane_face(items)?;
     let Some(body) = body(items)?.filter(|_| !edges.is_empty() || face.is_some()) else {
@@ -605,12 +606,36 @@ fn fill_model_edges(items: &[Item], fields: &mut Map<String, Value>) -> Result<(
     if !edges.is_empty() && face.is_some() {
         return Err(refuse("edges", "Kanten und eine Fläche ausgewählt; wähle nur die Kanten oder nur die Fläche"));
     }
-    fields.insert("body".into(), Value::String(body));
+    fields.insert("body".into(), Value::String(body.clone()));
     match face {
         Some(face) => fields.insert("face".into(), Value::String(face)),
-        None => fields.insert("edges".into(), Value::String(edges.iter().map(u64::to_string).collect::<Vec<_>>().join(", "))),
+        None => {
+            if let Some(names) = edge_names(host, &body, &edges)? {
+                fields.insert("edge_names".into(), json!(names));
+            }
+            fields.insert("edges".into(), Value::String(edges.iter().map(u64::to_string).collect::<Vec<_>>().join(", ")))
+        }
     };
     Ok(())
+}
+
+/// The names `model.edges` gives the picked edges of `body` now, in pick order; `None` when one
+/// of them has no name (an app that names no edges), and the job keeps only their numbers.
+fn edge_names(host: &mut dyn Host, body: &str, edges: &[u64]) -> Result<Option<Vec<String>>, EntryError> {
+    let reply = host.run("model.edges", json!({"body": body}))?;
+    let rows = reply.get("edges").and_then(Value::as_array).ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?;
+    let mut names = Vec::with_capacity(edges.len());
+    for index in edges {
+        let row = rows
+            .iter()
+            .find(|r| r.get("index").and_then(Value::as_u64) == Some(*index))
+            .ok_or_else(|| refuse(PICKS, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+        match row.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            Some(name) => names.push(name.to_owned()),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(names))
 }
 
 #[cfg(test)]

@@ -32,13 +32,18 @@ const FORMAT: &str = "fcam-job";
 /// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one);
 /// 3: a setup's zero is an object (mode, point, box corner, follows); an older zero, the point its
 /// picks or numbers gave, is read as mode `axes` with that point; 4: a setup has its stock (an
-/// older job reads as the box round the model, which is what it was cut from).
-const VERSION: u32 = 4;
+/// older job reads as the box round the model, which is what it was cut from); 5: an operation
+/// may keep the picks its fields came from (`picked`), for editing it in its form.
+const VERSION: u32 = 5;
 /// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
-/// FCam's whole main document, all its jobs: it comes back in one `storage.get` reply, which the
-/// host keeps within 1 MiB.
-const MAX_DOCUMENT: usize = 1024 * 1024;
+/// FCam's whole main document, all its jobs, as one `storage.get` reply gives it (the host keeps
+/// a reply within 1 MiB), and as `get-document` gives it in parts (the host keeps a plugin's main
+/// document within 16 MiB).
+const MAX_REPLY_DOCUMENT: usize = 1024 * 1024;
+const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+/// One `get-document` part: the host gives at most 1 MiB a call.
+pub(crate) const DOCUMENT_PART: u32 = 1024 * 1024;
 /// Most operations in a job, over all its setups.
 const MAX_OPERATIONS: usize = 200;
 const MAX_TOOLS: usize = 100;
@@ -151,6 +156,21 @@ pub(crate) struct OperationRecord {
     #[serde(default)]
     pub(crate) skip: bool,
     pub(crate) params: Map<String, Value>,
+    /// The picks the operation's fields came from, as the app sent them; none for an operation
+    /// from numbers (or from FCam up to 0.20). The job plans with `params` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) picked: Option<Picked>,
+}
+
+/// The selection fields of an operation's dialog and the fields FCam filled from them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Picked {
+    /// `geometry` and `depth_at` as the app sent them: references to model faces, edges, points
+    /// and sketch items.
+    pub(crate) fields: Map<String, Value>,
+    /// The keys of `params` filled from them (`body`, `edges`, `sketch`, `bottom_z`, ...).
+    pub(crate) filled: Vec<String>,
 }
 
 /// The file a job is kept in: `<name>.fcam.json`, for one plain name.
@@ -185,18 +205,46 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
     parse(&bytes, &path)
 }
 
-/// FCam's main document in the open design (`storage.get`'s `document`); `Null` when the design
-/// has none. One plain call: SolidCraft 0.45 and 0.46 both answer it, while the parts with
-/// `offset` and `len` that 0.45 also took were retired in 0.46.1 (upstream #19891). A document
-/// larger than one reply would need the 0.2 WIT's `get-document`; FCam's jobs stay far below it.
+/// FCam's main document in the open design; `Null` when the design has none. Read as its saved
+/// JSON in parts of 1 MiB through `get-document` (SolidCraft 0.46.1 on), so all of FCam's jobs
+/// together may be up to the host's 16 MiB. A host without that call gives it in one
+/// `storage.get` reply, up to 1 MiB.
 pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        let offset = bytes.len() as u64;
+        let Some(part) = host.document_part(offset, DOCUMENT_PART)? else {
+            return document_from_reply(host);
+        };
+        if part.is_empty() {
+            break;
+        }
+        if part.len() > DOCUMENT_PART as usize || bytes.len() + part.len() > MAX_DOCUMENT {
+            return Err(too_large(MAX_DOCUMENT));
+        }
+        bytes.extend_from_slice(&part);
+    }
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes).map_err(|e| EntryError::host(GET_DOCUMENT, format!("FCam's data in this design is not JSON: {e}")))
+}
+
+/// The host call that reads FCam's main document in parts.
+const GET_DOCUMENT: &str = "storage.get-document";
+
+fn document_from_reply(host: &mut dyn Host) -> Result<Value, EntryError> {
     let reply = host.run(STORAGE_GET, json!({}))?;
     let document = reply.get("document").cloned().ok_or_else(|| EntryError::host(STORAGE_GET, "the reply has no `document`"))?;
     let size = serde_json::to_vec(&document).map_or(usize::MAX, |b| b.len());
-    if size > MAX_DOCUMENT {
-        return Err(refuse("job", format!("FCams Daten in dieser Konstruktion sind größer als {} MiB", MAX_DOCUMENT / (1024 * 1024))));
+    if size > MAX_REPLY_DOCUMENT {
+        return Err(too_large(MAX_REPLY_DOCUMENT));
     }
     Ok(document)
+}
+
+fn too_large(limit: usize) -> EntryError {
+    refuse("job", format!("FCams Daten in dieser Konstruktion sind größer als {} MiB", limit / (1024 * 1024)))
 }
 
 fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
@@ -924,6 +972,9 @@ pub(crate) enum JobKind {
     Rename,
     /// Makes `setup` the one new operations go into.
     Current,
+    /// Opens operation `number`'s form filled with its fields and picks (the app only), so it is
+    /// changed in place; its setup becomes the current one.
+    Edit,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
@@ -942,6 +993,22 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
         JobKind::List => return Ok(summary(&job)),
         JobKind::Post => return post_job(host, &job, s),
         JobKind::Current => job.current = setup_name.clone(),
+        JobKind::Edit => {
+            let i = index(input.number, "number")?;
+            let op = &job.setups[s].operations[i];
+            host.open_form(&op.entry, form_params(&job.name, i + 1, op)).map_err(|e| {
+                refuse(
+                    "kind",
+                    format!(
+                        "„Bearbeiten“ öffnet das Formular nur in der App ({}); in einem Skript die Bearbeitung mit ihren Feldern, `job` und `replace: {}` aufrufen",
+                        e.reason,
+                        i + 1
+                    ),
+                )
+            })?;
+            // The form's Apply replaces it in the current setup.
+            job.current = setup_name.clone();
+        }
         JobKind::Remove => {
             let i = index(input.number, "number")?;
             job.setups[s].operations.remove(i);
@@ -970,6 +1037,25 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
     }
     save(host, &job)?;
     Ok(summary(&job))
+}
+
+/// What operation `number`'s form opens with: its fields, its picks in place of the fields filled
+/// from them (so the app checks the picks against the model as it is now, and a new pick is not
+/// outvoted by an old field), the job, and `replace`, so Apply changes it in place.
+pub(crate) fn form_params(job: &str, number: usize, op: &OperationRecord) -> Value {
+    let mut params = op.params.clone();
+    if let Some(picked) = &op.picked {
+        for key in &picked.filled {
+            params.remove(key);
+        }
+        for (key, value) in &picked.fields {
+            params.insert(key.clone(), value.clone());
+        }
+    }
+    params.insert("job".into(), json!(job));
+    params.insert("add".into(), json!(true));
+    params.insert(crate::REPLACE.into(), json!(number));
+    Value::Object(params)
 }
 
 /// The program name of setup `s`: the job's name, with the setup's when the job has several.

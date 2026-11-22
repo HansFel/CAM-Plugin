@@ -13,7 +13,7 @@ project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
 | `fcam-core` | tools, toolpaths, posts, G-code read-back, height-field simulation |
-| `fcam-plugin` | the `craft:plugin@0.1.0` command plugin: the dialog's entries `about`, `rect` (a contour or a pocket by `kind`), `hole-pattern`, and from the open design `model-holes`, `model-face` and `sketch` (a contour or a pocket by `kind`); scripts may also call `contour`, `pocket`, `drill` and the old names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour` |
+| `fcam-plugin` | the `craft:plugin@0.2.0` command plugin: the dialog's entries `about`, `rect` (a contour or a pocket by `kind`), `hole-pattern`, and from the open design `model-holes`, `model-face` and `sketch` (a contour or a pocket by `kind`); scripts may also call `contour`, `pocket`, `drill` and the old names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour` |
 
 Every entry takes its shape in work coordinates (mm) and returns the posted G-code, how far the
 program reads back from its toolpath, and its estimated time. Each entry that makes a program also takes
@@ -23,7 +23,9 @@ when the entry succeeds.
 
 Jobs (setups, tools, operations) are kept in the design itself as FCam's plugin data
 (`storage@0.1`), so they travel with the file and each change is one undo step. This needs
-SolidCraft 0.45 or later. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
+SolidCraft 0.46.1 or later: FCam reads its data through the storage interface of
+`craft:plugin@0.2.0`, in parts of 1 MiB, so all jobs in a design together may be up to the
+app's 16 MiB. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
 folder is read once and moved into the design by its next change.
 
 A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
@@ -77,6 +79,20 @@ says why it was not written.
 `sketch` (contour or pocket) also has `depth_at` ("Tiefe bis"): one horizontal face, straight
 horizontal edge or sketch point picked on the model is the cut's bottom, instead of a typed depth.
 The job records it as `bottom_z` (the model Z), so the operation is planned again without the pick.
+
+Model edges picked for `sketch` are recorded with their numbers and their names from
+`model.edges` (`edge_names`). When the job plans the operation again, the name decides: an edge
+the changed model numbers differently is still found, and one the model no longer has is refused
+by name, so another edge is never cut in its place. Jobs of FCam up to 0.20 have numbers only, and
+the numbers still decide there; pick their edges again to record the names. A picked face is kept
+by its name already.
+
+An operation keeps the picks its fields came from (`picked`, job version 5). `job` with
+`kind: edit` and `number` opens that operation's form in the app (`forms@0.1`) with its fields and
+its picks; SolidCraft checks the picks against the model as it is now and marks the ones that no
+longer fit. Apply replaces the operation in place, keeping its name, as one undo step; its setup
+becomes the current one. A script changes an operation the same way by calling its entry with
+`job` and `replace: N`; outside the app `edit` says so instead of opening a form.
 
 The commands have their own icons (`plugin/icons/`, packed as `fcam/icons/`), shown on SolidCraft's
 ribbon, in the menus and in the dialog's header.

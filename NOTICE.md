@@ -23,3 +23,7 @@ maintainers.
   CAM icon masters of the CAM fork (`crates/look/icons/design/svg/model/cam_*.svg` in
   <https://github.com/HansFel/SolidCraftCam>, the user's own artwork), copied unchanged, under
   MIT OR Apache-2.0.
+- `crates/fcam-plugin/wit/plugin.wit` is SolidCraft's plugin interface `craft:plugin@0.2.0`
+  (`crates/craft-plugin/wit/plugin.wit` in <https://github.com/tangency-labs/solidcraft>, MIT OR
+  Apache-2.0, copyright the SolidCraft contributors), copied unchanged so FCam's bindings match
+  the app's.
