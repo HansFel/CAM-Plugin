@@ -509,7 +509,7 @@ fn the_list_shows_the_job_as_a_tree() {
             "│  ├─ Nullpunkt X0 Y0 Z0",
             "│  ├─ Werkzeuge: T1",
             "│  └─ Bearbeitungen",
-            "│     └─ 1 Rectangle contour · T1 (übersprungen)",
+            "│     └─ 1 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5 (übersprungen)",
             "├─ Rückseite (aktuell) · Fanuc · G55",
             "│  ├─ Nullpunkt X2,5 Y0 Z-10",
             "│  ├─ Werkzeuge: keine",
@@ -552,8 +552,8 @@ fn coolant_is_asked_per_operation_and_a_setup_coolant_only_fills_operations_that
     assert_eq!(job["setups"][0]["operations"][0]["params"]["coolant"], true, "the job records it with the operation");
     let tree = run(&mut folder, "job", json!({"job": "Platte"})).unwrap()["tree"].clone();
     let lines: Vec<&str> = tree.as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
-    assert!(lines.iter().any(|l| l.contains("1 Rectangle contour · T1 · Kühlmittel")), "{lines:?}");
-    assert!(lines.iter().any(|l| l.ends_with("2 Rectangle contour · T1")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.contains("1 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5 · Kühlmittel")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.ends_with("2 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5")), "{lines:?}");
 
     // A setup's coolant (jobs up to 0.12, or a script) fills an operation that does not say, and
     // a setup changed without naming coolant keeps it.
@@ -918,4 +918,47 @@ fn a_job_roughs_a_pocket_with_stock_and_finishes_it_with_another_tool() {
     assert!(g.contains("T1 M6") && g.contains("T3 M6") && g.contains("Z-4.8") && g.contains("Z-5"), "{g}");
     let e = run(&mut folder, "rect", with(pocket, json!({"tool_number": 1, "stock_to_leave": -1}))).unwrap_err();
     assert_eq!(e.field, "stock_to_leave");
+}
+
+#[test]
+fn the_overview_shows_the_operations_details_the_tool_library_and_the_machines() {
+    let mut folder = platte();
+    let pocket = json!({"kind": "pocket", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "job": "Platte", "tool_number": 1});
+    run(&mut folder, "rect", with(pocket.clone(), json!({"stock_to_leave": 0.3, "floor_stock": 0.2}))).unwrap();
+    run(&mut folder, "rect", with(pocket, json!({"finish": true}))).unwrap();
+    let lines = |folder: &mut Folder| -> Vec<String> {
+        let shown = run(folder, "overview", json!({})).unwrap();
+        shown["Übersicht"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect()
+    };
+    let shown = lines(&mut folder);
+    assert!(shown.contains(&"│     ├─ 1 Rectangle pocket · T1 · Tiefe 5 · Zustellung 2,5 · Aufmaß Wand 0,3 Boden 0,2".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"│     └─ 2 Rectangle pocket finish · T1 · Tiefe 5 · Zustellung 2,5 · Schlichtgang".to_owned()), "{shown:?}");
+    // Nothing in the folder yet: both lists say so.
+    let tail: Vec<&str> = shown.iter().rev().take(5).rev().map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        [
+            "Werkzeugbibliothek (`cam/werkzeuge.fcam-tools.json`)",
+            "└─ keine Werkzeuge",
+            "",
+            "Maschinen (`cam/maschinen.fcam-machines.json`)",
+            "└─ keine Maschinen"
+        ]
+    );
+    run(&mut folder, "tool", json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10, "corner_radius": 1})).unwrap();
+    run(
+        &mut folder,
+        "machine",
+        json!({"name": "Fräse", "x_min": 0, "x_max": 600, "y_min": 0, "y_max": 400, "z_min": -100, "z_max": 0, "spindle_min": 1000, "spindle_max": 24000, "max_feed": 5000, "post": "linuxcnc"}),
+    )
+    .unwrap();
+    let writes = folder.storage.writes;
+    let shown = lines(&mut folder);
+    assert_eq!(folder.storage.writes, writes, "the overview writes nothing");
+    assert!(shown.contains(&"└─ T7 bull_nose Ø10 R1 · Schneide 20".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"└─ Fräse · Fräse · X 0…600 Y 0…400 Z -100…0 · S1000–24000 · F max 5000 · LinuxCNC".to_owned()), "{shown:?}");
+    // Without a design job the folder lists are still shown.
+    let mut empty = Folder::default();
+    let shown = lines(&mut empty);
+    assert!(shown[0].contains("noch keinen FCam-Job") && shown.iter().any(|l| l == "└─ keine Maschinen"), "{shown:?}");
 }

@@ -28,6 +28,14 @@ SolidCraft 0.46.1 or later: FCam reads its data through the storage interface of
 app's 16 MiB. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
 folder is read once and moved into the design by its next change.
 
+"Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
+its setups (control, work offset, zero, orientation, stock), their operations in order with the
+number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the
+finishing pass, and the job's tools; then the personal tool library and the machines from the
+`cam` folder. It only reads. SolidCraft has no docked plugin panels yet (RFC 0015, PR #19516),
+so the tree is the entry's result and is not kept open; FCam moves it into a panel once a
+release has them.
+
 A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
 −Z, ±X or ±Y instead of from above, so cross bores and side faces are cut on a 3-axis machine in a
 second setup. FCam turns every model coordinate it reads into the setup's frame (an exact axis

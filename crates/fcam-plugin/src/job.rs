@@ -945,6 +945,33 @@ fn op_tool(op: &OperationRecord) -> u64 {
     op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1)
 }
 
+/// What the tree says of an operation besides its name and tool: its depth (or that it is picked
+/// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
+fn op_detail(op: &OperationRecord) -> String {
+    let number = |key: &str| op.params.get(key).and_then(Value::as_f64);
+    let mut parts = Vec::new();
+    if op.params.get("bottom_z").is_some_and(|v| !v.is_null()) {
+        parts.push("Tiefe bis Modell".to_owned());
+    } else if let Some(d) = number("depth").filter(|d| *d > 0.0) {
+        parts.push(format!("Tiefe {}", mm(d)));
+    }
+    if let Some(s) = number("stepdown") {
+        parts.push(format!("Zustellung {}", mm(s)));
+    }
+    let wall = number("stock_to_leave").filter(|v| *v > 0.0);
+    let floor = number("floor_stock").filter(|v| *v > 0.0);
+    match (wall, floor) {
+        (Some(w), Some(f)) => parts.push(format!("Aufmaß Wand {} Boden {}", mm(w), mm(f))),
+        (Some(w), None) => parts.push(format!("Aufmaß Wand {}", mm(w))),
+        (None, Some(f)) => parts.push(format!("Aufmaß Boden {}", mm(f))),
+        (None, None) => {}
+    }
+    if op.params.get("finish").and_then(Value::as_bool) == Some(true) {
+        parts.push("Schlichtgang".to_owned());
+    }
+    parts.iter().map(|p| format!(" · {p}")).collect()
+}
+
 /// `job` ("Job"): shows the job's tree, posts a setup, makes a setup the current one, or edits a
 /// setup's list of operations.
 #[derive(Deserialize)]
@@ -1268,7 +1295,7 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
                 let skip = if op.skip { " (übersprungen)" } else { "" };
                 let coolant = op.params.get("coolant").and_then(Value::as_bool).unwrap_or(setup.coolant);
                 let coolant = if coolant { " · Kühlmittel" } else { "" };
-                lines.push(format!("{stem}   {mark} {} {} · T{}{coolant}{skip}", n + 1, op.name, op_tool(op)));
+                lines.push(format!("{stem}   {mark} {} {} · T{}{}{coolant}{skip}", n + 1, op.name, op_tool(op), op_detail(op)));
             }
         }
     }
@@ -1288,26 +1315,66 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
 pub(crate) struct OverviewInput {}
 
 /// `overview` ("Übersicht"): every job of the open design as its tree (setups with their
-/// orientation, zero and operations; the tools with their cutting data), and nothing else, so the
-/// dialog's result reads as a list. Reads only.
+/// orientation, zero and operations; the tools with their cutting data), then the personal tool
+/// library and the machines from the `cam` folder, and nothing else, so the dialog's result reads
+/// as a list. Reads only; a folder FCam can't read is said in its place, not an error.
 pub(crate) fn overview(host: &mut dyn Host, _: OverviewInput) -> Result<Value, EntryError> {
     let document = read_document(host)?;
     let jobs = document.get(JOBS).and_then(Value::as_object).filter(|jobs| !jobs.is_empty());
-    let Some(jobs) = jobs else {
-        return Ok(json!({"Übersicht": ["Diese Konstruktion hat noch keinen FCam-Job: lege einen mit „Aufspannung“ und „Neuer Job“ an."]}));
-    };
     let mut lines = Vec::new();
-    for (name, saved) in jobs {
-        if !lines.is_empty() {
-            lines.push(String::new());
-        }
-        let parsed = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name));
-        match parsed {
-            Ok(job) => lines.extend(tree(&job)),
-            Err(e) => lines.push(format!("Job „{name}“: {}", e.reason)),
+    match jobs {
+        None => lines.push("Diese Konstruktion hat noch keinen FCam-Job: lege einen mit „Aufspannung“ und „Neuer Job“ an.".to_owned()),
+        Some(jobs) => {
+            for (name, saved) in jobs {
+                if !lines.is_empty() {
+                    lines.push(String::new());
+                }
+                let parsed = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name));
+                match parsed {
+                    Ok(job) => lines.extend(tree(&job)),
+                    Err(e) => lines.push(format!("Job „{name}“: {}", e.reason)),
+                }
+            }
         }
     }
+    lines.push(String::new());
+    lines.push(format!("Werkzeugbibliothek (`cam/{}`)", crate::library::TOOLS_FILE));
+    match crate::library::load(host) {
+        Ok(lib) if lib.tools.is_empty() => lines.push("└─ keine Werkzeuge".to_owned()),
+        Ok(lib) => {
+            for (i, t) in lib.tools.iter().enumerate() {
+                lines.push(format!("{} {}", if i + 1 == lib.tools.len() { "└─" } else { "├─" }, tool_line(t)));
+            }
+        }
+        Err(e) => lines.push(format!("└─ nicht lesbar: {}", e.reason)),
+    }
+    lines.push(String::new());
+    lines.push(format!("Maschinen (`cam/{}`)", crate::machines::MACHINES_FILE));
+    match crate::machines::load(host) {
+        Ok(list) if list.machines.is_empty() => lines.push("└─ keine Maschinen".to_owned()),
+        Ok(list) => {
+            for (i, m) in list.machines.iter().enumerate() {
+                lines.push(format!("{} {}", if i + 1 == list.machines.len() { "└─" } else { "├─" }, machine_line(m)));
+            }
+        }
+        Err(e) => lines.push(format!("└─ nicht lesbar: {}", e.reason)),
+    }
     Ok(json!({"Übersicht": lines}))
+}
+
+/// One machine of the list in the overview: kind, travel, spindle, feed and post.
+fn machine_line(entry: &crate::machines::MachineEntry) -> String {
+    let m = &entry.machine;
+    let kind = match m.kind {
+        fcam_core::MachineKind::Mill => "Fräse",
+        fcam_core::MachineKind::Lathe => "Drehmaschine",
+        fcam_core::MachineKind::Plasma => "Plasmatisch",
+    };
+    let range = |a: [f64; 2]| format!("{}…{}", mm(a[0]), mm(a[1]));
+    let post = m.post.as_deref().map(|p| format!(" · {}", post_label(p))).unwrap_or_default();
+    let spindle =
+        if m.kind == fcam_core::MachineKind::Plasma { String::new() } else { format!(" · S{}–{}", mm(m.spindle_min), mm(m.spindle_max)) };
+    format!("{} · {kind} · X {} Y {} Z {}{spindle} · F max {}{post}", m.name, range(m.x), range(m.y), range(m.z), mm(m.max_feed))
 }
 
 /// What the dialog shows of a job: the tree first, then the current setup with its operations,
