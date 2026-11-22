@@ -180,7 +180,7 @@ pub(crate) fn remap_fit(e: EntryError, opts: &MillingOptions) -> EntryError {
 /// verify behave identically.
 pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &[], &input.regions)?;
-    let tool = input.tool.tool(ToolKind::FlatEndmill);
+    let tool = input.tool.tool(ToolKind::FlatEndmill)?;
     let cut = Cut {
         heights: heights(input.top, input.bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },

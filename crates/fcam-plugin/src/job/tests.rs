@@ -856,3 +856,49 @@ fn a_tool_is_kept_in_the_library_and_taken_into_a_job() {
     assert_eq!(shown["count"], 0);
     assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn a_corner_radius_end_mill_mills_contours_and_pockets_and_its_flat_limits_the_stepover() {
+    let mut folder = platte();
+    // T3: Ø10 with corner radius 2, so its face is flat over 10 - 2·2 = 6 mm.
+    let t3 = json!({"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 2, "feed": 800, "spindle_rpm": 9000});
+    run(&mut folder, "tool", t3.clone()).unwrap();
+    assert_eq!(folder.job("Platte")["tools"][2]["corner_radius"], 2.0);
+    // No radius, one above half the diameter, or one on another kind: refused on the radius.
+    for bad in [json!({"corner_radius": null}), json!({"corner_radius": 5.5}), json!({"kind": "flat_endmill"}), json!({"kind": "drill"})] {
+        let e = run(&mut folder, "tool", with(with(t3.clone(), json!({"number": 9})), bad.clone())).unwrap_err();
+        assert_eq!(e.field, "corner_radius", "{bad}: {}", e.reason);
+    }
+    // A contour with T3 is the same program as the one with the tool written out.
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3, "add": false}))).unwrap();
+    let alone = run(
+        &mut folder,
+        "rect",
+        with(
+            rect(),
+            json!({"tool_number": 3, "tool_diameter": 10, "corner_radius": 2, "flute_length": 20, "feed": 800, "spindle_rpm": 9000, "post": "linuxcnc"}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(shown["gcode"], alone["gcode"]);
+    // In a job the radius comes from the tool.
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3, "corner_radius": 1}))).unwrap_err();
+    assert_eq!(e.field, "corner_radius");
+    // A pocket's stepover is at most the flat face; the default (40 % of 10 = 4) stays below it.
+    let pocket = with(rect(), json!({"kind": "pocket", "job": "Platte", "tool_number": 3, "add": false}));
+    run(&mut folder, "rect", pocket.clone()).unwrap();
+    run(&mut folder, "rect", with(pocket.clone(), json!({"stepover": 6}))).unwrap();
+    let e = run(&mut folder, "rect", with(pocket.clone(), json!({"stepover": 7}))).unwrap_err();
+    assert_eq!(e.field, "stepover");
+    assert!(e.reason.contains("höchstens 6 mm") && e.reason.contains("Grate"), "{}", e.reason);
+    // A flat end mill keeps its stepover up to the diameter.
+    run(&mut folder, "rect", with(rect(), json!({"kind": "pocket", "job": "Platte", "tool_number": 1, "stepover": 5, "add": false}))).unwrap();
+    // R5 on Ø10 has no flat face: it may contour, not pocket.
+    run(&mut folder, "tool", with(t3, json!({"number": 4, "corner_radius": 5}))).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 4, "add": false}))).unwrap();
+    let e = run(&mut folder, "rect", with(pocket, json!({"tool_number": 4}))).unwrap_err();
+    assert_eq!(e.field, "corner_radius", "{}", e.reason);
+    // A drilling entry still wants a drill.
+    let e = run(&mut folder, "hole-pattern", json!({"job": "Platte", "tool_number": 3, "depth": 4})).unwrap_err();
+    assert_eq!(e.field, "tool_number");
+}

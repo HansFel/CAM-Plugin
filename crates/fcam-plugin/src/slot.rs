@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 
-use fcam_core::{Cut, Feeds, Heights, OpenPath, SlotParams, Tool, ToolKind, slot};
+use fcam_core::{Cut, Feeds, Heights, OpenPath, SlotParams, ToolKind, slot};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Seg2, Vec2};
@@ -96,10 +96,14 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, mut input: SlotInput) -> Res
             return Err(refuse("width", format!("the slot width must be at least the tool diameter ({} mm)", mm(diameter))));
         }
     }
+    let tool = crate::milling_tool(input.flat.tool_number, ToolKind::FlatEndmill, diameter, input.flat.flute_length, input.flat.corner_radius)?;
     let stepover = match input.stepover {
-        None => 0.4 * diameter,
-        Some(s) if s.is_finite() && s > 0.0 && s <= diameter + 1e-9 => s,
-        Some(_) => return Err(refuse("stepover", "the stepover must be above 0 and at most the tool diameter")),
+        Some(s) if !(s.is_finite() && s > 0.0 && s <= diameter + 1e-9) => {
+            return Err(refuse("stepover", "the stepover must be above 0 and at most the tool diameter"));
+        }
+        // Side passes only where the slot is wider than the tool; there a corner radius limits them.
+        given if input.width.is_some_and(|w| w > diameter + 1e-9) => crate::area_stepover(&tool, given, 0.4)?,
+        given => given.unwrap_or(0.4 * diameter),
     };
     if !(input.stock_to_leave.is_finite() && input.stock_to_leave >= 0.0) {
         return Err(refuse("stock_to_leave", "the stock to leave must be 0 mm or more"));
@@ -137,7 +141,6 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, mut input: SlotInput) -> Res
     let retract = top + RETRACT_GAP;
     let heights = Heights { clearance, retract, top, bottom };
     let cut = Cut { heights, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
-    let tool = Tool::new(input.flat.tool_number, ToolKind::FlatEndmill, diameter, input.flat.flute_length);
     let params = SlotParams {
         width: input.width,
         stepover,

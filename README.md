@@ -70,6 +70,15 @@ size in the model, holes it can mill on a helix, and the job's operations that p
 `action: take_suitable` takes every suitable tool into the job, except one whose number the job
 already uses for another tool.
 
+A corner-radius end mill (`kind: bull_nose`, "Eckradius" `corner_radius`, above 0 and at most half
+the diameter) cuts contours, pockets, slots and facing like a flat end mill; the contour leaves a
+fillet of its radius at the foot of the wall. Its face is flat only over D − 2r, so the stepover
+of a pocket, a facing pass and a slot wider than the tool is at most that: the default is held
+to it and a larger one is refused, because it would leave ridges standing on the floor. A cutter
+without a flat face (r = D/2) may contour and cut slots as wide as itself, but not pocket or
+face. The helix of `model-bore` still wants a flat end mill. Without a job the flat entries take
+the same `corner_radius` beside `tool_diameter`.
+
 `job` with `kind: post` writes the program into the `cam` folder: under `file` when it is given,
 otherwise under the job's name (with the setup's when the job has several) and the ending of the
 setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program.
@@ -98,8 +107,8 @@ becomes the current one. A script changes an operation the same way by calling i
 
 The dialogs show only the fields that fit the choices made (`x-solidcraft-visible-when`,
 SolidCraft 0.46): a contour's side, leads and tabs, a pocket's stepover, a chamfer's or an
-engraving's sizes, a helix's or a thread's fields, the cone and thread sizes of the tools that
-have them, the stock and zero fields of the chosen stock and zero, a plasma table's torch data,
+engraving's sizes, a helix's or a thread's fields, the cone, thread and corner-radius sizes of
+the tools that have them, the stock and zero fields of the chosen stock and zero, a plasma table's torch data,
 and each job action's own fields. The conditions keep a field whenever the controlling choice is
 left out, so a script that leaves out `kind`, or a setup that keeps its stock "as before", loses
 none of its fields.

@@ -265,3 +265,16 @@ fn a_bottom_picked_on_the_model_sets_the_slot_depth_below_the_sketch_plane() {
     assert_eq!(run(&mut one_line(), json!({"sketch": "S", "bottom_z": 0, "tool_diameter": 6})).unwrap_err().field, "depth_at");
     assert_eq!(run(&mut one_line(), json!({"sketch": "S", "tool_diameter": 6})).unwrap_err().field, "depth");
 }
+
+#[test]
+fn a_corner_radius_end_mill_slots_and_only_a_wide_slot_minds_its_flat() {
+    // As wide as the tool: one pass, whatever the radius.
+    let out = run(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "corner_radius": 3})).unwrap();
+    assert_eq!(out["readback"]["within"], true);
+    // Wider: the side passes are at most the flat face, 6 - 2·2 = 2 mm.
+    run(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "corner_radius": 2, "width": 10})).unwrap();
+    let e = run(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "corner_radius": 2, "width": 10, "stepover": 3})).unwrap_err();
+    assert_eq!(e.field, "stepover");
+    let e = run(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "corner_radius": 3, "width": 10})).unwrap_err();
+    assert_eq!(e.field, "corner_radius");
+}

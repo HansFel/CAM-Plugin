@@ -563,11 +563,62 @@ pub(crate) struct ToolInput {
     flute_length: f64,
     /// `flat_endmill` for milling; `drill`, `centre_drill` or `reamer` for drilling.
     kind: Option<ToolKind>,
+    /// A corner radius makes a milling tool a corner-radius end mill (`bull_nose`).
+    #[serde(default)]
+    corner_radius: Option<f64>,
 }
 
 impl ToolInput {
-    fn tool(&self, default: ToolKind) -> Tool {
-        Tool::new(self.number, self.kind.unwrap_or(default), self.diameter, self.flute_length)
+    fn tool(&self, default: ToolKind) -> Result<Tool, EntryError> {
+        milling_tool(self.number, self.kind.unwrap_or(default), self.diameter, self.flute_length, self.corner_radius)
+    }
+}
+
+/// A tool of `kind`, a flat end mill turned corner-radius end mill when `corner_radius` is given.
+pub(crate) fn milling_tool(number: u32, kind: ToolKind, diameter: f64, flute_length: f64, corner_radius: Option<f64>) -> Result<Tool, EntryError> {
+    let kind = if kind == ToolKind::FlatEndmill && corner_radius.is_some() { ToolKind::BullNose } else { kind };
+    let mut tool = Tool::new(number, kind, diameter, flute_length);
+    tool.corner_radius = self::corner_radius(kind, diameter, corner_radius)?;
+    Ok(tool)
+}
+
+/// The corner radius a tool of `kind` and `diameter` may have: one above 0 and at most half the
+/// diameter for a corner-radius end mill, none for any other tool. Refused on `corner_radius`.
+pub(crate) fn corner_radius(kind: ToolKind, diameter: f64, radius: Option<f64>) -> Result<Option<f64>, EntryError> {
+    match (kind, radius) {
+        (ToolKind::BullNose, None) => Err(refuse("corner_radius", "ein Eckradiusfräser braucht seinen Eckradius")),
+        (ToolKind::BullNose, Some(r)) if !(r.is_finite() && r > 0.0 && r <= diameter / 2.0 + 1e-9) => {
+            Err(refuse("corner_radius", format!("der Eckradius liegt über 0 und höchstens beim halben Durchmesser ({} mm)", job::mm(diameter / 2.0))))
+        }
+        (ToolKind::BullNose, Some(r)) => Ok(Some(r.min(diameter / 2.0))),
+        (_, None) => Ok(None),
+        (_, Some(_)) => Err(refuse("corner_radius", "einen Eckradius hat nur ein Eckradiusfräser (bull_nose)")),
+    }
+}
+
+/// The stepover of an area cut (pocket, face, a wide slot) with `tool`: `given`, or `share` of
+/// the diameter. A corner-radius end mill cuts flat only over D - 2r: a wider stepover would
+/// leave ridges standing on the floor, so it is refused, and the default is held to that width.
+pub(crate) fn area_stepover(tool: &Tool, given: Option<f64>, share: f64) -> Result<f64, EntryError> {
+    let Some(r) = tool.corner_radius else { return Ok(given.unwrap_or(share * tool.diameter)) };
+    let flat = tool.diameter - 2.0 * r;
+    if flat <= 1e-6 {
+        return Err(refuse(
+            "corner_radius",
+            format!(
+                "Eckradius {} mm bei Ø{}: der Fräser hat keine flache Stirn, er ließe Grate am Boden; ein Werkzeug mit kleinerem Eckradius wählen",
+                job::mm(r),
+                job::mm(tool.diameter)
+            ),
+        ));
+    }
+    match given {
+        None => Ok((share * tool.diameter).min(flat)),
+        Some(s) if s > flat + 1e-9 => Err(refuse(
+            "stepover",
+            format!("höchstens {} mm: der Eckradius {} mm ließe sonst Grate am Boden stehen (flache Stirn D − 2r)", job::mm(flat), job::mm(r)),
+        )),
+        Some(s) => Ok(s),
     }
 }
 
@@ -795,7 +846,7 @@ fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
 /// [`contour_entry`] before posting.
 pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &[], &input.regions)?;
-    let tool = input.tool.tool(ToolKind::FlatEndmill);
+    let tool = input.tool.tool(ToolKind::FlatEndmill)?;
     let cut = Cut {
         heights: heights(input.top, input.bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
@@ -823,7 +874,7 @@ fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
 /// [`pocket_entry`] before posting.
 pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
     let regions = regions(&input.polygon, &input.holes, &input.regions)?;
-    let tool = input.tool.tool(ToolKind::FlatEndmill);
+    let tool = input.tool.tool(ToolKind::FlatEndmill)?;
     let cut = Cut {
         heights: heights(input.top, input.bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
@@ -833,7 +884,7 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         return Err(refuse("ramp_angle", "the ramp angle must be a finite number of degrees"));
     }
     let params = PocketParams {
-        stepover: input.stepover.unwrap_or(0.4 * input.tool.diameter),
+        stepover: area_stepover(&tool, input.stepover, 0.4)?,
         climb: input.climb,
         stock_to_leave: input.stock_to_leave,
         tolerance: TOLERANCE,
@@ -863,7 +914,7 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
         return Err(refuse("points", "every point must be two finite numbers"));
     }
     let points: Vec<Vec2> = input.points.iter().map(|p| Vec2 { x: p[0], y: p[1] }).collect();
-    let tool = input.tool.tool(ToolKind::Drill);
+    let tool = input.tool.tool(ToolKind::Drill)?;
     let cut = Cut {
         heights: heights(input.top, input.bottom, input.clearance, input.retract),
         feeds: Feeds { cut: input.feed, plunge: input.feed },
@@ -893,7 +944,8 @@ const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
-const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
+const FLAT_KEYS: &[&str] =
+    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
 const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
@@ -915,6 +967,9 @@ struct Flat {
     tool_diameter: f64,
     #[serde(default = "twenty")]
     flute_length: f64,
+    /// A corner-radius end mill's corner radius (mm); none for a flat end mill.
+    #[serde(default)]
+    corner_radius: Option<f64>,
     /// The top of the cut (mm); by default 0, or the entry's own (a sketch's plane).
     top: Option<f64>,
     /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
@@ -971,7 +1026,7 @@ impl Flat {
         let top = self.top.unwrap_or(default_top);
         let bottom = top - self.depth;
         let Value::Object(map) = json!({
-            "tool": {"number": self.tool_number, "diameter": self.tool_diameter, "flute_length": self.flute_length},
+            "tool": {"number": self.tool_number, "diameter": self.tool_diameter, "flute_length": self.flute_length, "corner_radius": self.corner_radius},
             "top": top,
             "bottom": bottom,
             "feed": self.feed.unwrap_or(default_feed),
@@ -1631,7 +1686,8 @@ mod tests {
             ("sketch-edge", json!({"kind": "engrave"}), &["depth", "depth_at", "max_width"], &["width", "tip_offset", "side"]),
             ("sketch", json!({"kind": "pocket"}), &["stepover", "depth", "depth_at"], &["side", "tabs", "lead_radius"]),
             ("sketch", json!({}), &["side", "tabs", "lead_radius", "depth"], &["stepover"]),
-            ("tool", json!({"kind": "tap"}), &["pitch", "diameter"], &["tip_angle", "tip_diameter"]),
+            ("tool", json!({"kind": "tap"}), &["pitch", "diameter"], &["tip_angle", "tip_diameter", "corner_radius"]),
+            ("tool", json!({"kind": "bull_nose"}), &["corner_radius", "diameter"], &["tip_angle", "pitch"]),
             ("setup", json!({}), &["stock_min_x", "stock_diameter", "stock_body", "zero_x", "box_x"], &[]),
             (
                 "setup",

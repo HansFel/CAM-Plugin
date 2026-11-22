@@ -149,3 +149,25 @@ fn the_plan_posts_the_same_as_the_face_entry() {
     let posted = crate::post_planned(face_plan(&mut plate(false), input).unwrap()).unwrap();
     assert_eq!(posted, run(&mut plate(false), params).unwrap());
 }
+
+#[test]
+fn a_corner_radius_end_mill_faces_with_lanes_no_wider_than_its_flat() {
+    let lanes = |params: Value| {
+        let out = run(&mut plate(false), params).unwrap();
+        let mut ys: Vec<i64> = feed_ends(&gcode(&out)).iter().map(|e| (e.1 * 1000.0).round() as i64).collect();
+        ys.sort_unstable();
+        ys.dedup();
+        ys
+    };
+    // Ø10 flat: 70 % gives 7 mm lanes; with R4 the flat is 2 mm, so the lanes are 2 mm apart.
+    let flat = lanes(json!({"body": "Body1", "depth": 1, "tool_diameter": 10}));
+    let bull = lanes(json!({"body": "Body1", "depth": 1, "tool_diameter": 10, "corner_radius": 4}));
+    assert!(bull.len() > flat.len(), "{bull:?} {flat:?}");
+    assert!(bull.windows(2).all(|w| w[1] - w[0] <= 2000), "{bull:?}");
+    let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 10, "corner_radius": 4, "stepover": 3})).unwrap_err();
+    assert_eq!(e.field, "stepover");
+    let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 10, "corner_radius": 5})).unwrap_err();
+    assert_eq!(e.field, "corner_radius");
+    let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 10, "corner_radius": 6})).unwrap_err();
+    assert_eq!(e.field, "corner_radius");
+}

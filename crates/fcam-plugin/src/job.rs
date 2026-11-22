@@ -56,7 +56,7 @@ pub(crate) const FIRST_SETUP: &str = "Aufspannung 1";
 /// operation's own; a setup's coolant (jobs up to FCam 0.12) only fills an operation that does
 /// not say.
 const SETUP_FIELDS: &[&str] = &["zero_x", "zero_y", "zero_z", "post"];
-const TOOL_FIELDS: &[&str] = &["tool_diameter", "flute_length", "feed", "spindle_rpm", "tool_kind", "tip_angle", "tip_diameter"];
+const TOOL_FIELDS: &[&str] = &["tool_diameter", "flute_length", "feed", "spindle_rpm", "tool_kind", "tip_angle", "tip_diameter", "corner_radius"];
 
 /// A job as it is saved. Unknown fields are refused, so a file from a newer FCam is not read half.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -404,7 +404,8 @@ pub(crate) fn tool_kinds(entry: &str, params: &Map<String, Value>) -> &'static [
             _ => &[ToolKind::FlatEndmill],
         },
         "sketch-edge" => &[ToolKind::Chamfer, ToolKind::VBit],
-        _ => &[ToolKind::FlatEndmill],
+        // Contour, pocket, slot and facing cut with the flat or the corner-radius end mill.
+        _ => &[ToolKind::FlatEndmill, ToolKind::BullNose],
     }
 }
 
@@ -459,6 +460,7 @@ pub(crate) fn fill(
         ("spindle_rpm", tool.spindle_rpm),
         ("tip_angle", tool.tip_angle),
         ("tip_diameter", tool.tip_diameter),
+        ("corner_radius", tool.corner_radius),
     ];
     for (key, value) in values {
         if let Some(value) = value
@@ -789,6 +791,8 @@ pub(crate) struct ToolEntryInput {
     flute_length: Option<f64>,
     tip_angle: Option<f64>,
     tip_diameter: Option<f64>,
+    /// The corner radius of a corner-radius end mill (`bull_nose`), mm.
+    corner_radius: Option<f64>,
     pitch: Option<f64>,
     flutes: Option<u32>,
     feed: Option<f64>,
@@ -837,6 +841,7 @@ fn flat_endmill() -> ToolKind {
 fn tool_of(input: &ToolEntryInput) -> Result<Tool, EntryError> {
     let diameter = input.diameter.ok_or_else(|| refuse("diameter", "ein Werkzeug braucht seinen Durchmesser"))?;
     let mut tool = Tool::new(input.number, input.kind, diameter, input.flute_length.unwrap_or(20.0));
+    tool.corner_radius = crate::corner_radius(input.kind, diameter, input.corner_radius)?;
     tool.tip_angle = input.tip_angle;
     tool.tip_diameter = input.tip_diameter;
     tool.pitch = input.pitch;
@@ -1062,7 +1067,8 @@ pub(crate) fn form_params(job: &str, number: usize, op: &OperationRecord) -> Val
 pub(crate) fn tool_line(t: &Tool) -> String {
     let feed = t.feed.map(|f| format!(" · F{}", mm(f))).unwrap_or_default();
     let speed = t.spindle_rpm.map(|n| format!(" · S{}", mm(n))).unwrap_or_default();
-    format!("T{} {} Ø{} · Schneide {}{feed}{speed}", t.number, kind_name(t.kind), mm(t.diameter), mm(t.flute_length))
+    let corner = t.corner_radius.map(|r| format!(" R{}", mm(r))).unwrap_or_default();
+    format!("T{} {} Ø{}{corner} · Schneide {}{feed}{speed}", t.number, kind_name(t.kind), mm(t.diameter), mm(t.flute_length))
 }
 
 /// The `tool` dialog's values with a material: the starting feed and speed [`tool_of`] fills an

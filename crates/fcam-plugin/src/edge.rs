@@ -136,6 +136,9 @@ fn common(input: &EdgeInput, edge_kind: EdgeKind) -> Result<(Tool, f64, f64), En
     if !(diameter.is_finite() && diameter > 0.0) {
         return Err(refuse("tool_diameter", "the tool diameter must be above 0 mm"));
     }
+    if input.flat.corner_radius.is_some() {
+        return Err(refuse("corner_radius", "Fase und Gravur schneiden mit einem Fasen- oder Gravierstichel, ohne Eckradius"));
+    }
     if !(input.flat.flute_length.is_finite() && input.flat.flute_length > 0.0) {
         return Err(refuse("flute_length", "the flute length must be above 0 mm"));
     }

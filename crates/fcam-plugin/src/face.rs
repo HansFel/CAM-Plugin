@@ -6,7 +6,7 @@
 //! hit between lanes. Work coordinates are model coordinates less the work zero (`zero_x`,
 //! `zero_y`, `zero_z`); the tool axis is Z.
 
-use fcam_core::{Cut, FaceParams, Feeds, Heights, Tool, ToolKind, face};
+use fcam_core::{Cut, FaceParams, Feeds, Heights, ToolKind, face};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
@@ -59,6 +59,7 @@ pub(crate) const FACE_KEYS: &[&str] = &[
     "margin",
     "tool_number",
     "tool_diameter",
+    "corner_radius",
     "stepover",
     "overrun",
     "stepdown",
@@ -89,7 +90,11 @@ pub(crate) struct FaceInput {
     #[serde(default = "one")]
     tool_number: u32,
     tool_diameter: f64,
-    /// Distance between lanes (mm); default 70 % of the tool diameter.
+    /// A corner-radius end mill's corner radius (mm); none for a flat end mill.
+    #[serde(default)]
+    corner_radius: Option<f64>,
+    /// Distance between lanes (mm); default 70 % of the tool diameter, at most the flat of a
+    /// corner-radius end mill.
     stepover: Option<f64>,
     /// How far the tool's edge clears the stock's edge (mm); default half the tool diameter.
     overrun: Option<f64>,
@@ -155,6 +160,9 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     if !(stock_top + depth > 0.0) {
         return Err(refuse("stock_top", "the top must be above the finished face: give `stock_top` or `depth` above 0"));
     }
+    // The flute length is the cut's height, known once the body is; the tool's kind and corner
+    // radius are checked first.
+    crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, 1.0, input.corner_radius)?;
     let stepover = positive("stepover", input.stepover, 0.7 * input.tool_diameter)?;
     if stepover > input.tool_diameter {
         return Err(refuse("stepover", "must be at most the tool diameter"));
@@ -187,7 +195,8 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     let retract = top + RETRACT_GAP;
     let clearance = (highest - input.zero_z + CLEARANCE_GAP).max(retract + 8.0);
     let flute_length = (top - bottom).abs().max(1.0) + 5.0;
-    let tool = Tool::new(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length);
+    let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
+    let stepover = crate::area_stepover(&tool, input.stepover.map(|_| stepover), 0.7)?;
     let cut = Cut { heights: Heights { clearance, retract, top, bottom }, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
     let params = FaceParams { stepover, overrun };
     let path = face(lo, hi, &tool, &params, &cut)?;

@@ -75,3 +75,12 @@ fn an_operation_dialog_says_which_tool_its_number_is_in_the_job() {
     }
     assert_eq!(update_fields(&mut Broken, "rect", r#"{"job": "Platte", "tool_number": 1}"#).unwrap(), "{}");
 }
+
+#[test]
+fn the_tool_hint_names_a_corner_radius() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 1.5}"#).unwrap();
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 3}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T3 bull_nose Ø10 R1,5 · Schneide 20");
+}
