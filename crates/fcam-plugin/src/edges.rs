@@ -117,7 +117,7 @@ pub(crate) fn model_edges(host: &mut dyn Host, input: ModelEdgesInput) -> Result
 }
 
 /// [`model_edges`] before posting.
-pub(crate) fn model_edges_plan(host: &mut dyn Host, input: ModelEdgesInput) -> Result<Planned, EntryError> {
+pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) -> Result<Planned, EntryError> {
     let zero = [input.zero_x, input.zero_y, input.zero_z];
     if zero.iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
@@ -244,6 +244,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, input: ModelEdgesInput) -> R
         })
         .collect();
     let plane_z = plane_z - zero[2];
+    input.flat.resolve_bottom(plane_z, zero[2])?;
     let part_top = highest_point(host)? - zero[2];
     let mut map = input.flat.common_at(plane_z, 600.0, 12000.0)?;
     let top = map.get("top").and_then(Value::as_f64).unwrap_or(plane_z);

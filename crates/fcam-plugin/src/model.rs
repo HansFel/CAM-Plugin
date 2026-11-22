@@ -943,8 +943,9 @@ pub(crate) fn sketch_regions(host: &mut dyn Host, input: &SketchInput) -> Result
     Ok((regions, used, p.origin[2] - input.zero_z))
 }
 
-fn sketch_input(host: &mut dyn Host, input: &SketchInput) -> Result<(serde_json::Map<String, Value>, Vec<usize>), EntryError> {
+fn sketch_input(host: &mut dyn Host, input: &mut SketchInput) -> Result<(serde_json::Map<String, Value>, Vec<usize>), EntryError> {
     let (regions, used, plane_z) = sketch_regions(host, input)?;
+    input.flat.resolve_bottom(plane_z, input.zero_z)?;
     let part_top = highest_point(host)? - input.zero_z;
     let mut map = input.flat.common_at(plane_z, 600.0, 12000.0)?;
     let top = map.get("top").and_then(Value::as_f64).unwrap_or(plane_z);
@@ -970,11 +971,11 @@ pub(crate) fn sketch_plan(host: &mut dyn Host, input: SketchInput, fixed: Option
     }
 }
 
-fn sketch_pocket_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
+fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
-    let (mut map, used) = sketch_input(host, &input)?;
+    let (mut map, used) = sketch_input(host, &mut input)?;
     if let Some(stepover) = input.stepover {
         map.insert("stepover".into(), json!(stepover));
     }
@@ -1000,11 +1001,11 @@ fn sketch_pocket_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> 
     Ok(planned)
 }
 
-fn sketch_contour_plan(host: &mut dyn Host, input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
+fn sketch_contour_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool) -> Result<Planned, EntryError> {
     if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
-    let (mut map, used) = sketch_input(host, &input)?;
+    let (mut map, used) = sketch_input(host, &mut input)?;
     let side = input.side.unwrap_or(Side::Outside);
     map.insert("side".into(), json!(side));
     map.insert("name".into(), json!(format!("{} contour", input.sketch)));

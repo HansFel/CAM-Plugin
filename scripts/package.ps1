@@ -22,6 +22,10 @@ try {
         $file = Join-Path (Get-Location) "$dir\$name"
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file, "fcam/$name", 'Optimal') | Out-Null
     }
+    # The commands' icons (`x-solidcraft-icon` in plugin.json), as fcam/icons/<name>.svg.
+    foreach ($icon in Get-ChildItem plugin\icons -Filter *.svg) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $icon.FullName, "fcam/icons/$($icon.Name)", 'Optimal') | Out-Null
+    }
 } finally {
     $archive.Dispose()
 }

@@ -105,12 +105,18 @@ fn several_jobs_share_the_design_and_a_saved_job_keeps_no_old_field() {
 }
 
 #[test]
-fn a_large_design_document_is_read_in_parts() {
+fn the_design_document_is_read_in_one_call_and_one_past_a_reply_is_refused_by_name() {
+    // SolidCraft 0.46.1 retired `storage.get`'s parts (the test host refuses them as it does):
+    // the document comes in one plain call, here with 900 KB of a job-free key beside the job.
     let mut folder = platte();
-    // Pad the document past three parts of 512 KiB with a job-free key.
-    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    folder.storage.document["padding"] = json!("x".repeat(900_000));
     let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
     assert_eq!(listed["tools"].as_array().unwrap().len(), 2);
+    // Past the 1 MiB one reply may be, FCam says so on `job` instead of failing in the host.
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.contains("größer als 1 MiB"), "{e:?}");
 }
 
 #[test]
@@ -212,6 +218,53 @@ fn posting_the_job_changes_tools_between_operations_and_lists_them() {
     assert!((posted["seconds"].as_f64().unwrap() - total).abs() < 30.0, "the total is the operations plus the moves between them");
     assert_eq!(posted["file"], "platte.ngc");
     assert!(folder.files.contains_key(&("cam".to_owned(), "platte.ngc".to_owned())));
+}
+
+#[test]
+fn a_posted_job_without_a_file_name_is_written_under_its_own_name() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["file"], "Platte.ngc");
+    let written = String::from_utf8(folder.files[&("cam".to_owned(), "Platte.ngc".to_owned())].clone()).unwrap();
+    assert!(written.contains("T1 M6"), "{written}");
+
+    // With several setups the file names the setup, with the ending of its control.
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Rückseite (2)", "post": "heidenhain"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["file"], "Platte Rückseite _2_.h");
+    assert!(folder.files.contains_key(&("cam".to_owned(), "Platte Rückseite _2_.h".to_owned())));
+
+    // `save: false` only shows the program; a given name still wins.
+    folder.files.clear();
+    let shown = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    assert!(shown.get("file").is_none() && folder.files.is_empty(), "{shown}");
+    let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "rueck.h", "save": false})).unwrap();
+    assert_eq!(named["file"], "rueck.h");
+    // Listing a job writes nothing.
+    folder.files.clear();
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert!(folder.files.is_empty());
+}
+
+#[test]
+fn without_the_folder_a_posted_job_is_shown_and_says_why_it_was_not_written() {
+    // The dialog's preview runs without folders: the post still succeeds.
+    struct Bare(crate::testhost::Storage);
+    impl Host for Bare {
+        fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+            self.0.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no design in this test")))
+        }
+    }
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let mut bare = Bare(std::mem::take(&mut folder.storage));
+    let posted: Value =
+        serde_json::from_str(&execute_with(&mut bare, "job", &json!({"job": "Platte", "kind": "post"}).to_string()).unwrap()).unwrap();
+    assert!(posted.get("file").is_none());
+    assert!(posted["file_note"].as_str().unwrap().starts_with("nicht gespeichert (Platte.ngc)"), "{posted}");
+    assert!(posted["gcode"].as_array().is_some_and(|l| !l.is_empty()));
 }
 
 #[test]

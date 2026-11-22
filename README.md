@@ -68,6 +68,19 @@ size in the model, holes it can mill on a helix, and the job's operations that p
 `action: take_suitable` takes every suitable tool into the job, except one whose number the job
 already uses for another tool.
 
-`scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json` and `fcam.wasm`).
+`job` with `kind: post` writes the program into the `cam` folder: under `file` when it is given,
+otherwise under the job's name (with the setup's when the job has several) and the ending of the
+setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program.
+Without the folder (the dialog's preview has none) the program is still shown, and `file_note`
+says why it was not written.
+
+`sketch` (contour or pocket) also has `depth_at` ("Tiefe bis"): one horizontal face, straight
+horizontal edge or sketch point picked on the model is the cut's bottom, instead of a typed depth.
+The job records it as `bottom_z` (the model Z), so the operation is planned again without the pick.
+
+The commands have their own icons (`plugin/icons/`, packed as `fcam/icons/`), shown on SolidCraft's
+ribbon, in the menus and in the dialog's header.
+
+`scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json`, `fcam.wasm` and the icons).
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

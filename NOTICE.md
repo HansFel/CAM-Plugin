@@ -18,3 +18,8 @@ maintainers.
   meets the wall and `width / tan(half angle)` below the top face, the tool centre runs on a
   contour offset by the cone's radius at the wall in one pass, and engraving is one pass of a
   slot as wide as the tool along the curves.
+- The command icons in `plugin/icons/` (`cam_chamfer`, `cam_contour`, `cam_drill`, `cam_face`,
+  `cam_helix`, `cam_machine`, `cam_pocket`, `cam_setup`, `cam_slot`, `cam_tool`) are the original
+  CAM icon masters of the CAM fork (`crates/look/icons/design/svg/model/cam_*.svg` in
+  <https://github.com/HansFel/SolidCraftCam>, the user's own artwork), copied unchanged, under
+  MIT OR Apache-2.0.

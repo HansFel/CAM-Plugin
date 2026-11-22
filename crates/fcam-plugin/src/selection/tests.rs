@@ -1,4 +1,6 @@
-use super::{Item, Surface, body, curves, cylinders, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch};
+use super::{
+    Item, Surface, body, curves, cylinders, depth_pick, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch,
+};
 use crate::testhost::Storage;
 use crate::{EntryError, Host, execute_with};
 use serde_json::{Map, Value, json};
@@ -352,4 +354,30 @@ fn picked_sketch_points_and_circles_are_the_drilling_positions_once_each() {
     let mut f = fields(json!({"columns": 2, "spacing_x": 10}));
     fill(&mut picks(json!([])), "hole-pattern", &mut f).unwrap();
     assert!(f.get("at").is_none());
+}
+
+#[test]
+fn the_depth_comes_from_one_horizontal_face_straight_edge_or_point() {
+    let z = |pick: Value| {
+        let mut host = picks(json!([]));
+        let mut f = fields(json!({"depth_at": pick, "sketch": "S"}));
+        let out = depth_pick(&mut host, "sketch", &mut f);
+        assert!(!f.contains_key("depth_at") && f.contains_key("sketch"), "the pick field is used up, the others stay");
+        assert_eq!(host.reads, 0, "the depth never reads the selection");
+        out
+    };
+    let face = |index: u64| json!({"type": "face", "body": "Body1", "index": index});
+    let edge = |index: u64| json!({"type": "edge", "body": "Body1", "index": index});
+    // The block's top face and its edge along Y both lie at Z20, as does sketch point p1.
+    assert_eq!(z(json!([face(0)])).unwrap(), Some(20.0));
+    assert_eq!(z(json!([edge(3)])).unwrap(), Some(20.0));
+    assert_eq!(z(json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}])).unwrap(), Some(20.0));
+    // Nothing picked: the typed depth.
+    assert_eq!(z(json!([])).unwrap(), None);
+    assert_eq!(z(Value::Null).unwrap(), None);
+    // Refused on the depth field: a side face, a hole wall, the round rim, two picks, a body.
+    for pick in [json!([face(1)]), json!([face(6)]), json!([edge(5)]), json!([face(0), edge(3)]), json!([{"type": "body", "body": "Body1"}])] {
+        let e = z(pick.clone()).unwrap_err();
+        assert_eq!(e.field, "depth_at", "{pick}: {e:?}");
+    }
 }

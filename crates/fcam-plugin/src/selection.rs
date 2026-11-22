@@ -21,6 +21,9 @@ pub(crate) const SELECTION_GET: &str = "selection.get";
 
 /// The operation entries' selection field: what was picked in the viewport, in pick order.
 pub(crate) const PICKS: &str = "geometry";
+/// The second selection field of the entries that cut to a depth: the one face, edge or point
+/// whose height is the cut's bottom ([`depth_pick`]).
+pub(crate) const DEPTH_AT: &str = "depth_at";
 /// Most picks one operation takes.
 const MAX_PICKS: usize = 2_000;
 
@@ -104,16 +107,21 @@ fn item(v: &Value) -> Item {
 /// ([`POINT_ENTRIES`]) and the setup's work zero a picked sketch circle is its centre, as a sketch
 /// point.
 fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<Vec<Item>>, EntryError> {
-    let refs = match fields.remove(PICKS) {
+    given_at(host, entry, fields, PICKS)
+}
+
+/// As [`given`], for the selection field `key`.
+fn given_at(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>, key: &str) -> Result<Option<Vec<Item>>, EntryError> {
+    let refs = match fields.remove(key) {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(refs)) => refs,
-        Some(_) => return Err(refuse(PICKS, "die Auswahl ist eine Liste von Modellteilen")),
+        Some(_) => return Err(refuse(key, "die Auswahl ist eine Liste von Modellteilen")),
     };
     if refs.is_empty() {
         return Ok(None);
     }
     if refs.len() > MAX_PICKS {
-        return Err(refuse(PICKS, format!("{} Teile ausgewählt; höchstens {MAX_PICKS}", refs.len())));
+        return Err(refuse(key, format!("{} Teile ausgewählt; höchstens {MAX_PICKS}", refs.len())));
     }
     let mut faces: Vec<(String, Vec<Value>)> = Vec::new();
     let mut sketches: Vec<(u64, Value)> = Vec::new();
@@ -125,7 +133,7 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
             "body" | "edge" => {}
             "face" => {
                 let (Some(body), Some(index)) = (r.get("body").and_then(Value::as_str), r.get("index").and_then(Value::as_u64)) else {
-                    return Err(refuse(PICKS, "eine ausgewählte Fläche nennt weder Körper noch Nummer; neu auswählen"));
+                    return Err(refuse(key, "eine ausgewählte Fläche nennt weder Körper noch Nummer; neu auswählen"));
                 };
                 if !faces.iter().any(|(b, _)| b == body) {
                     let reply = host.run("model.faces", json!({"body": body}))?;
@@ -140,13 +148,13 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
                     .iter()
                     .find(|(b, _)| b == body)
                     .and_then(|(_, rows)| rows.iter().find(|f| f.get("index").and_then(Value::as_u64) == Some(index)))
-                    .ok_or_else(|| refuse(PICKS, format!("{body} hat keine Fläche {index} mehr; neu auswählen")))?;
+                    .ok_or_else(|| refuse(key, format!("{body} hat keine Fläche {index} mehr; neu auswählen")))?;
                 v["name"] = row.get("name").cloned().unwrap_or(Value::Null);
                 v["surface"] = face_surface(row);
             }
             "profile" | "sketch_curve" | "external_sketch_curve" | "sketch_point" | "external_sketch_point" => {
                 let id =
-                    r.get("sketch").and_then(Value::as_u64).ok_or_else(|| refuse(PICKS, "eine Auswahl aus einer Skizze nennt ihre Skizze nicht"))?;
+                    r.get("sketch").and_then(Value::as_u64).ok_or_else(|| refuse(key, "eine Auswahl aus einer Skizze nennt ihre Skizze nicht"))?;
                 if !sketches.iter().any(|(s, _)| *s == id) {
                     let reply = host.run("sketch.inspect", json!({"sketch": id}))?;
                     sketches.push((id, reply));
@@ -166,7 +174,7 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
                             .and_then(|cs| cs.iter().find(|c| c.get("id").and_then(Value::as_str) == Some(cid)));
                         match row {
                             Some(c) if c.get("type").and_then(Value::as_str) == Some("circle") => c.get("center").and_then(Value::as_str),
-                            _ => return Err(refuse(PICKS, format!("`{cid}` ist kein Kreis; Kreise oder Skizzenpunkte wählen"))),
+                            _ => return Err(refuse(key, format!("`{cid}` ist kein Kreis; Kreise oder Skizzenpunkte wählen"))),
                         }
                     }
                     _ => None,
@@ -177,13 +185,13 @@ fn given(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> R
                         .and_then(Value::as_array)
                         .and_then(|ps| ps.iter().find(|p| p.get("id").and_then(Value::as_str) == Some(pid)))
                         .and_then(|p| p.get("world"))
-                        .ok_or_else(|| refuse(PICKS, format!("die Skizze hat keinen Punkt `{pid}`; neu auswählen")))?;
+                        .ok_or_else(|| refuse(key, format!("die Skizze hat keinen Punkt `{pid}`; neu auswählen")))?;
                     v = json!({"type": "sketch_point", "position": world});
                 } else if kind == "external_sketch_curve" {
                     v["type"] = Value::String("sketch_curve".into());
                 }
             }
-            other => return Err(refuse(PICKS, format!("FCam verwendet hier keine Auswahl vom Typ `{other}`"))),
+            other => return Err(refuse(key, format!("FCam verwendet hier keine Auswahl vom Typ `{other}`"))),
         }
         items.push(item(&v));
     }
@@ -382,6 +390,55 @@ pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) ->
         }
     }
     Ok(axes)
+}
+
+/// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]): the model Z
+/// (in the setup's turned frame, as every reply) of the one picked horizontal planar face,
+/// straight horizontal model edge, vertex or sketch point. `None` when nothing is picked there.
+/// More than one pick, a slanted face or edge, a curved edge and anything else are refused.
+pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
+    let Some(items) = given_at(host, entry, fields, DEPTH_AT)? else { return Ok(None) };
+    let [it] = items.as_slice() else {
+        return Err(refuse(DEPTH_AT, "für die Tiefe genau eine Fläche, Kante oder einen Punkt wählen"));
+    };
+    let z = match it {
+        Item::SketchPoint { position: Some(p) } | Item::Vertex { point: Some(p), .. } => p[2],
+        Item::Face { surface: Surface::Plane { point, normal }, .. } => {
+            if axis_of(*normal) != Some(2) {
+                return Err(refuse(DEPTH_AT, "die gewählte Fläche steht nicht waagrecht; für die Tiefe eine Fläche quer zur Werkzeugachse wählen"));
+            }
+            point[2]
+        }
+        Item::Edge { body, index: Some(index), .. } => {
+            let reply = host.run("model.edges", json!({"body": body}))?;
+            let row = reply
+                .get("edges")
+                .and_then(Value::as_array)
+                .ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?
+                .iter()
+                .find(|e| e.get("index").and_then(Value::as_u64) == Some(*index))
+                .cloned()
+                .ok_or_else(|| refuse(DEPTH_AT, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+            let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
+                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+            };
+            let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
+            let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
+            if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
+                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+            }
+            if along[2].abs() > 1e-6 * chord.max(1.0) {
+                return Err(refuse(DEPTH_AT, "die gewählte Kante liegt nicht waagrecht; für die Tiefe eine waagrechte Kante wählen"));
+            }
+            start[2]
+        }
+        _ => return Err(refuse(DEPTH_AT, "für die Tiefe eine waagrechte Fläche, eine gerade Kante oder einen Punkt wählen")),
+    };
+    if !z.is_finite() {
+        return Err(refuse(DEPTH_AT, "die gewählte Höhe ist keine Zahl"));
+    }
+    Ok(Some(z))
 }
 
 /// The entry whose selection field is its work zero.

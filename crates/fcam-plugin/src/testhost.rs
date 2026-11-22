@@ -1,5 +1,6 @@
-//! The design's plugin data in memory, for the test hosts: `storage.get` (whole or in parts, as
-//! SolidCraft 0.45 answers it) and `storage.patch` (an RFC 7396 merge patch).
+//! The design's plugin data in memory, for the test hosts: `storage.get` (the whole document; the
+//! parts SolidCraft 0.45 also served were retired in 0.46.1 and are refused here) and
+//! `storage.patch` (an RFC 7396 merge patch).
 
 use crate::EntryError;
 use serde_json::{Map, Value, json};
@@ -16,16 +17,9 @@ impl Storage {
     /// Answers a `storage.*` command, or `None` for every other command.
     pub(crate) fn handle(&mut self, command: &str, args: &Value) -> Option<Result<Value, EntryError>> {
         match command {
+            // SolidCraft 0.46.1 retired the parts (upstream #19891): the command takes no offset or length.
             "storage.get" if args.get("offset").is_some() || args.get("len").is_some() => {
-                let bytes = if self.document.is_null() { Vec::new() } else { serde_json::to_vec(&self.document).ok()? };
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let len = args.get("len").and_then(Value::as_u64).unwrap_or(524_288) as usize;
-                if !(1..=524_288).contains(&len) {
-                    return Some(Err(EntryError::host(command, "`len` must be 1 to 524288")));
-                }
-                let start = offset.min(bytes.len());
-                let end = start.saturating_add(len).min(bytes.len());
-                Some(Ok(json!({"plugin": "fcam", "data": encode(&bytes[start..end]), "offset": offset, "bytes": bytes.len()})))
+                Some(Err(EntryError::host(command, "storage.get takes no offset or len; read parts through the storage interface")))
             }
             "storage.get" => Some(Ok(json!({"plugin": "fcam", "document": self.document, "blobs": []}))),
             "storage.patch" => {
@@ -72,17 +66,4 @@ fn merge(target: &mut Value, patch: &Value) {
             merge(map.entry(key.clone()).or_insert(Value::Null), value);
         }
     }
-}
-
-/// Standard base64 with padding, as the host sends document parts.
-pub(crate) fn encode(bytes: &[u8]) -> String {
-    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() { ABC[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
-        }
-    }
-    out
 }

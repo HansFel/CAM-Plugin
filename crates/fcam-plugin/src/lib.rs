@@ -193,9 +193,16 @@ pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
 /// Runs `entry` with `params` (a JSON object), reading the design through `host`.
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
+    let mut save = true;
     let (file, job_name, add) = match params.as_object_mut() {
         Some(fields) => {
             let file = program_file(fields.remove("file").unwrap_or(Value::Null))?;
+            if entry == "job" {
+                save = match fields.remove("save") {
+                    None | Some(Value::Null) => true,
+                    Some(v) => v.as_bool().ok_or_else(|| refuse("save", "ist ja oder nein"))?,
+                };
+            }
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
             if OPERATION_ENTRIES.contains(&entry) {
                 // In a job the current setup's orientation turns the picked geometry and every
@@ -207,7 +214,17 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
                 }
+                if let Some(depth_at) = fields.get_mut(selection::DEPTH_AT) {
+                    turn.turn_value(depth_at);
+                }
                 selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
+                // The depth picked on the model is kept as the bottom's model Z, so a job plans
+                // the operation again without the pick.
+                if DEPTH_PICK_ENTRIES.contains(&entry)
+                    && let Some(z) = selection::depth_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?
+                {
+                    fields.insert("bottom_z".into(), json!(z));
+                }
             }
             if entry == "setup" {
                 zero_from_selection(host, fields)?;
@@ -231,6 +248,18 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
         host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
         result["file"] = Value::String(name);
+    } else if let Some(name) = result.get("program_file").and_then(Value::as_str).map(str::to_owned)
+        && let Some(text) = program_text(&result)
+    {
+        // A posted job without a file name is written under its own name. Without the folder
+        // (the dialog's preview has none) the program is still shown, and the reply says why it
+        // was not written.
+        if save {
+            match host.write_file(job::CAM_GRANT, &name, text.as_bytes()) {
+                Ok(()) => result["file"] = Value::String(name),
+                Err(e) => result["file_note"] = json!(format!("nicht gespeichert ({}): {}", name, e.reason)),
+            }
+        }
     }
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
 }
@@ -759,9 +788,12 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 // can draw them. Each builds the input of `contour`, `pocket` or `drill` and returns its result
 // with the G-code as a list of lines, readable in the dialog's JSON view.
 
+/// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
+const DEPTH_PICK_ENTRIES: &[&str] = &["sketch"];
+
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
-const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "feed", "spindle_rpm", "coolant", "post"];
+const FLAT_KEYS: &[&str] = &["tool_number", "tool_diameter", "flute_length", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
 const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
@@ -785,8 +817,13 @@ struct Flat {
     flute_length: f64,
     /// The top of the cut (mm); by default 0, or the entry's own (a sketch's plane).
     top: Option<f64>,
-    /// How deep below `top` (mm, positive).
+    /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
+    #[serde(default)]
     depth: f64,
+    /// The cut's bottom as a model Z (mm, in the setup's turned frame), from the entry's
+    /// `depth_at` pick; it wins over `depth` once the entry knows its top ([`Flat::resolve_bottom`]).
+    #[serde(default)]
+    bottom_z: Option<f64>,
     #[serde(default)]
     feed: Option<f64>,
     #[serde(default)]
@@ -805,6 +842,22 @@ fn twenty() -> f64 {
 }
 
 impl Flat {
+    /// Turns a picked bottom (`bottom_z`, model Z) into `depth` below the top: the typed `top`,
+    /// else `default_top` (both work Z), with the work zero at model Z `zero_z`. A bottom that is
+    /// not below the top is refused on `depth_at`, the field it was picked in.
+    pub(crate) fn resolve_bottom(&mut self, default_top: f64, zero_z: f64) -> Result<(), EntryError> {
+        let Some(z) = self.bottom_z.take() else { return Ok(()) };
+        let depth = self.top.unwrap_or(default_top) - (z - zero_z);
+        if !(depth.is_finite() && depth > 1e-9) {
+            return Err(refuse(
+                selection::DEPTH_AT,
+                "die gewählte Tiefe liegt nicht unter der Oberkante; eine tiefere Fläche, Kante oder einen Punkt wählen",
+            ));
+        }
+        self.depth = depth;
+        Ok(())
+    }
+
     /// The fields `contour`, `pocket` and `drill` share, as their JSON input.
     fn common(&self, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
         self.common_at(0.0, default_feed, default_rpm)
@@ -1347,7 +1400,18 @@ mod tests {
             let name = entry["name"].as_str().unwrap();
             // Without a schema the host gives the entry an empty one.
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
-            assert!(schema.keys().all(|k| ["type", "properties", "required"].contains(&k.as_str())), "{name}: {schema:?}");
+            assert!(schema.keys().all(|k| ["type", "properties", "required", "x-solidcraft-icon"].contains(&k.as_str())), "{name}: {schema:?}");
+            // The command's icon (SolidCraft 0.44): a plain relative path to an SVG the package
+            // ships (`scripts/package.ps1` packs `plugin/icons`).
+            if let Some(icon) = schema.get("x-solidcraft-icon") {
+                let icon = icon.as_str().unwrap();
+                let plain =
+                    icon.split('/').all(|p| !p.is_empty() && p != ".." && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)));
+                assert!(plain && icon.starts_with("icons/") && icon.ends_with(".svg"), "{name}: icon `{icon}`");
+                let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin").join(icon);
+                let svg = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{name}: {}: {e}", file.display()));
+                assert!(svg.len() <= 64 * 1024 && svg.contains("viewBox=\"0 0 64 64\""), "{name}: {icon}");
+            }
             let properties = schema["properties"].as_object().unwrap();
             for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
                 assert!(properties.contains_key(required.as_str().unwrap()), "{name}: {required} is required but no field");
@@ -1377,7 +1441,12 @@ mod tests {
                             let known = ["profile", "edge", "face", "body", "sketch_point", "sketch_curve"];
                             assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
                         }
-                        assert_eq!(key, selection::PICKS, "{name}: the selection field is `{}`", selection::PICKS);
+                        assert!(
+                            key == selection::PICKS || key == selection::DEPTH_AT,
+                            "{name}: the selection fields are `{}` and `{}`",
+                            selection::PICKS,
+                            selection::DEPTH_AT
+                        );
                         &["minItems", "maxItems", "x-solidcraft-selection"]
                     }
                     _ => panic!("{name}.{key}: the dialog draws no {kind} field"),

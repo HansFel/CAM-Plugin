@@ -685,3 +685,35 @@ fn a_cut_round_hole_is_drilled_and_a_notch_or_a_boss_is_not() {
         assert!(e.reason.contains(&format!("no Ø{d} hole")), "{e:?}");
     }
 }
+
+#[test]
+fn a_bottom_picked_on_the_model_sets_the_depth_below_the_sketch_plane() {
+    // The sketch lies at Z10: a floor face picked at Z4 cuts 6 mm deep, the program of depth 6.
+    let profile = json!({"sketch": "CAM_Absatz", "profiles": "0", "tool_diameter": 6});
+    let with = |extra: Value| {
+        let mut p = profile.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        p
+    };
+    let typed = gcode(&run(&mut absatz(), "sketch", with(json!({"depth": 6}))).unwrap());
+    assert!(typed.contains("Z4"), "{typed}");
+    let mut host = absatz();
+    host.replies
+        .insert("model.faces".into(), json!({"faces": [{"index": 3, "name": "Pocket1.floor", "plane_normal": [0, 0, 1], "point": [0, 0, 4]}]}));
+    let picked = run(&mut host, "sketch", with(json!({"depth_at": [{"type": "face", "body": "Body1", "index": 3}]}))).unwrap();
+    assert_eq!(gcode(&picked), typed);
+    // The pick wins over a typed depth ("statt Tiefe").
+    let mut host = absatz();
+    host.replies
+        .insert("model.faces".into(), json!({"faces": [{"index": 3, "name": "Pocket1.floor", "plane_normal": [0, 0, 1], "point": [0, 0, 4]}]}));
+    let both = run(&mut host, "sketch", with(json!({"depth": 2, "depth_at": [{"type": "face", "body": "Body1", "index": 3}]}))).unwrap();
+    assert_eq!(gcode(&both), typed);
+    // A job keeps the bottom as `bottom_z` and plans it again without the pick.
+    assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"bottom_z": 4}))).unwrap()), typed);
+    // A bottom at or above the top is refused on the field it was picked in; no depth at all on `depth`.
+    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 12}))).unwrap_err().field, "depth_at");
+    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap_err().field, "depth_at");
+    assert_eq!(run(&mut absatz(), "sketch", profile.clone()).unwrap_err().field, "depth");
+}

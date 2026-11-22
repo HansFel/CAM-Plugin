@@ -34,8 +34,11 @@ impl Host for Shop {
     }
 
     fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
-        assert_eq!((grant, path), ("cam", TOOLS_FILE));
-        self.library = Some(data.to_vec());
+        assert_eq!(grant, "cam");
+        // A posted job writes its program beside the library; only the library is kept.
+        if path == TOOLS_FILE {
+            self.library = Some(data.to_vec());
+        }
         Ok(())
     }
 }

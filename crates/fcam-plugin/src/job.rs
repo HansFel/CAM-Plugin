@@ -36,10 +36,9 @@ const FORMAT: &str = "fcam-job";
 const VERSION: u32 = 4;
 /// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
-/// FCam's whole main document, all its jobs: read in parts of [`PART`].
-const MAX_DOCUMENT: u64 = 8 * 1024 * 1024;
-/// The largest part `storage.get` returns; base64 of it fits a 1 MiB reply.
-const PART: u64 = 512 * 1024;
+/// FCam's whole main document, all its jobs: it comes back in one `storage.get` reply, which the
+/// host keeps within 1 MiB.
+const MAX_DOCUMENT: usize = 1024 * 1024;
 /// Most operations in a job, over all its setups.
 const MAX_OPERATIONS: usize = 200;
 const MAX_TOOLS: usize = 100;
@@ -186,55 +185,18 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
     parse(&bytes, &path)
 }
 
-/// FCam's main document in the open design, read in parts so each reply stays inside 1 MiB;
-/// `Null` when the design has none.
+/// FCam's main document in the open design (`storage.get`'s `document`); `Null` when the design
+/// has none. One plain call: SolidCraft 0.45 and 0.46 both answer it, while the parts with
+/// `offset` and `len` that 0.45 also took were retired in 0.46.1 (upstream #19891). A document
+/// larger than one reply would need the 0.2 WIT's `get-document`; FCam's jobs stay far below it.
 pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
-    let mut bytes: Vec<u8> = Vec::new();
-    loop {
-        let part = host.run(STORAGE_GET, json!({"offset": bytes.len(), "len": PART}))?;
-        let total = part.get("bytes").and_then(Value::as_u64).ok_or_else(|| EntryError::host(STORAGE_GET, "the reply has no `bytes`"))?;
-        if total > MAX_DOCUMENT {
-            return Err(refuse("job", format!("FCams Daten in dieser Konstruktion sind größer als {} MiB", MAX_DOCUMENT / (1024 * 1024))));
-        }
-        let data = part.get("data").and_then(Value::as_str).unwrap_or_default();
-        let decoded = decode_base64(data).ok_or_else(|| EntryError::host(STORAGE_GET, "`data` is not base64"))?;
-        if decoded.is_empty() {
-            break;
-        }
-        bytes.extend_from_slice(&decoded);
-        if bytes.len() as u64 >= total {
-            break;
-        }
+    let reply = host.run(STORAGE_GET, json!({}))?;
+    let document = reply.get("document").cloned().ok_or_else(|| EntryError::host(STORAGE_GET, "the reply has no `document`"))?;
+    let size = serde_json::to_vec(&document).map_or(usize::MAX, |b| b.len());
+    if size > MAX_DOCUMENT {
+        return Err(refuse("job", format!("FCams Daten in dieser Konstruktion sind größer als {} MiB", MAX_DOCUMENT / (1024 * 1024))));
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).map_err(|e| refuse("job", format!("FCams Daten in dieser Konstruktion sind kein JSON: {e}")))
-}
-
-/// Standard base64 with or without padding; `None` on any other character.
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    let value = |c: u8| match c {
-        b'A'..=b'Z' => Some(c - b'A'),
-        b'a'..=b'z' => Some(c - b'a' + 26),
-        b'0'..=b'9' => Some(c - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    };
-    let text = text.trim_end_matches('=').as_bytes();
-    let mut out = Vec::with_capacity(text.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for &c in text {
-        acc = (acc << 6) | u32::from(value(c)?);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
+    Ok(document)
 }
 
 fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
@@ -1023,6 +985,27 @@ fn program_name(job: &JobFile, s: usize) -> String {
     }
 }
 
+/// The file a posted setup is written to when no `file` is given: the job's name, with the setup's
+/// when the job has several, and the ending of the setup's control (`.ngc`, `.h`, `.mpf`, ...).
+/// Characters a file name can't hold become `_`.
+pub(crate) fn program_file(job: &JobFile, s: usize) -> String {
+    let setup = job.setups.get(s);
+    let stem = match setup {
+        Some(setup) if job.setups.len() > 1 => format!("{} {}", job.name, setup.name),
+        _ => job.name.clone(),
+    };
+    let stem: String =
+        stem.trim().chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+') { c } else { '_' }).take(88).collect();
+    let stem = stem.trim();
+    let stem = if stem.is_empty() || crate::DEVICE_NAMES.contains(&stem.to_ascii_lowercase().as_str()) {
+        format!("{stem}_programm")
+    } else {
+        stem.to_owned()
+    };
+    let ending = setup.and_then(|setup| Post::builtin(&setup.post)).map_or_else(|| "ngc".to_owned(), |post| post.extension);
+    format!("{stem}.{ending}")
+}
+
 /// Posts every operation of setup `s` that isn't skipped as one program: each planned again
 /// against the current model, in order, with a tool change wherever the tool changes.
 pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
@@ -1062,6 +1045,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     }
     let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
+    result["program_file"] = json!(program_file(job, s));
     result["job"] = json!(job.name);
     result["setup"] = json!(setup.name);
     result["operations"] = Value::Array(listed);
