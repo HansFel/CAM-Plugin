@@ -129,6 +129,14 @@ pub trait Host {
         let _ = (entry, params);
         Err(EntryError::host(OPEN_FORM, "only the app opens forms; run the entry with its fields instead"))
     }
+
+    /// The open design's identity and revision, `{document_id, revision}`:
+    /// `craft:plugin/design-state.get-token` on `wasm32` (`design@0.1`). A client passes it back
+    /// as `expected_design`, so its edit is refused when the design changed in between. `None`:
+    /// no design open, or a host without it.
+    fn design_token(&mut self) -> Option<Value> {
+        None
+    }
 }
 
 /// FCam's plugin id, as its manifest gives it: the wasm host calls name their data by it.
@@ -1360,6 +1368,11 @@ mod guest {
 
         fn open_form(&mut self, entry: &str, params: Value) -> Result<(), super::EntryError> {
             craft::plugin::forms::open(entry, &params.to_string()).map_err(|e| super::EntryError::host(super::OPEN_FORM, describe(&e)))
+        }
+
+        fn design_token(&mut self) -> Option<Value> {
+            let text = craft::plugin::design_state::get_token().ok()?;
+            serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
         }
     }
 

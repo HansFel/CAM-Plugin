@@ -175,6 +175,10 @@ impl Host for Turned<'_> {
     fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
         self.host.open_form(entry, params)
     }
+
+    fn design_token(&mut self) -> Option<Value> {
+        self.host.design_token()
+    }
 }
 
 #[cfg(test)]

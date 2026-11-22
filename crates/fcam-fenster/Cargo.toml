@@ -1,0 +1,15 @@
+[package]
+name = "fcam-fenster"
+description = "FCam's window beside SolidCraft: the jobs as a tree, with their actions, over the app's control channel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The window: egui on OpenGL, without the wgpu backend, web or system fonts.
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

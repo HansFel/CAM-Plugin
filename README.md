@@ -13,6 +13,7 @@ project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
 | `fcam-core` | tools, toolpaths, posts, G-code read-back, height-field simulation |
+| `fcam-fenster` | FCam-Fenster: the jobs as a tree in a window beside SolidCraft, over the app's control channel |
 | `fcam-plugin` | the `craft:plugin@0.2.0` command plugin: the dialog's entries `about`, `rect` (a contour or a pocket by `kind`), `hole-pattern`, and from the open design `model-holes`, `model-face` and `sketch` (a contour or a pocket by `kind`); scripts may also call `contour`, `pocket`, `drill` and the old names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour` |
 
 Every entry takes its shape in work coordinates (mm) and returns the posted G-code, how far the
@@ -35,6 +36,22 @@ finishing pass, and the job's tools; then the personal tool library and the mach
 `cam` folder. It only reads. SolidCraft has no docked plugin panels yet (RFC 0015, PR #19516),
 so the tree is the entry's result and is not kept open; FCam moves it into a panel once a
 release has them.
+
+Until then **FCam-Fenster** (`crates/fcam-fenster`, `cargo build --release -p fcam-fenster`)
+keeps the tree open beside SolidCraft, in its own window. It talks to the running app over its
+control channel (`docs/control-protocol.md` in SolidCraft), as an agent's MCP bridge does: it finds
+the most recently started app through `control/current.port` and its launch token (`--port N`
+picks another), asks `overview` with `data: true` (FCam 0.26 on: the tree as data, with each
+operation's form fields and the design's revision through `design@0.1`), and follows
+`control.subscribe`, so the tree is reloaded after every change, wherever it was made. Its buttons
+are ordinary FCam calls: "Ändern" opens the operation's form in SolidCraft (`ui.start`
+`plugin.edit`, the same form as the app's own edit), "Überspringen"/"Einschließen", "früher",
+"später" and "Entfernen" (asked twice) are `job` actions, "Aktuell machen" chooses the setup new
+operations go into, and "Programm schreiben" posts the setup into the `cam` folder. Each change
+is sent with the revision the tree showed (`expected_design`): when the design changed in
+between, the app refuses it and the window reloads instead of acting on the wrong operation.
+Every action is one undo step in SolidCraft. The app's channel must be on (Preferences ›
+Assistant › "Let AI agents connect", the default, or `--control PORT`).
 
 A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
 −Z, ±X or ±Y instead of from above, so cross bores and side faces are cut on a 3-axis machine in a

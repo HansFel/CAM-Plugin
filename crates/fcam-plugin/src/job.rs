@@ -1309,19 +1309,26 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
     lines
 }
 
-/// `overview` ("Übersicht") takes no fields.
+/// `overview` ("Übersicht") takes no fields in its dialog; a program (the FCam window) asks for
+/// the tree as data too with `data: true`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct OverviewInput {}
+pub(crate) struct OverviewInput {
+    #[serde(default)]
+    data: bool,
+}
 
 /// `overview` ("Übersicht"): every job of the open design as its tree (setups with their
 /// orientation, zero and operations; the tools with their cutting data), then the personal tool
 /// library and the machines from the `cam` folder, and nothing else, so the dialog's result reads
 /// as a list. Reads only; a folder FCam can't read is said in its place, not an error.
-pub(crate) fn overview(host: &mut dyn Host, _: OverviewInput) -> Result<Value, EntryError> {
+pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Value, EntryError> {
+    // The token first: the data below is what the design was at this revision.
+    let design = if input.data { host.design_token() } else { None };
     let document = read_document(host)?;
     let jobs = document.get(JOBS).and_then(Value::as_object).filter(|jobs| !jobs.is_empty());
     let mut lines = Vec::new();
+    let mut job_data = Vec::new();
     match jobs {
         None => lines.push("Diese Konstruktion hat noch keinen FCam-Job: lege einen mit „Aufspannung“ und „Neuer Job“ an.".to_owned()),
         Some(jobs) => {
@@ -1331,35 +1338,109 @@ pub(crate) fn overview(host: &mut dyn Host, _: OverviewInput) -> Result<Value, E
                 }
                 let parsed = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name));
                 match parsed {
-                    Ok(job) => lines.extend(tree(&job)),
-                    Err(e) => lines.push(format!("Job „{name}“: {}", e.reason)),
+                    Ok(job) => {
+                        lines.extend(tree(&job));
+                        job_data.push(job_data_of(&job));
+                    }
+                    Err(e) => {
+                        lines.push(format!("Job „{name}“: {}", e.reason));
+                        job_data.push(json!({"name": name, "error": e.reason}));
+                    }
                 }
             }
         }
     }
     lines.push(String::new());
     lines.push(format!("Werkzeugbibliothek (`cam/{}`)", crate::library::TOOLS_FILE));
-    match crate::library::load(host) {
-        Ok(lib) if lib.tools.is_empty() => lines.push("└─ keine Werkzeuge".to_owned()),
+    let library = match crate::library::load(host) {
+        Ok(lib) if lib.tools.is_empty() => {
+            lines.push("└─ keine Werkzeuge".to_owned());
+            json!({"tools": []})
+        }
         Ok(lib) => {
             for (i, t) in lib.tools.iter().enumerate() {
                 lines.push(format!("{} {}", if i + 1 == lib.tools.len() { "└─" } else { "├─" }, tool_line(t)));
             }
+            json!({"tools": lib.tools.iter().map(tool_data).collect::<Vec<_>>()})
         }
-        Err(e) => lines.push(format!("└─ nicht lesbar: {}", e.reason)),
-    }
+        Err(e) => {
+            lines.push(format!("└─ nicht lesbar: {}", e.reason));
+            json!({"error": e.reason})
+        }
+    };
     lines.push(String::new());
     lines.push(format!("Maschinen (`cam/{}`)", crate::machines::MACHINES_FILE));
-    match crate::machines::load(host) {
-        Ok(list) if list.machines.is_empty() => lines.push("└─ keine Maschinen".to_owned()),
+    let machines = match crate::machines::load(host) {
+        Ok(list) if list.machines.is_empty() => {
+            lines.push("└─ keine Maschinen".to_owned());
+            json!({"machines": []})
+        }
         Ok(list) => {
             for (i, m) in list.machines.iter().enumerate() {
                 lines.push(format!("{} {}", if i + 1 == list.machines.len() { "└─" } else { "├─" }, machine_line(m)));
             }
+            json!({"machines": list.machines.iter().map(|m| json!({"name": m.machine.name, "line": machine_line(m)})).collect::<Vec<_>>()})
         }
-        Err(e) => lines.push(format!("└─ nicht lesbar: {}", e.reason)),
+        Err(e) => {
+            lines.push(format!("└─ nicht lesbar: {}", e.reason));
+            json!({"error": e.reason})
+        }
+    };
+    if !input.data {
+        return Ok(json!({"Übersicht": lines}));
     }
-    Ok(json!({"Übersicht": lines}))
+    Ok(json!({
+        "Übersicht": lines,
+        "data": {"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines},
+    }))
+}
+
+/// The name of the overview's data, for the FCam window, which checks it before reading on.
+pub(crate) const OVERVIEW_DATA: &str = "fcam-overview";
+
+/// One tool as the overview's data: its number and kind, and the line the tree shows.
+fn tool_data(t: &Tool) -> Value {
+    json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t)})
+}
+
+/// A job as the overview's data: each setup with its operations, each operation with the entry
+/// and the fields its form opens with (`ui.start` `plugin.edit` changes it in place), then the
+/// tools.
+fn job_data_of(job: &JobFile) -> Value {
+    let setups: Vec<Value> = job
+        .setups
+        .iter()
+        .map(|setup| {
+            let [x, y, z] = setup.zero.at;
+            let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
+            let mut about =
+                vec![post_label(&setup.post).to_owned(), offset, format!("Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero))];
+            if !setup.orientation.is_default() {
+                about.push(setup.orientation.label().to_owned());
+            }
+            if setup.stock != StockSetup::default() {
+                about.push(format!("Rohteil: {}", stock_label(&setup.stock)));
+            }
+            let operations: Vec<Value> = setup
+                .operations
+                .iter()
+                .enumerate()
+                .map(|(n, op)| {
+                    json!({
+                        "number": n + 1,
+                        "name": op.name,
+                        "entry": op.entry,
+                        "tool": op_tool(op),
+                        "skip": op.skip,
+                        "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
+                        "form": form_params(&job.name, n + 1, op),
+                    })
+                })
+                .collect();
+            json!({"name": setup.name, "current": setup.name == job.current, "about": about, "operations": operations})
+        })
+        .collect();
+    json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(tool_data).collect::<Vec<_>>()})
 }
 
 /// One machine of the list in the overview: kind, travel, spindle, feed and post.

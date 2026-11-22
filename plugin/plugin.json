@@ -1,9 +1,9 @@
 {
   "id": "fcam",
   "name": "FCam",
-  "version": "0.25.0",
+  "version": "0.26.0",
   "description": "2.5D CAM: contours, pockets and holes from the model or from numbers, posted for LinuxCNC and other controls and read back against their toolpaths. Jobs stay in the design. Needs SolidCraft 0.46.1. Not affiliated with SolidCraft.",
-  "capabilities": ["commands@0.2", "storage@0.1", "forms@0.1", "dialog@0.1"],
+  "capabilities": ["commands@0.2", "storage@0.1", "forms@0.1", "dialog@0.1", "design@0.1"],
   "runtime": {
     "module": "fcam.wasm",
     "data_format": 1,

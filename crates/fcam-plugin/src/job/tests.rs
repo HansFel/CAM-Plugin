@@ -962,3 +962,29 @@ fn the_overview_shows_the_operations_details_the_tool_library_and_the_machines()
     let shown = lines(&mut empty);
     assert!(shown[0].contains("noch keinen FCam-Job") && shown.iter().any(|l| l == "└─ keine Maschinen"), "{shown:?}");
 }
+
+#[test]
+fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    // The dialog's call is the list alone.
+    assert_eq!(run(&mut folder, "overview", json!({})).unwrap().as_object().unwrap().len(), 1);
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let data = &shown["data"];
+    assert_eq!((data["format"].as_str(), data["version"].as_u64()), (Some("fcam-overview"), Some(1)));
+    assert_eq!(data["design"], Value::Null, "this host has no design token");
+    let op = &data["jobs"][0]["setups"][0]["operations"][0];
+    assert_eq!(
+        (op["number"].as_u64(), op["entry"].as_str(), op["skip"].as_bool(), op["tool"].as_u64()),
+        (Some(1), Some("rect"), Some(true), Some(1))
+    );
+    assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
+    // The form opens with the operation's own fields and replaces it in place.
+    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "add": true, "replace": 1})));
+    assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
+    assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
+    assert_eq!(data["library"], json!({"tools": []}));
+    assert_eq!(data["machines"], json!({"machines": []}));
+    assert!(run(&mut folder, "overview", json!({"data": 1})).is_err());
+}
