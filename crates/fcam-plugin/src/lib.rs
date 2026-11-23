@@ -19,6 +19,7 @@ mod machines;
 mod model;
 mod preview;
 mod selection;
+mod sheet;
 mod slot;
 mod stock;
 #[cfg(test)]
@@ -305,9 +306,12 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         None if replace.is_some() => return Err(refuse(REPLACE, "ersetzt eine Bearbeitung eines Jobs: `job` angeben")),
         None => run_entry(host, entry, params)?,
     };
+    // A posted job's setup sheet is written beside its program, never shown in the reply.
+    let sheet_page = result.as_object_mut().and_then(|fields| fields.remove(job::SHEET_HTML)).and_then(|v| v.as_str().map(str::to_owned));
     if let Some(name) = file {
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
         host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
+        write_sheet(host, &mut result, &name, sheet_page.as_deref());
         result["file"] = Value::String(name);
     } else if let Some(name) = result.get("program_file").and_then(Value::as_str).map(str::to_owned)
         && let Some(text) = program_text(&result)
@@ -317,12 +321,26 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         // was not written.
         if save {
             match host.write_file(job::CAM_GRANT, &name, text.as_bytes()) {
-                Ok(()) => result["file"] = Value::String(name),
+                Ok(()) => {
+                    write_sheet(host, &mut result, &name, sheet_page.as_deref());
+                    result["file"] = Value::String(name);
+                }
                 Err(e) => result["file_note"] = json!(format!("nicht gespeichert ({}): {}", name, e.reason)),
             }
         }
     }
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
+}
+
+/// Writes a posted job's setup sheet beside program `program` and says so in the reply (`sheet`),
+/// or why not (`sheet_note`); the program stays written either way.
+fn write_sheet(host: &mut dyn Host, result: &mut Value, program: &str, page: Option<&str>) {
+    let Some(page) = page else { return };
+    let name = sheet::file_name(program);
+    match host.write_file(job::CAM_GRANT, &name, page.as_bytes()) {
+        Ok(()) => result["sheet"] = Value::String(name),
+        Err(e) => result["sheet_note"] = json!(format!("Einrichteblatt nicht gespeichert ({name}): {}", e.reason)),
+    }
 }
 
 /// `setup`'s selection field: each axis of the work zero a pick gives (see [`selection::zero_pick`]).

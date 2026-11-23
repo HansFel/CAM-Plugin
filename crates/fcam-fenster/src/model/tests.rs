@@ -54,6 +54,13 @@ fn each_action_is_the_job_entrys_fields() {
     assert!(!edit.touches_files() && Action::Edit { entry: "machine".into(), form: json!({}) }.touches_files());
     assert_eq!(post.done(&json!({"file": "Platte.ngc"})), "Programm geschrieben: cam/Platte.ngc");
     assert!(post.done(&json!({"file_note": "ohne Ordner"})).contains("ohne Ordner"));
+    assert_eq!(
+        post.done(&json!({"file": "Platte.ngc", "sheet": "Platte.einrichteblatt.html"})),
+        "Programm geschrieben: cam/Platte.ngc, Einrichteblatt cam/Platte.einrichteblatt.html"
+    );
+    assert!(
+        post.done(&json!({"file": "Platte.ngc", "sheet_note": "Einrichteblatt nicht gespeichert"})).ends_with("; Einrichteblatt nicht gespeichert")
+    );
 }
 
 #[test]

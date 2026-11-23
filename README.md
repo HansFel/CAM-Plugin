@@ -143,6 +143,19 @@ setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` on
 Without the folder (the dialog's preview has none) the program is still shown, and `file_note`
 says why it was not written.
 
+Beside a written program FCam (0.29 on) writes its setup sheet, `<program>.einrichteblatt.html`
+(`Platte.einrichteblatt.html`), and names it in `sheet` (or says in `sheet_note` why it could not).
+It is one printable HTML page, with no scripts, links or pictures, for the person at the machine:
+the control, work offset and how the part lies; the zero in the model and, when the stock resolves,
+on the stock (how far from each edge and below the top), the stock's size and its range in work
+coordinates; the tools in the order the program changes to them with kind, diameter, flute length,
+stick-out, holder, speed, feed and the deepest point each cuts; the operations in order, the skipped
+ones crossed out, with their depth, stepdown, stock left, deepest point and estimated time, and the
+whole program's time; how far the program moves on each axis; and how it read back against its
+paths. A tool whose stick-out is shorter than its deepest cut below the stock's top is named under
+"Hinweise". The sheet comes from the same planning as the program. It does not show clamps,
+holders or collisions beyond FCam's own checks, and says so. `save: false` writes neither file.
+
 `sketch` (contour or pocket), `sketch-slot` and the engraving of `sketch-edge` also have
 `depth_at` ("Tiefe bis"): one horizontal face, straight horizontal edge or sketch point picked on
 the model is the cut's bottom, instead of a typed depth. The job records it as `bottom_z` (the

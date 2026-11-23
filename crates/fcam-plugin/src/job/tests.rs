@@ -272,6 +272,39 @@ fn a_posted_job_without_a_file_name_is_written_under_its_own_name() {
 }
 
 #[test]
+fn a_written_program_gets_its_setup_sheet_beside_it() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let holes = json!({"job": "Platte", "x": 10, "y": 10, "columns": 2, "spacing_x": 20, "depth": 8, "tool_number": 2});
+    run(&mut folder, "hole-pattern", holes).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 3})).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["sheet"], "Platte.einrichteblatt.html");
+    assert!(posted.get("sheet_html").is_none(), "the page is written, not shown");
+    let page = String::from_utf8(folder.files[&("cam".to_owned(), "Platte.einrichteblatt.html".to_owned())].clone()).unwrap();
+    // Both tools in the order the program changes to them, with their kinds and cutting data.
+    let t1 = page.find("<td>T1</td><td>Schaftfräser</td>").unwrap();
+    let t2 = page.find("<td>T2</td><td>Bohrer</td>").unwrap();
+    assert!(t1 < t2, "{page}");
+    assert!(page.contains("12000") && page.contains("3000"), "{page}");
+    // The contour 5 deep from the model origin's top: its lowest point is Z -5.
+    assert!(page.contains("Z −5<"), "{page}");
+    // The skipped third operation is listed, crossed out; no model, so no stock sizes.
+    assert!(page.contains("<tr class=\"skip\"><td class=\"n\">3</td>"), "{page}");
+    assert!(page.contains("ohne Modell nicht bestimmt"), "{page}");
+    assert!(page.contains("zurückgelesen und mit den Bahnen verglichen"), "{page}");
+
+    // `save: false` shows the program and writes neither file; a given file name gets its sheet too.
+    folder.files.retain(|(grant, _), _| grant != "cam");
+    let shown = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    assert!(shown.get("sheet").is_none() && shown.get("sheet_html").is_none() && folder.files.is_empty(), "{shown}");
+    let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "teil.ngc"})).unwrap();
+    assert_eq!(named["sheet"], "teil.einrichteblatt.html");
+    assert!(folder.files.contains_key(&("cam".to_owned(), "teil.einrichteblatt.html".to_owned())));
+}
+
+#[test]
 fn without_the_folder_a_posted_job_is_shown_and_says_why_it_was_not_written() {
     // The dialog's preview runs without folders: the post still succeeds.
     struct Bare(crate::testhost::Storage);
@@ -742,7 +775,7 @@ fn a_box_zero_takes_the_models_corner_and_one_that_follows_moves_with_it() {
     plate.min[0] = -70.0;
     let inspects = plate.inspects;
     let after = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
-    assert_eq!(plate.inspects, inspects + 1, "one box read per program");
+    assert_eq!(plate.inspects, inspects + 2, "per program, not per operation: one box read for the zero, one for the setup sheet's stock");
     assert_eq!(after, before.iter().map(|x| x + 10.0).collect::<Vec<_>>());
 
     // Without `follows` the zero keeps the corner it was set to.

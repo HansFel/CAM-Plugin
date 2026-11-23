@@ -272,7 +272,7 @@ impl FcamWindow {
                 let can_post = setup.operations.iter().any(|o| !o.skip);
                 if ui
                     .add_enabled(can_post, egui::Button::new("Programm schreiben"))
-                    .on_hover_text("in den Ordner `cam`, unter dem Namen des Jobs")
+                    .on_hover_text("in den Ordner `cam`, unter dem Namen des Jobs, mit dem Einrichteblatt (FCam 0.29) daneben")
                     .clicked()
                 {
                     self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });

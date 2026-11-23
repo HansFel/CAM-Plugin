@@ -12,6 +12,7 @@
 //! operation of one setup and posts them as that setup's program.
 
 use crate::library;
+use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
 use crate::turn::{Orientation, Turned};
 use crate::zero::{self, BoxSide, ZeroMode, ZeroSetup};
@@ -1230,8 +1231,25 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     // The stock is checked against the model as it is now, and gives a stock zero its corner.
     let shape = if needs_stock(setup.stock.kind, setup.zero.mode) { Some(setup_stock(host, job, s)?) } else { None };
     let zero = zero::current_with(host, &setup.zero, shape.as_ref())?;
-    for (i, op) in setup.operations.iter().enumerate().filter(|(_, op)| !op.skip) {
+    // What the setup sheet lists beside the program: every operation, the skipped ones too.
+    let mut sheet_operations = Vec::new();
+    let mut travel: Option<([f64; 3], [f64; 3])> = None;
+    let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
+        if op.skip {
+            let tool = u32::try_from(op_tool(op)).unwrap_or(u32::MAX);
+            sheet_operations.push(SheetOperation {
+                number,
+                name: op.name.clone(),
+                detail: op_detail(op),
+                tools: vec![tool],
+                skip: true,
+                seconds: None,
+                lowest: None,
+            });
+            continue;
+        }
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
         fill(job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
@@ -1251,6 +1269,38 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         let alone = Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset };
         let seconds = estimate(&alone, &TimeModel::default()).map_err(|e| at(e.into()))?.total;
         let tools: Vec<u32> = planned.program.operations.iter().map(|o| o.tool.number).collect();
+        let mut lowest: Option<f64> = None;
+        for o in &planned.program.operations {
+            let (spindles, feeds) = cutting.entry(o.tool.number).or_default();
+            sheet::add_once(spindles, o.spindle_rpm);
+            let feed = o.path.moves.iter().filter_map(|m| match m {
+                fcam_core::Move::Feed { feed, .. } | fcam_core::Move::Arc { feed, .. } => Some(*feed),
+                _ => None,
+            });
+            if let Some(highest) = feed.fold(None, |top: Option<f64>, f| Some(top.map_or(f, |t| t.max(f)))) {
+                sheet::add_once(feeds, highest);
+            }
+            for (p, cutting) in o.path.points(SHEET_TOLERANCE) {
+                let at = [p.x, p.y, p.z];
+                let (lo, hi) = travel.get_or_insert((at, at));
+                for a in 0..3 {
+                    lo[a] = lo[a].min(at[a]);
+                    hi[a] = hi[a].max(at[a]);
+                }
+                if cutting {
+                    lowest = Some(lowest.map_or(p.z, |z: f64| z.min(p.z)));
+                }
+            }
+        }
+        sheet_operations.push(SheetOperation {
+            number,
+            name: op.name.clone(),
+            detail: op_detail(op),
+            tools: tools.clone(),
+            skip: false,
+            seconds: Some(seconds),
+            lowest,
+        });
         listed.push(json!({"number": number, "name": op.name, "entry": op.entry, "tools": tools, "seconds": seconds}));
         operations.extend(planned.program.operations);
     }
@@ -1259,12 +1309,56 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     }
     let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
-    result["program_file"] = json!(program_file(job, s));
+    let file = program_file(job, s);
+    // The sheet: the tools in the order the program first uses them, the stock as it resolves now
+    // (a job without a model has none to show).
+    let mut used: Vec<&Tool> = Vec::new();
+    for o in sheet_operations.iter().filter(|o| !o.skip) {
+        for n in &o.tools {
+            if !used.iter().any(|t| t.number == *n)
+                && let Some(t) = job.tools.iter().find(|t| t.number == *n)
+            {
+                used.push(t);
+            }
+        }
+    }
+    let stock = match shape {
+        Some(shape) => Some(shape),
+        None => setup_stock(host, job, s).ok(),
+    };
+    let readback = result.get("readback").cloned();
+    let page = sheet::html(&Sheet {
+        job: &job.name,
+        setup: &setup.name,
+        program_file: &file,
+        control: post_label(&setup.post),
+        work_offset: setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n))),
+        orientation: setup.orientation,
+        zero,
+        zero_note: zero_note(&setup.zero),
+        stock_label: stock_label(&setup.stock),
+        stock,
+        coolant: setup.coolant,
+        tools: used,
+        cutting,
+        operations: sheet_operations,
+        travel,
+        seconds: result.get("seconds").and_then(Value::as_f64),
+        readback: readback.as_ref(),
+    });
+    result["program_file"] = json!(file);
     result["job"] = json!(job.name);
     result["setup"] = json!(setup.name);
     result["operations"] = Value::Array(listed);
+    // Taken out again before the reply: the page is written beside the program, not shown.
+    result[SHEET_HTML] = json!(page);
     Ok(result)
 }
+
+/// The key a posted job's setup sheet travels under from [`post_job`] to the file it is written to.
+pub(crate) const SHEET_HTML: &str = "sheet_html";
+/// Chord error for arcs when the sheet looks for the lowest point and the travel (mm).
+const SHEET_TOLERANCE: f64 = 0.05;
 
 /// A post's name as the controller spells it.
 fn post_label(post: &str) -> &str {

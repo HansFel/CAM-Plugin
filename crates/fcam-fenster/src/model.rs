@@ -283,7 +283,15 @@ impl Action {
             Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
             Action::Post { .. } => match result.get("file").and_then(Value::as_str) {
-                Some(file) => format!("Programm geschrieben: cam/{file}"),
+                Some(file) => {
+                    // FCam 0.29 on writes the setup sheet beside it.
+                    let sheet = match (result.get("sheet").and_then(Value::as_str), result.get("sheet_note").and_then(Value::as_str)) {
+                        (Some(sheet), _) => format!(", Einrichteblatt cam/{sheet}"),
+                        (None, Some(note)) => format!("; {note}"),
+                        (None, None) => String::new(),
+                    };
+                    format!("Programm geschrieben: cam/{file}{sheet}")
+                }
                 None => {
                     let note = result.get("file_note").and_then(Value::as_str).unwrap_or("nicht in den Ordner geschrieben");
                     format!("Programm erzeugt, aber {note}")
