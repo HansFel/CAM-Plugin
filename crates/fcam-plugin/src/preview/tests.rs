@@ -310,3 +310,125 @@ fn a_zero_on_the_stock_box_is_drawn_where_the_post_puts_it() {
     let max_y = pts.iter().map(|p| p[1]).fold(f64::NEG_INFINITY, f64::max);
     assert!((min_x + 8.0).abs() < 1e-9 && (max_y - 28.0).abs() < 1e-9, "{min_x} {max_y}");
 }
+
+/// The FCam window's toolpath data for job "Platte".
+fn paths(host: &mut Fake, setup: Option<&str>) -> Value {
+    let request = super::PathsRequest { job: "Platte".into(), setup: setup.map(str::to_owned) };
+    super::paths_data(host, &request)
+}
+
+/// Every point of every run, with whether the run is a rapid.
+fn run_points(op: &Value) -> Vec<([f64; 3], bool)> {
+    op["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| {
+            let rapid = r["rapid"].as_bool().unwrap();
+            r["points"].as_array().unwrap().iter().map(move |p| ([p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()], rapid))
+        })
+        .collect()
+}
+
+#[test]
+fn the_window_gets_each_operations_path_in_work_coordinates() {
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5), rect_op("Aus", true, 2.5)]));
+    let out = paths(&mut host, None);
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(out["job"], "Platte");
+    let ops = out["operations"].as_array().unwrap();
+    assert_eq!(ops.len(), 2, "every operation in order, the skipped one too");
+    assert_eq!(ops[1]["skip"], json!(true));
+    assert!(ops[1].get("runs").is_none());
+    assert_eq!(ops[0]["tools"], json!([{"number": 1, "diameter": 6.0}]));
+    // The same contour as above, now without the zero: the Ø6 path runs 3 mm outside the
+    // 40 × 30 rectangle at work x -3..43, y -3..33, in passes at Z -2.5 and -5.
+    let pts = run_points(&ops[0]);
+    let cut: Vec<[f64; 3]> = pts.iter().filter(|(_, rapid)| !rapid).map(|(p, _)| *p).collect();
+    let min = |a: usize| cut.iter().map(|p| p[a]).fold(f64::INFINITY, f64::min);
+    let max = |a: usize| cut.iter().map(|p| p[a]).fold(f64::NEG_INFINITY, f64::max);
+    assert_eq!([min(0), max(0), min(1), max(1)], [-3.0, 43.0, -3.0, 33.0]);
+    assert!(cut.iter().any(|p| p[2] == -2.5) && cut.iter().any(|p| p[2] == -5.0));
+    // The rapids are there too, and every run starts where the run before it ended.
+    assert!(pts.iter().any(|(_, rapid)| *rapid), "rapid runs");
+    let runs = ops[0]["runs"].as_array().unwrap();
+    for pair in runs.windows(2) {
+        assert_eq!(pair[0]["points"].as_array().unwrap().last(), pair[1]["points"].as_array().unwrap().first());
+    }
+    assert_eq!(out["points"].as_u64().unwrap() as usize + runs.len() - 1, pts.len(), "each joint point is shared by two runs");
+    // The view reads only: nothing is written to the design.
+    assert_eq!(host.storage.writes, 0);
+    assert!(host.calls.iter().all(|(c, _)| !c.starts_with("sketch.") && c != "timeline.delete"));
+}
+
+#[test]
+fn an_operation_that_does_not_plan_says_why_and_the_others_still_show() {
+    let broken = json!({"name": "Kaputt", "entry": "rect", "params": {"kind": "contour", "length": -40, "width": 30, "depth": 5, "tool_number": 1}});
+    let mut host = host_with(json!([broken, rect_op("Kontur", false, 5.0)]));
+    let out = paths(&mut host, None);
+    let ops = out["operations"].as_array().unwrap();
+    assert!(ops[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{}", ops[0]);
+    assert!(!ops[1]["runs"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_setup_or_job_that_is_not_there_is_said_in_the_data() {
+    let mut host = host_with(json!([rect_op("Kontur", false, 5.0)]));
+    let out = paths(&mut host, Some("gibt es nicht"));
+    assert!(out["error"].as_str().unwrap().contains("gibt es nicht"), "{out}");
+    let request = super::PathsRequest { job: "Fehlt".into(), setup: None };
+    assert!(super::paths_data(&mut host, &request)["error"].as_str().is_some());
+}
+
+#[test]
+fn past_the_point_budget_the_operations_say_so_instead_of_their_runs() {
+    // Passes of 0.005 mm down to 5 give 1000 levels of a loop with four corner arcs: well over
+    // the view's 25 000 points.
+    let mut host = host_with(json!([rect_op("Fein", false, 0.005), rect_op("Danach", false, 5.0)]));
+    let out = paths(&mut host, None);
+    let ops = out["operations"].as_array().unwrap();
+    assert!(ops[0]["error"].as_str().unwrap().contains("zu viele Punkte"), "{}", ops[0]);
+    assert!(ops[1]["error"].as_str().unwrap().contains("zu viele Punkte"), "the budget is spent: {}", ops[1]);
+    assert!(out["points"].as_u64().unwrap() as usize <= super::MAX_VIEW_POINTS);
+}
+
+#[test]
+fn the_stock_is_given_in_work_coordinates() {
+    use crate::stock::StockShape;
+    use crate::turn::Orientation;
+    // The model box 0..60 × 0..40 × 0..10 grown by 5 is -5..65 × -5..45 × -5..15; with the zero on
+    // its top corner (-5, -5, 15) the work box is 0..70 × 0..50 × -20..0.
+    let job = json!({"format": "fcam-job", "version": 4, "name": "Platte", "current": "Aufspannung 1",
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "setups": [{"name": "Aufspannung 1", "post": "linuxcnc", "coolant": false,
+            "zero": {"mode": "stock_box", "at": [0.0, 0.0, 0.0], "box": {"x": "min", "y": "min", "z": "max"}, "follows": true},
+            "stock": {"kind": "model_box", "margin": 5.0},
+            "operations": [rect_op("Kontur", false, 5.0)]}]});
+    let mut host = host_with(json!([])).with_document(json!({"jobs": {"Platte": job}}));
+    host.bodies = json!([{"name": "Body1", "bbox": {"min": [0.0, 0.0, 0.0], "max": [60.0, 40.0, 10.0]}}]);
+    let out = paths(&mut host, None);
+    assert_eq!(out["stock"], json!({"kind": "box", "min": [0.0, 0.0, -20.0], "max": [70.0, 50.0, 0.0]}), "{out}");
+    // From +X (setup X = model Y, Y = model Z, Z = model X), zero (50, 0, 20): the box 0..60 ×
+    // 0..40 × 0..10 is setup x 0..40, y -20..-10, z -50..10.
+    let shape = StockShape::Box { min: [0.0, 0.0, 0.0], max: [60.0, 40.0, 10.0] };
+    assert_eq!(
+        super::stock_view(&shape, [50.0, 0.0, 20.0], Orientation::PlusX),
+        json!({"kind": "box", "min": [0.0, -20.0, -50.0], "max": [40.0, -10.0, 10.0]})
+    );
+    // A tube along Z from above: its circle about the zero, its heights below it.
+    let tube = StockShape::Tube { center: [10.0, 10.0], outer: 15.0, inner: 5.0, z0: 0.0, z1: 30.0 };
+    assert_eq!(
+        super::stock_view(&tube, [10.0, 10.0, 30.0], Orientation::PlusZ),
+        json!({"kind": "round", "center": [0.0, 0.0], "radius": 15.0, "inner": 5.0, "z": [-30.0, 0.0]})
+    );
+}
+
+#[test]
+fn the_overview_adds_the_paths_only_when_asked() {
+    let mut host = host_with(json!([rect_op("Kontur", false, 5.0)]));
+    let plain: crate::job::OverviewInput = serde_json::from_value(json!({"data": true})).unwrap();
+    assert!(crate::job::overview(&mut host, plain).unwrap()["data"].get("paths").is_none());
+    let asked: crate::job::OverviewInput = serde_json::from_value(json!({"data": true, "paths": {"job": "Platte"}})).unwrap();
+    let out = crate::job::overview(&mut host, asked).unwrap();
+    assert_eq!(out["data"]["paths"]["operations"][0]["name"], "Kontur");
+}

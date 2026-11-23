@@ -3,25 +3,28 @@
 //! does: every click is an ordinary FCam call (`fcam.job`) or the app's own edit form
 //! (`ui.start` `plugin.edit`), so undo, the checks and the read-back stay exactly as in the app.
 //!
-//! `fcam-fenster [--port N]`: by default the most recently started SolidCraft.
+//! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG]`: by default the most recently started
+//! SolidCraft; `--bahnen` opens that setup's toolpath view at once.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
 mod control;
 mod model;
+mod view;
 mod worker;
 
 fn main() -> eframe::Result {
     let port = port_arg(std::env::args().skip(1));
+    let paths = paths_arg(std::env::args().skip(1));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("FCam-Fenster")
-            .with_inner_size([480.0, 720.0])
+            .with_inner_size([520.0, 820.0])
             .with_min_inner_size([320.0, 240.0]),
         ..Default::default()
     };
-    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port)))))
+    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths)))))
 }
 
 /// `--port N` or `--port=N` among the arguments.
@@ -37,9 +40,21 @@ fn port_arg(mut args: impl Iterator<Item = String>) -> Option<u16> {
     None
 }
 
+/// `--bahnen JOB/AUFSPANNUNG`: the setup whose toolpaths the window shows from the start.
+fn paths_arg(mut args: impl Iterator<Item = String>) -> Option<worker::PathsFor> {
+    while let Some(a) = args.next() {
+        let value = if a == "--bahnen" { args.next() } else { a.strip_prefix("--bahnen=").map(str::to_owned) };
+        if let Some(v) = value {
+            let (job, setup) = v.split_once('/')?;
+            return (!job.is_empty() && !setup.is_empty()).then(|| worker::PathsFor { job: job.to_owned(), setup: setup.to_owned() });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::port_arg;
+    use super::{paths_arg, port_arg};
 
     #[test]
     fn the_port_comes_from_the_arguments() {
@@ -48,5 +63,15 @@ mod tests {
         assert_eq!(port_arg(args(&["--port=27879"])), Some(27879));
         assert_eq!(port_arg(args(&[])), None);
         assert_eq!(port_arg(args(&["--port", "x"])), None);
+    }
+
+    #[test]
+    fn the_setup_to_show_comes_from_the_arguments() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>().into_iter();
+        let p = paths_arg(args(&["--port", "1", "--bahnen", "Platte/Aufspannung 1"])).unwrap();
+        assert_eq!((p.job.as_str(), p.setup.as_str()), ("Platte", "Aufspannung 1"));
+        assert!(paths_arg(args(&["--bahnen=Platte/Seite"])).is_some_and(|p| p.setup == "Seite"));
+        assert!(paths_arg(args(&["--bahnen", "Platte"])).is_none(), "a setup is needed");
+        assert!(paths_arg(args(&[])).is_none());
     }
 }

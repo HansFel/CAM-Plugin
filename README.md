@@ -41,7 +41,7 @@ Until then **FCam-Fenster** (`crates/fcam-fenster`, `cargo build --release -p fc
 keeps the tree open beside SolidCraft, in its own window. It talks to the running app over its
 control channel (`docs/control-protocol.md` in SolidCraft), as an agent's MCP bridge does: it finds
 the most recently started app through `control/current.port` and its launch token (`--port N`
-picks another), asks `overview` with `data: true` (FCam 0.26 on: the tree as data, with each
+picks another; `--bahnen JOB/AUFSPANNUNG` opens that setup's toolpath view at start), asks `overview` with `data: true` (FCam 0.26 on: the tree as data, with each
 operation's form fields and the design's revision through `design@0.1`), and follows
 `control.subscribe`, so the tree is reloaded after every change, wherever it was made. Its buttons
 are ordinary FCam calls: "Ändern" opens the operation's form in SolidCraft (`ui.start`
@@ -58,7 +58,18 @@ Werkzeug" and "Neue Maschine" open an empty form, and a library tool goes into a
 Job …". The library and the machine list are files in the `cam` folder and send no design event,
 so after such a click the window looks at them again every two seconds for three minutes, until a
 form applied in the app shows. A tool whose kind the form does not offer (T-slot cutter, plasma
-torch) and a lathe have no "Ändern". Changing a job's tool is one undo step in SolidCraft. The
+torch) and a lathe have no "Ändern". Changing a job's tool is one undo step in SolidCraft.
+"Bahnen zeigen" on a setup (FCam 0.28 on) opens the toolpath view below the tree: the setup's
+operations as FCam plans them for the program, in work coordinates with the setup's zero at 0,
+from above (X/Y), from the front (X/Z) or from the side (Y/Z), with the stock, the zero's axes,
+the rapids dashed, and on request each cut as wide as its cutter, which roughly shows what it takes
+away. The wheel zooms about the cursor, dragging moves the picture, a double click fits it again;
+each operation can be hidden in the legend, and pointing at it fades the others. The window asks
+`overview` with `paths: {job, setup}` for this, on every reload, so the view follows each change.
+The paths are planned again from the model, the same way the program is; they are not read back
+from a written program, which FCam checks when it writes one. Arcs come as points within 0.02 mm,
+to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
+An operation that does not plan says why in the legend, and the others still show. The
 app's channel must be on (Preferences ›
 Assistant › "Let AI agents connect", the default, or `--control PORT`).
 

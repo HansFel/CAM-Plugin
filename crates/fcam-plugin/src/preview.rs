@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
+use super::stock::StockShape;
 use super::turn::{Orientation, Turned};
 use super::{EntryError, Host, entry_keys, plan_entry, refuse};
 
@@ -217,6 +218,167 @@ fn chains_of(
 fn world(p: Vec3, zero: [f64; 3], turn: Orientation) -> [f64; 3] {
     let m = turn.to_model([p.x, p.y, p.z]);
     [m[0] + zero[0], m[1] + zero[1], m[2] + zero[2]]
+}
+
+/// Most points the FCam window's toolpath view gets for one setup. A point with two decimals is
+/// about 25 bytes of JSON, so the paths stay well under the 1 MiB a plugin's result may have.
+pub(crate) const MAX_VIEW_POINTS: usize = 25_000;
+/// Chord error for arcs in the window's view (mm): below a screen pixel at any useful zoom.
+const VIEW_TOLERANCE: f64 = 0.02;
+
+/// Which setup's toolpaths the overview adds as data (`paths`), for the FCam window.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PathsRequest {
+    pub(crate) job: String,
+    /// By default the job's current setup.
+    #[serde(default)]
+    pub(crate) setup: Option<String>,
+}
+
+/// The planned toolpaths of one setup, for the FCam window's view: in work coordinates (the
+/// setup's frame with its zero at 0, as the program is written), every operation in order with
+/// its runs of moves, each run at feed or rapid. It is data and never fails the overview: a job
+/// or setup that is not there says so in `error`, and an operation that does not plan says why
+/// in its own place, so the others still show. Over [`MAX_VIEW_POINTS`] the remaining operations
+/// say so instead of their runs.
+pub(crate) fn paths_data(host: &mut dyn Host, request: &PathsRequest) -> Value {
+    match paths_of(host, request) {
+        Ok(value) => value,
+        Err(e) => json!({"job": request.job, "setup": request.setup, "error": e.reason}),
+    }
+}
+
+fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryError> {
+    let job = job::load(host, &request.job)?;
+    let s = job.setup_index(request.setup.as_deref())?;
+    let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let zero = job::setup_zero(host, &job, s)?;
+    // The stock is drawn when it resolves; a job without a model has none to show.
+    let stock = job::setup_stock(host, &job, s).map(|shape| stock_view(&shape, zero, setup.orientation)).unwrap_or(Value::Null);
+    let mut left = MAX_VIEW_POINTS;
+    let mut operations = Vec::new();
+    for (i, op) in setup.operations.iter().enumerate() {
+        let number = i + 1;
+        let mut row = json!({"number": number, "name": op.name});
+        if op.skip {
+            row["skip"] = json!(true);
+            operations.push(row);
+            continue;
+        }
+        let mut params = op.params.clone();
+        let planned = job::fill(&job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
+            .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params));
+        match planned {
+            Err(e) => row["error"] = json!(e.reason),
+            Ok(planned) => {
+                let mut runs = Vec::new();
+                let mut tools = Vec::new();
+                let mut too_many = false;
+                for o in &planned.program.operations {
+                    tools.push(json!({"number": o.tool.number, "diameter": o.tool.diameter}));
+                    match o.path.checked_points(VIEW_TOLERANCE, left) {
+                        Ok(points) => {
+                            left = left.saturating_sub(points.len());
+                            runs.extend(runs_of(&points));
+                        }
+                        Err(_) => {
+                            too_many = true;
+                            left = 0;
+                            break;
+                        }
+                    }
+                }
+                row["tools"] = json!(tools);
+                if too_many {
+                    row["error"] = json!(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})"));
+                } else {
+                    row["runs"] = json!(runs);
+                }
+            }
+        }
+        operations.push(row);
+    }
+    Ok(json!({
+        "job": job.name,
+        "setup": setup.name,
+        "orientation": setup.orientation.label(),
+        "stock": stock,
+        "operations": operations,
+        "points": MAX_VIEW_POINTS - left,
+    }))
+}
+
+/// The points split into runs at feed and rapid; each run starts where its first move began (the
+/// point before it), so the runs join up when drawn.
+fn runs_of(points: &[(Vec3, bool)]) -> Vec<Value> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < points.len() {
+        let cutting = points[i].1;
+        let mut run: Vec<[f64; 3]> = Vec::new();
+        if let Some(before) = i.checked_sub(1).and_then(|b| points.get(b)) {
+            run.push(view_point(before.0));
+        }
+        while let Some(p) = points.get(i).filter(|p| p.1 == cutting) {
+            run.push(view_point(p.0));
+            i += 1;
+        }
+        if run.len() >= 2 {
+            runs.push(json!({"rapid": !cutting, "points": run}));
+        }
+    }
+    runs
+}
+
+/// A work point to 0.01 mm, which keeps the JSON short.
+fn view_point(p: Vec3) -> [f64; 3] {
+    [p.x, p.y, p.z].map(|v| (v * 100.0).round() / 100.0)
+}
+
+/// The stock in work coordinates: a box as its lowest and highest corner; a bar or a tube along
+/// the tool's axis as its circle and heights, otherwise (a setup on its side) as the box round it.
+fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Value {
+    let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
+    let boxed = |min: [f64; 3], max: [f64; 3]| {
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for corner in 0..8 {
+            let c = work([
+                if corner & 1 == 0 { min[0] } else { max[0] },
+                if corner & 2 == 0 { min[1] } else { max[1] },
+                if corner & 4 == 0 { min[2] } else { max[2] },
+            ]);
+            for a in 0..3 {
+                lo[a] = lo[a].min(c[a]);
+                hi[a] = hi[a].max(c[a]);
+            }
+        }
+        json!({"kind": "box", "min": lo.map(round2), "max": hi.map(round2)})
+    };
+    let along_z = matches!(turn, Orientation::PlusZ | Orientation::MinusZ);
+    match *shape {
+        StockShape::Box { min, max } => boxed(min, max),
+        StockShape::Round { center, radius, z0, z1 } | StockShape::Tube { center, outer: radius, z0, z1, .. } => {
+            let inner = if let StockShape::Tube { inner, .. } = *shape { inner } else { 0.0 };
+            if !along_z {
+                return boxed([center[0] - radius, center[1] - radius, z0], [center[0] + radius, center[1] + radius, z1]);
+            }
+            let c = work([center[0], center[1], z0]);
+            let top = work([center[0], center[1], z1]);
+            json!({
+                "kind": "round",
+                "center": [round2(c[0]), round2(c[1])],
+                "radius": round2(radius),
+                "inner": round2(inner),
+                "z": [round2(c[2].min(top[2])), round2(c[2].max(top[2]))],
+            })
+        }
+    }
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 #[cfg(test)]

@@ -1,8 +1,10 @@
 //! The window: connection line, the tree of jobs (setups, operations, tools), the tool library
-//! and the machines, and a status line for the last action.
+//! and the machines, a status line for the last action, and below the tree the toolpaths of the
+//! setup whose "Bahnen zeigen" was clicked.
 
 use crate::model::{Action, Job, MachineRow, Operation, Overview, Setup, ToolRow};
-use crate::worker::{self, Request, Update};
+use crate::view::{self, ViewState};
+use crate::worker::{self, PathsFor, Request, Update};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -19,14 +21,20 @@ pub struct FcamWindow {
     /// click removes it.
     confirm_remove: Option<String>,
     on_top: bool,
+    /// The setup whose toolpaths are shown below the tree.
+    paths_for: Option<PathsFor>,
+    view: ViewState,
 }
 
 impl FcamWindow {
-    pub fn new(ctx: &egui::Context, port: Option<u16>) -> FcamWindow {
+    pub fn new(ctx: &egui::Context, port: Option<u16>, paths: Option<PathsFor>) -> FcamWindow {
         let (requests, requests_rx) = channel();
         let (updates_tx, updates) = channel();
         let again = requests.clone();
         let ctx = ctx.clone();
+        if let Some(p) = &paths {
+            let _ = requests.send(Request::ShowPaths(Some(p.clone())));
+        }
         std::thread::spawn(move || worker::run(port, requests_rx, again, updates_tx, move || ctx.request_repaint()));
         FcamWindow {
             requests,
@@ -38,6 +46,8 @@ impl FcamWindow {
             busy: false,
             confirm_remove: None,
             on_top: false,
+            paths_for: paths,
+            view: ViewState::default(),
         }
     }
 
@@ -56,6 +66,7 @@ impl FcamWindow {
                 Update::Data(o) => self.overview = Some(*o),
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
+                Update::PathsOff => self.paths_for = None,
             }
         }
     }
@@ -63,6 +74,12 @@ impl FcamWindow {
     fn send(&mut self, action: Action) {
         self.confirm_remove = None;
         let _ = self.requests.send(Request::Act(action));
+    }
+
+    /// Shows the toolpaths of `paths` below the tree from now on, or none.
+    fn show_paths(&mut self, paths: Option<PathsFor>) {
+        self.paths_for = paths.clone();
+        let _ = self.requests.send(Request::ShowPaths(paths));
     }
 }
 
@@ -98,6 +115,21 @@ impl eframe::App for FcamWindow {
                 ui.weak("Ändern öffnet das FCam-Formular in SolidCraft; Änderungen am Job sind ein Schritt im Verlauf (Rückgängig).");
             }
         });
+        if self.paths_for.is_some() {
+            let paths = self.overview.as_ref().and_then(|o| o.paths.clone());
+            let mut close = false;
+            egui::Panel::bottom("bahnen").resizable(true).default_size(520.0).min_size(200.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Bahnen schließen").clicked() {
+                        close = true;
+                    }
+                });
+                view::show(ui, &mut self.view, paths.as_ref());
+            });
+            if close {
+                self.show_paths(None);
+            }
+        }
         egui::CentralPanel::default_margins().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 let Some(overview) = self.overview.clone() else {
@@ -244,6 +276,18 @@ impl FcamWindow {
                     .clicked()
                 {
                     self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
+                if self.paths_for.as_ref() == Some(&this) {
+                    if ui.button("Bahnen ausblenden").clicked() {
+                        self.show_paths(None);
+                    }
+                } else if ui
+                    .add_enabled(can_post, egui::Button::new("Bahnen zeigen"))
+                    .on_hover_text("die geplanten Werkzeugbahnen dieser Aufspannung unten im Fenster")
+                    .clicked()
+                {
+                    self.show_paths(Some(this));
                 }
             });
             if setup.operations.is_empty() {

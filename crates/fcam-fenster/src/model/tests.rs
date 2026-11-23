@@ -82,3 +82,33 @@ fn a_tool_or_machine_without_a_form_is_read_as_before() {
     assert_eq!((o.library.tools[0].form.clone(), o.library.tools[1].form.clone()), (None, Some(json!({"ziel": "library", "number": 8}))));
     assert_eq!(o.machines.machines[0].form, None, "FCam 0.26 gives none");
 }
+
+#[test]
+fn the_paths_of_fcam_028_are_read_with_the_tree() {
+    let result = json!({"data": {"format": "fcam-overview", "version": 1, "jobs": [],
+        "paths": {"job": "Platte", "setup": "Aufspannung 1", "orientation": "Werkzeug von +Z (oben)",
+            "stock": {"kind": "round", "center": [0.0, 0.0], "radius": 15.0, "inner": 5.0, "z": [-30.0, 0.0]},
+            "operations": [
+                {"number": 1, "name": "Kontur", "tools": [{"number": 1, "diameter": 6.0}],
+                 "runs": [{"rapid": true, "points": [[0.0, 0.0, 5.0], [-3.0, -3.0, 5.0]]}]},
+                {"number": 2, "name": "Aus", "skip": true},
+                {"number": 3, "name": "Kaputt", "error": "zu tief"}],
+            "points": 2}}});
+    let overview = parse(&result).unwrap();
+    let paths = overview.paths.unwrap();
+    assert_eq!(paths.stock, Some(Stock::Round { center: [0.0, 0.0], radius: 15.0, inner: 5.0, z: [-30.0, 0.0] }));
+    assert_eq!(paths.operations[0].runs[0].points[1], [-3.0, -3.0, 5.0]);
+    assert_eq!(paths.operations[0].tools[0].diameter, 6.0);
+    assert!(paths.operations[1].skip && paths.operations[1].runs.is_empty());
+    assert_eq!(paths.operations[2].error.as_deref(), Some("zu tief"));
+    // FCam 0.27 has no paths: the tree reads as before.
+    assert!(parse(&json!({"data": {"format": "fcam-overview", "version": 1}})).unwrap().paths.is_none());
+}
+
+#[test]
+fn the_overview_asks_for_the_paths_only_while_they_are_shown() {
+    use crate::worker::{PathsFor, overview_params};
+    assert_eq!(overview_params(None), json!({"data": true}));
+    let p = PathsFor { job: "Platte".into(), setup: "Aufspannung 2".into() };
+    assert_eq!(overview_params(Some(&p)), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2"}}));
+}

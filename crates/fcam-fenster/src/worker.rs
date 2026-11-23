@@ -4,7 +4,7 @@
 
 use crate::control::{Connection, Fcam, control_dir, find_port, read_token};
 use crate::model::{self, Action, Overview};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -15,8 +15,17 @@ const RETRY: Duration = Duration::from_secs(2);
 /// change them: a form applied in the app writes the file and sends no design event.
 const WATCH_FILES: Duration = Duration::from_secs(180);
 
+/// The setup whose toolpaths the window shows.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PathsFor {
+    pub job: String,
+    pub setup: String,
+}
+
 pub enum Request {
     Refresh,
+    /// Show this setup's toolpaths from now on (with every reload), or none.
+    ShowPaths(Option<PathsFor>),
     Act(Action),
     /// The event connection of generation `n` ended: the app closed or restarted.
     Lost(u64),
@@ -26,8 +35,13 @@ pub enum Update {
     Connected(u16),
     Disconnected(String),
     Data(Box<Overview>),
-    Message { ok: bool, text: String },
+    Message {
+        ok: bool,
+        text: String,
+    },
     Busy(bool),
+    /// The paths are not shown any more (the installed FCam has none).
+    PathsOff,
 }
 
 /// Runs until the window is closed (the request channel ends).
@@ -42,6 +56,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut last_problem = String::new();
     let mut shown: Option<Overview> = None;
     let mut watch_files_until: Option<Instant> = None;
+    let mut paths_for: Option<PathsFor> = None;
     loop {
         if fcam.is_none() {
             match connect(port) {
@@ -67,7 +82,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 // Quietly: a changed tree is shown, an unchanged one or an error is not.
                 if watch_files_until.is_some_and(|t| Instant::now() < t)
                     && let Some(f) = fcam.as_mut()
-                    && let Ok(overview) = f.run("overview", json!({"data": true}), None).and_then(|r| model::parse(&r))
+                    && let Ok(overview) = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r))
                     && shown.as_ref() != Some(&overview)
                 {
                     design = overview.design.clone();
@@ -85,6 +100,10 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
         for request in batch {
             match request {
                 Request::Refresh => refresh = true,
+                Request::ShowPaths(p) => {
+                    paths_for = p;
+                    refresh = true;
+                }
                 Request::Lost(g) if g == generation => {
                     fcam = None;
                     design = None;
@@ -115,7 +134,24 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             }
         }
         if refresh && let Some(f) = fcam.as_mut() {
-            match f.run("overview", json!({"data": true}), None).and_then(|r| model::parse(&r)) {
+            if paths_for.is_some() {
+                send(Update::Busy(true));
+            }
+            let mut loaded = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r));
+            if paths_for.is_some() {
+                send(Update::Busy(false));
+            }
+            // An FCam before 0.28 refuses the field: the tree still shows, without the paths.
+            if let Err(e) = &loaded
+                && paths_for.is_some()
+                && e.contains("paths")
+            {
+                paths_for = None;
+                send(Update::Message { ok: false, text: "Die Bahnen-Ansicht braucht FCam 0.28 oder neuer".to_owned() });
+                send(Update::PathsOff);
+                loaded = f.run("overview", overview_params(None), None).and_then(|r| model::parse(&r));
+            }
+            match loaded {
                 Ok(overview) => {
                     design = overview.design.clone();
                     shown = Some(overview.clone());
@@ -130,6 +166,14 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 }
             }
         }
+    }
+}
+
+/// The overview's fields: the tree as data, and the toolpaths of `paths` when the window shows them.
+pub fn overview_params(paths: Option<&PathsFor>) -> Value {
+    match paths {
+        Some(p) => json!({"data": true, "paths": {"job": p.job, "setup": p.setup}}),
+        None => json!({"data": true}),
     }
 }
 

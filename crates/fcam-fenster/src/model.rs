@@ -1,5 +1,6 @@
 //! The overview's data as FCam 0.26 gives it (`overview` with `data: true`, format
-//! `fcam-overview` version 1), and the FCam calls the window's buttons make.
+//! `fcam-overview` version 1; FCam 0.28 adds one setup's toolpaths with `paths`), and the FCam
+//! calls the window's buttons make.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +21,76 @@ pub struct Overview {
     pub library: ToolList,
     #[serde(default)]
     pub machines: MachineList,
+    /// The toolpaths of the setup the window asked for (FCam 0.28 on).
+    #[serde(default)]
+    pub paths: Option<Paths>,
+}
+
+/// One setup's planned toolpaths in work coordinates (mm, the setup's zero at 0), as FCam plans
+/// them for its program. They are not read back from a written program.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Paths {
+    pub job: String,
+    #[serde(default)]
+    pub setup: Option<String>,
+    /// Set when the job or the setup is not there; then nothing else is.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub orientation: String,
+    #[serde(default)]
+    pub stock: Option<Stock>,
+    #[serde(default)]
+    pub operations: Vec<PathOperation>,
+    /// How many points all runs have together.
+    #[serde(default)]
+    pub points: usize,
+}
+
+/// The stock in work coordinates.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Stock {
+    Box {
+        min: [f64; 3],
+        max: [f64; 3],
+    },
+    /// A bar or a tube along the tool's axis.
+    Round {
+        center: [f64; 2],
+        radius: f64,
+        #[serde(default)]
+        inner: f64,
+        z: [f64; 2],
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathOperation {
+    pub number: usize,
+    pub name: String,
+    #[serde(default)]
+    pub skip: bool,
+    /// Why the operation does not plan, or shows no path; then it has no runs.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<PathTool>,
+    #[serde(default)]
+    pub runs: Vec<Run>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathTool {
+    pub number: u32,
+    pub diameter: f64,
+}
+
+/// Moves one after the other, all at feed or all rapid.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Run {
+    pub rapid: bool,
+    pub points: Vec<[f64; 3]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

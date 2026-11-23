@@ -1379,12 +1379,15 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
 }
 
 /// `overview` ("Übersicht") takes no fields in its dialog; a program (the FCam window) asks for
-/// the tree as data too with `data: true`.
+/// the tree as data too with `data: true`, and with `paths` also for one setup's planned
+/// toolpaths (FCam 0.28 on).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OverviewInput {
     #[serde(default)]
     data: bool,
+    #[serde(default)]
+    paths: Option<crate::preview::PathsRequest>,
 }
 
 /// `overview` ("Übersicht"): every job of the open design as its tree (setups with their
@@ -1460,10 +1463,11 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
     if !input.data {
         return Ok(json!({"Übersicht": lines}));
     }
-    Ok(json!({
-        "Übersicht": lines,
-        "data": {"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines},
-    }))
+    let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines});
+    if let Some(request) = &input.paths {
+        data["paths"] = crate::preview::paths_data(host, request);
+    }
+    Ok(json!({"Übersicht": lines, "data": data}))
 }
 
 /// The name of the overview's data, for the FCam window, which checks it before reading on.
