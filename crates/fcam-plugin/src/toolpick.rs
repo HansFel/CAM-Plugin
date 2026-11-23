@@ -136,7 +136,7 @@ fn choose(
 fn plans(host: &mut dyn Host, job: &JobFile, s: usize, zero: [f64; 3], entry: &str, fields: &Map<String, Value>) -> Result<(), EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut filled = fields.clone();
-    job::fill(job, setup, zero, entry, &entry_keys(entry), &mut filled)?;
+    job::fill(host, job, setup, zero, entry, &entry_keys(entry), &mut filled)?;
     plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled).map(|_| ())
 }
 

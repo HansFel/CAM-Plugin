@@ -92,7 +92,7 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
     for (number, op) in &chosen {
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        job::fill(&job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
+        job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         for operation in &planned.program.operations {
             chains_of(&operation.path, zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
@@ -267,7 +267,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
             continue;
         }
         let mut params = op.params.clone();
-        let planned = job::fill(&job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
+        let planned = job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
             .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params));
         match planned {
             Err(e) => row["error"] = json!(e.reason),

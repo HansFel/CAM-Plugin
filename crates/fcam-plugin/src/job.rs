@@ -418,6 +418,7 @@ pub(crate) fn kind_name(kind: ToolKind) -> String {
 /// `keys`. The call itself may not give them: in a job they come from the setup and the tool.
 /// `zero` is the setup's zero in model coordinates as [`zero::current`] gives it now.
 pub(crate) fn fill(
+    host: &mut dyn Host,
     job: &JobFile,
     setup: &Setup,
     zero: [f64; 3],
@@ -454,11 +455,17 @@ pub(crate) fn fill(
         let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
         return Err(refuse("tool_number", format!("T{number} ist ein {}; hier passt {}", kind_name(tool.kind), wanted.join(" oder "))));
     }
+    // A tool without a speed of its own runs with its cutting data for the stock's material
+    // (the library's own, else the starting tables); only without either does the entry's
+    // fallback apply.
+    let material = &setup.stock.material;
+    let limit = if material.is_empty() || (tool.feed.is_some() && tool.spindle_rpm.is_some()) { None } else { crate::machines::spindle_limit(host) };
+    let (feed, rpm) = speeds_for(tool, material, limit);
     let values = [
         ("tool_diameter", Some(tool.diameter)),
         ("flute_length", Some(tool.flute_length)),
-        ("feed", tool.feed),
-        ("spindle_rpm", tool.spindle_rpm),
+        ("feed", feed),
+        ("spindle_rpm", rpm),
         ("tip_angle", tool.tip_angle),
         ("tip_diameter", tool.tip_diameter),
         ("corner_radius", tool.corner_radius),
@@ -480,6 +487,19 @@ pub(crate) fn fill(
         params.insert("pitch".into(), json!(pitch));
     }
     Ok(())
+}
+
+/// The feed (mm/min) and spindle speed (1/min) a job operation runs `tool` at: its own values
+/// first, then what its cutting data for `material` give with the spindle held to `max_rpm`
+/// (the feed follows the speed reached); `None` where neither gives one.
+pub(crate) fn speeds_for(tool: &Tool, material: &str, max_rpm: Option<f64>) -> (Option<f64>, Option<f64>) {
+    if (tool.feed.is_some() && tool.spindle_rpm.is_some()) || material.is_empty() {
+        return (tool.feed, tool.spindle_rpm);
+    }
+    match tool.cutting_for(material).and_then(|data| data.speeds(tool, max_rpm).ok()) {
+        Some(s) => (tool.feed.or(Some(s.feed)), tool.spindle_rpm.or(Some(s.spindle_rpm))),
+        None => (tool.feed, tool.spindle_rpm),
+    }
 }
 
 /// `setup` ("Aufspannung"): creates the job; changes a setup, or adds one, and makes it the
@@ -1252,7 +1272,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         }
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
-        fill(job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
+        fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
         let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {

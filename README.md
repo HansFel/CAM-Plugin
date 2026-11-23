@@ -156,6 +156,14 @@ paths. A tool whose stick-out is shorter than its deepest cut below the stock's 
 "Hinweise". The sheet comes from the same planning as the program. It does not show clamps,
 holders or collisions beyond FCam's own checks, and says so. `save: false` writes neither file.
 
+Speed and feed in a job (0.29.1 on): an operation runs its tool at the tool's own spindle speed and
+feed; where the tool has none, at what its cutting data for the setup's stock material give (the
+library's own data for that material, else the starting tables), the spindle held to the slowest
+top speed of the milling machines in `maschinen.fcam-machines.json` (a setup names no machine; the
+feed follows the speed reached; without a list there is no limit). Only a tool without either, or a setup without a material, falls back to
+the entry's default (F600, S12000 for milling). Up to 0.29.0 the material was not looked at, so a
+library tool with cutting data by material only ran at that default.
+
 `sketch` (contour or pocket), `sketch-slot` and the engraving of `sketch-edge` also have
 `depth_at` ("Tiefe bis"): one horizontal face, straight horizontal edge or sketch point picked on
 the model is the cut's bottom, instead of a typed depth. The job records it as `bottom_z` (the

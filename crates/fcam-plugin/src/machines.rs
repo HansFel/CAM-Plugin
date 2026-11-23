@@ -121,6 +121,14 @@ pub(crate) struct MachineInput {
 }
 
 /// The list; a missing file is an empty list, not an error.
+/// The fastest spindle speed every milling machine of the list reaches (1/min): the cap on speeds
+/// worked out from cutting data, since a setup names no machine. `None` without a list, without
+/// a milling machine, or when the list cannot be read.
+pub(crate) fn spindle_limit(host: &mut dyn Host) -> Option<f64> {
+    let list = load(host).ok()?;
+    list.machines.iter().filter(|m| m.machine.kind != MachineKind::Plasma).map(|m| m.machine.spindle_max).reduce(f64::min)
+}
+
 pub(crate) fn load(host: &mut dyn Host) -> Result<MachineList, EntryError> {
     let bytes = match host.read_file(CAM_GRANT, MACHINES_FILE) {
         Ok(bytes) => bytes,

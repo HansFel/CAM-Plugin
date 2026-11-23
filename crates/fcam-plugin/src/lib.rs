@@ -402,7 +402,7 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, change: Change, params: 
     // A tool the job lacks comes from the library; a hole entry without one chooses it.
     let picked = toolpick::tool_for(host, &mut job, s, zero, entry, &mut recorded)?;
     let mut fields = recorded.clone();
-    job::fill(&job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
+    job::fill(host, &job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();

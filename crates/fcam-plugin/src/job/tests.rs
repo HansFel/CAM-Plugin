@@ -870,6 +870,61 @@ fn the_stock_of_the_preceding_setup_needs_one() {
 }
 
 #[test]
+fn a_tool_without_speeds_runs_with_its_cutting_data_for_the_stock_material() {
+    let mut t = Tool::new(1, ToolKind::FlatEndmill, 6.0, 20.0);
+    t.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.03, ap: 0.5, ae: 0.4 });
+    // The library's own data: n = 200000 / (π · 6) = 10610.3, F = n · 2 flutes · 0.03 = 636.6.
+    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(637.0), Some(10610.0)));
+    // No own data for steel: the starting table (vc 100, fz 0.005 · D = 0.03) gives 5305 and 318.
+    assert_eq!(super::speeds_for(&t, "steel", None), (Some(318.0), Some(5305.0)));
+    // No material, or one without any data: nothing, the entry's fallback applies.
+    assert_eq!(super::speeds_for(&t, "", None), (None, None));
+    assert_eq!(super::speeds_for(&t, "titan", None), (None, None));
+    // Held to the machine: Ø2 with vc 200 would turn 31831; at 24000 the feed follows, 24000 · 2 · 0.02 = 960.
+    let mut small = Tool::new(9, ToolKind::FlatEndmill, 2.0, 8.0);
+    small.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.02, ap: 0.5, ae: 0.4 });
+    assert_eq!(super::speeds_for(&small, "aluminium", None), (Some(1273.0), Some(31831.0)));
+    assert_eq!(super::speeds_for(&small, "aluminium", Some(24000.0)), (Some(960.0), Some(24000.0)));
+    // The tool's own values win; a missing one is filled.
+    t.feed = Some(500.0);
+    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(500.0), Some(10610.0)));
+    t.spindle_rpm = Some(8000.0);
+    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(500.0), Some(8000.0)));
+
+    // In a job: a library tool with only aluminium data, the stock aluminium.
+    let mut folder = platte();
+    let library = json!({"format": "fcam-tools", "version": 1, "tools": [{"number": 7, "kind": "flat_endmill", "diameter": 6.0,
+        "flute_length": 20.0, "cutting": {"aluminium": {"vc": 200.0, "fz": 0.03, "ap": 0.5, "ae": 0.4}}}]});
+    folder.files.insert(("cam".into(), "werkzeuge.fcam-tools.json".into()), serde_json::to_vec_pretty(&library).unwrap());
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 7, "take": true})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 7}))).unwrap();
+    let gcode = |folder: &mut Folder| {
+        let posted = run(folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+        posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>().join(
+            "
+",
+        )
+    };
+    let without = gcode(&mut folder);
+    assert!(
+        without.contains("S12000") && without.contains("F600"),
+        "no material yet: the fallback
+{without}"
+    );
+    run(&mut folder, "setup", json!({"job": "Platte", "stock_material": "aluminium"})).unwrap();
+    let with_material = gcode(&mut folder);
+    assert!(with_material.contains("S10610") && with_material.contains("F637"), "{with_material}");
+    assert!(!with_material.contains("S12000"), "{with_material}");
+    // A machine list whose spindle reaches 9000 at most: S9000, F = 9000 · 2 · 0.03 = 540.
+    let machines = json!({"format": "fcam-machines", "version": 1, "machines": [{"machine": {"name": "Klein", "x": [0.0, 300.0],
+        "y": [0.0, 200.0], "z": [-100.0, 0.0], "spindle_min": 1000.0, "spindle_max": 9000.0, "max_feed": 7000.0, "spindle_power": 1.0,
+        "post": "linuxcnc"}}]});
+    folder.files.insert(("cam".into(), "maschinen.fcam-machines.json".into()), serde_json::to_vec_pretty(&machines).unwrap());
+    let held = gcode(&mut folder);
+    assert!(held.contains("S9000") && held.contains("F540"), "{held}");
+}
+
+#[test]
 fn a_tool_is_kept_in_the_library_and_taken_into_a_job() {
     let mut folder = platte();
     let t5 = json!({"ziel": "library", "number": 5, "kind": "flat_endmill", "diameter": 10, "flute_length": 25, "feed": 900, "spindle_rpm": 9000});
