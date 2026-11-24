@@ -1,6 +1,6 @@
 //! The program panel's data, from replies as FCam gives them.
 
-use super::{Program, duration, mm};
+use super::{Program, duration, matching_lines, mm};
 use serde_json::json;
 
 #[test]
@@ -36,4 +36,14 @@ fn numbers_read_in_german() {
     assert_eq!(duration(146.4), "2 min 26 s");
     assert_eq!(duration(45.0), "45 s");
     assert_eq!(duration(120.0), "2 min");
+}
+
+#[test]
+fn the_program_search_is_case_insensitive_and_keeps_original_line_numbers() {
+    let p =
+        Program::from_reply("Platte", "Aufspannung 1", &json!({"gcode": ["G21 G90", "T1 M6", "G83 Z-5 R2", "T2 M6", "g83 Z-8 R2", "M30"]})).unwrap();
+    assert_eq!(matching_lines(&p, " g83 "), vec![(2, "G83 Z-5 R2"), (4, "g83 Z-8 R2")]);
+    assert_eq!(matching_lines(&p, "T2"), vec![(3, "T2 M6")]);
+    assert_eq!(matching_lines(&p, "").len(), 6);
+    assert!(matching_lines(&p, "G99").is_empty());
 }

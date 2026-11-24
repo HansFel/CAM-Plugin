@@ -1,5 +1,28 @@
 use super::*;
 
+#[test]
+fn guided_forms_never_reuse_a_job_or_setup_name() {
+    let mut data = sample();
+    data["data"]["jobs"][0]["setups"][0]["form"] = json!({"post": "fanuc", "work_offset": 2});
+    let mut overview = parse(&data).unwrap();
+    let form = overview.jobs[0].setups[0].form.clone();
+    assert_eq!((form["post"].as_str(), form["work_offset"].as_u64()), (Some("fanuc"), Some(2)));
+
+    // The first new job is `job`; an existing one is never replaced by a guided default.
+    assert_eq!(new_job_form(&overview), json!({"job": "job", "new": true}));
+    overview.jobs.push(Job { name: "job".into(), ..Job::default() });
+    assert_eq!(new_job_form(&overview), json!({"job": "job-2", "new": true}));
+
+    let job = &overview.jobs[0];
+    let setup = new_setup_form(job);
+    assert_eq!((setup["name"].as_str(), setup["post"].as_str()), (Some("Aufspannung 2"), Some("fanuc")));
+    assert_eq!(new_operation_form(job), json!({"job": "Platte", "add": true}));
+
+    let mut with_second = job.clone();
+    with_second.setups.push(Setup { name: "Aufspannung 2".into(), ..Setup::default() });
+    assert_eq!(new_setup_form(&with_second)["name"], "Aufspannung 3");
+}
+
 fn sample() -> Value {
     json!({"Übersicht": ["…"], "data": {
         "format": "fcam-overview", "version": 1,

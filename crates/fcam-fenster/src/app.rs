@@ -2,7 +2,7 @@
 //! and the machines, a status line for the last action, and below the tree the toolpaths of the
 //! setup whose "Bahnen zeigen" was clicked.
 
-use crate::model::{Action, Job, MachineRow, Operation, Overview, Setup, ToolRow};
+use crate::model::{Action, Job, MachineRow, Operation, Overview, Setup, ToolRow, new_job_form, new_operation_form, new_setup_form};
 use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
 use crate::worker::{self, PathsFor, Request, Update};
@@ -27,6 +27,8 @@ pub struct FcamWindow {
     view: ViewState,
     /// The program shown below the tree, made with "Programm anzeigen" or written.
     program: Option<Program>,
+    /// Case-insensitive search in the shown program; original line numbers stay visible.
+    program_query: String,
 }
 
 impl FcamWindow {
@@ -56,6 +58,7 @@ impl FcamWindow {
             paths_for: paths,
             view: ViewState::default(),
             program: None,
+            program_query: String::new(),
         }
     }
 
@@ -75,7 +78,10 @@ impl FcamWindow {
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
                 Update::PathsOff => self.paths_for = None,
-                Update::Program(p) => self.program = Some(*p),
+                Update::Program(p) => {
+                    self.program = Some(*p);
+                    self.program_query.clear();
+                }
             }
         }
     }
@@ -104,6 +110,14 @@ impl eframe::App for FcamWindow {
                 if ui.add_enabled(self.connected, egui::Button::new("Neu laden")).clicked() {
                     let _ = self.requests.send(Request::Refresh);
                 }
+                if let Some(form) = self.overview.as_ref().map(new_job_form)
+                    && ui
+                        .add_enabled(self.connected && !self.busy, egui::Button::new("Neuer Job"))
+                        .on_hover_text("legt eine Konstruktion mit einer neuen, noch freien Jobbezeichnung in SolidCraft an")
+                        .clicked()
+                {
+                    self.send(Action::Edit { entry: "setup".into(), form });
+                }
                 if ui.checkbox(&mut self.on_top, "Immer im Vordergrund").changed() {
                     let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
@@ -127,7 +141,7 @@ impl eframe::App for FcamWindow {
         if let Some(shown) = self.program.clone() {
             let mut click = None;
             egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
-                click = program::show(ui, &shown, self.busy);
+                click = program::show(ui, &shown, self.busy, &mut self.program_query);
             });
             let (job, setup) = (shown.job.clone(), shown.setup.clone());
             match click {
@@ -138,7 +152,10 @@ impl eframe::App for FcamWindow {
                     Ok(None) => {}
                     Err(e) => self.message = Some((false, e)),
                 },
-                Some(Click::Close) => self.program = None,
+                Some(Click::Close) => {
+                    self.program = None;
+                    self.program_query.clear();
+                }
                 None => {}
             }
         }
@@ -172,7 +189,10 @@ impl eframe::App for FcamWindow {
 impl FcamWindow {
     fn tree(&mut self, ui: &mut egui::Ui, overview: &Overview) {
         if overview.jobs.is_empty() {
-            ui.weak("Diese Konstruktion hat noch keinen FCam-Job: in SolidCraft mit „Aufspannung“ und „Neuer Job“ anlegen.");
+            ui.weak("Diese Konstruktion hat noch keinen FCam-Job. Mit einem Klick beginnen; Nullpunkt und Rohteil folgen im SolidCraft-Formular.");
+            if ui.button("Ersten Job anlegen").clicked() {
+                self.send(Action::Edit { entry: "setup".into(), form: new_job_form(overview) });
+            }
         }
         for job in &overview.jobs {
             self.job(ui, job);
@@ -274,6 +294,9 @@ impl FcamWindow {
                 for setup in &job.setups {
                     self.setup(ui, job, setup);
                 }
+                if ui.small_button("Neue Aufspannung").on_hover_text("mit freiem Namen und der Steuerung der aktuellen Aufspannung").clicked() {
+                    self.send(Action::Edit { entry: "setup".into(), form: new_setup_form(job) });
+                }
                 egui::CollapsingHeader::new(format!("Werkzeuge des Jobs ({})", job.tools.len())).id_salt(("werkzeuge", &job.name)).show(ui, |ui| {
                     if ui.small_button("Neues Werkzeug").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, für diesen Job").clicked() {
                         self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
@@ -292,9 +315,20 @@ impl FcamWindow {
             for line in &setup.about {
                 ui.weak(line);
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                if setup.form.is_object()
+                    && ui
+                        .button("Aufspannung ändern")
+                        .on_hover_text("vollständig vorbefüllt in SolidCraft; Steuerung und Nullpunktspeicher bleiben erhalten")
+                        .clicked()
+                {
+                    self.send(Action::Edit { entry: "setup".into(), form: setup.form.clone() });
+                }
                 if !setup.current && ui.button("Aktuell machen").on_hover_text("neue Bearbeitungen kommen in diese Aufspannung").clicked() {
                     self.send(Action::Current { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                if setup.current {
+                    self.new_operation_menu(ui, job);
                 }
                 let can_post = setup.operations.iter().any(|o| !o.skip);
                 if ui
@@ -334,6 +368,30 @@ impl FcamWindow {
         });
     }
 
+    /// The operation entries as one guided menu. New operations go only to the setup marked current.
+    fn new_operation_menu(&mut self, ui: &mut egui::Ui, job: &Job) {
+        const ENTRIES: &[(&str, &str)] = &[
+            ("sketch", "Kontur / Tasche aus Skizze oder Modell"),
+            ("rect", "Rechteck: Kontur oder Tasche"),
+            ("model-face", "Planfräsen"),
+            ("model-holes", "Bohrungen aus dem Modell"),
+            ("hole-pattern", "Bohrbild aus Punkten"),
+            ("model-bore", "Helix, Gewinde oder Gewindeschneiden"),
+            ("sketch-slot", "Nut aus Skizzenkurven"),
+            ("sketch-edge", "Fase oder Gravur"),
+        ];
+        ui.menu_button("Neue Bearbeitung", |ui| {
+            for (entry, label) in ENTRIES {
+                if ui.button(*label).clicked() {
+                    self.send(Action::Edit { entry: (*entry).into(), form: new_operation_form(job) });
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("öffnet die gewählte Bearbeitung in SolidCraft; sie wird zur aktuellen Aufspannung hinzugefügt");
+    }
+
     fn operation(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation, count: usize) {
         let (j, s, n) = (job.name.clone(), setup.name.clone(), op.number);
         ui.horizontal_wrapped(|ui| {
@@ -348,7 +406,13 @@ impl FcamWindow {
         }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
-            if ui.small_button("Ändern").on_hover_text("öffnet das Formular in SolidCraft").clicked() {
+            if ui.small_button("Ändern").on_hover_text("öffnet die Bearbeitung in SolidCraft und macht ihre Aufspannung zuerst aktuell").clicked() {
+                // Only the app opens forms (`job kind edit` over the channel is refused as
+                // interactive), so the window selects the owning setup and then opens the form;
+                // FCam refuses the apply if the current setup changed meanwhile.
+                if !setup.current {
+                    self.send(Action::Current { job: j.clone(), setup: s.clone() });
+                }
                 self.send(Action::Edit { entry: op.entry.clone(), form: op.form.clone() });
             }
             let (label, hint) =

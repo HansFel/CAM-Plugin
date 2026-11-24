@@ -84,3 +84,19 @@ fn the_tool_hint_names_a_corner_radius() {
     let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 3}));
     assert_eq!(reply["tool_number"]["hint"], "im Job: T3 bull_nose Ø10 R1,5 · Schneide 20");
 }
+
+#[test]
+fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job":"Platte","new":true,"post":"fanuc","work_offset":2}"#).unwrap();
+    // The dialog initially sends its manifest defaults. The hook replaces them for an existing
+    // setup; SolidCraft then protects a deliberate user edit from later hook replies.
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "post": "linuxcnc", "work_offset": 0}));
+    assert_eq!(reply["post"]["default"], "fanuc");
+    assert_eq!(reply["work_offset"]["default"], 2);
+    assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "new": true})), json!({}));
+    assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu"})), json!({}));
+    let writes = host.0.writes;
+    hook(&mut host, "setup", json!({"job": "Platte"}));
+    assert_eq!(host.0.writes, writes, "the dialog hook only reads");
+}

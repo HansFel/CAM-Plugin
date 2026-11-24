@@ -112,6 +112,9 @@ pub struct Setup {
     pub current: bool,
     #[serde(default)]
     pub about: Vec<String>,
+    /// The fully prefilled `setup` form for editing this setup without resetting its fields.
+    #[serde(default)]
+    pub form: Value,
     #[serde(default)]
     pub operations: Vec<Operation>,
 }
@@ -181,6 +184,42 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
         return Err(format!("Baumdaten von einem neueren FCam (Version {}): FCam-Fenster erneuern", overview.version));
     }
     Ok(overview)
+}
+
+/// A new-job form with a name no job in this design uses, so `new` cannot replace one by default.
+pub fn new_job_form(overview: &Overview) -> Value {
+    let mut name = "job".to_owned();
+    let mut n = 2u32;
+    while overview.jobs.iter().any(|j| j.name == name) {
+        name = format!("job-{n}");
+        n = n.saturating_add(1);
+    }
+    json!({"job": name, "new": true})
+}
+
+/// A new setup in `job`, with the first free `Aufspannung N` name and the current setup's post.
+pub fn new_setup_form(job: &Job) -> Value {
+    let mut n = 1usize;
+    let name = loop {
+        let candidate = format!("Aufspannung {n}");
+        if !job.setups.iter().any(|s| s.name == candidate) {
+            break candidate;
+        }
+        n = n.saturating_add(1);
+    };
+    let mut form = json!({"job": job.name, "name": name});
+    let current = job.setups.iter().find(|s| s.current).or_else(|| job.setups.first());
+    if let Some(current) = current
+        && let Some(post) = current.form.get("post").cloned()
+    {
+        form["post"] = post;
+    }
+    form
+}
+
+/// A new operation's form for the job's current setup; the caller chooses the plugin entry.
+pub fn new_operation_form(job: &Job) -> Value {
+    json!({"job": job.name, "add": true})
 }
 
 /// What a click asks FCam to do.

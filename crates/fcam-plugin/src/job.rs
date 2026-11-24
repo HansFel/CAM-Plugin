@@ -426,6 +426,25 @@ pub(crate) fn fill(
     keys: &[&str],
     params: &mut Map<String, Value>,
 ) -> Result<(), EntryError> {
+    // An edit form carries its owning setup. The dispatcher selects the current setup, so this
+    // check must happen before planning: a setup change while the form was open must not replace
+    // the same operation number elsewhere. Only the planning copy loses this envelope field.
+    match params.remove("setup") {
+        None | Some(Value::Null) => {}
+        Some(value) => {
+            let owner = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| refuse("setup", "muss den Namen der ursprünglichen Aufspannung enthalten"))?;
+            if owner != setup.name {
+                return Err(refuse(
+                    crate::REPLACE,
+                    format!("das Formular gehört zu Aufspannung `{owner}`, aktuell ist aber `{}`; öffne die Bearbeitung dort erneut", setup.name),
+                ));
+            }
+        }
+    }
     if let Some(key) = SETUP_FIELDS.iter().chain(TOOL_FIELDS).find(|k| params.contains_key(**k)) {
         let from = if SETUP_FIELDS.contains(key) { "der Aufspannung" } else { "dem Werkzeug" };
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
@@ -460,7 +479,7 @@ pub(crate) fn fill(
     // fallback apply.
     let material = &setup.stock.material;
     let limit = if material.is_empty() || (tool.feed.is_some() && tool.spindle_rpm.is_some()) { None } else { crate::machines::spindle_limit(host) };
-    let (feed, rpm) = speeds_for(tool, material, limit);
+    let (feed, rpm) = speeds_for(tool, material, limit)?;
     let values = [
         ("tool_diameter", Some(tool.diameter)),
         ("flute_length", Some(tool.flute_length)),
@@ -492,13 +511,33 @@ pub(crate) fn fill(
 /// The feed (mm/min) and spindle speed (1/min) a job operation runs `tool` at: its own values
 /// first, then what its cutting data for `material` give with the spindle held to `max_rpm`
 /// (the feed follows the speed reached); `None` where neither gives one.
-pub(crate) fn speeds_for(tool: &Tool, material: &str, max_rpm: Option<f64>) -> (Option<f64>, Option<f64>) {
+pub(crate) fn speeds_for(tool: &Tool, material: &str, max_rpm: Option<f64>) -> Result<(Option<f64>, Option<f64>), EntryError> {
     if (tool.feed.is_some() && tool.spindle_rpm.is_some()) || material.is_empty() {
-        return (tool.feed, tool.spindle_rpm);
+        return Ok((tool.feed, tool.spindle_rpm));
     }
-    match tool.cutting_for(material).and_then(|data| data.speeds(tool, max_rpm).ok()) {
-        Some(s) => (tool.feed.or(Some(s.feed)), tool.spindle_rpm.or(Some(s.spindle_rpm))),
-        None => (tool.feed, tool.spindle_rpm),
+    match tool.cutting_for(material) {
+        Some(data) => {
+            if let (None, Some(rpm)) = (tool.feed, tool.spindle_rpm) {
+                data.validate().map_err(|e| refuse("feed", format!("die Schnittdaten für `{material}` sind ungültig: {e}")))?;
+                tool.validate().map_err(|e| refuse("spindle_rpm", format!("das Werkzeug ist ungültig: {e}")))?;
+                // This must not depend on whether the unused vc-derived rpm is representable.
+                // The feed per turn follows the explicitly chosen rpm, mirroring CuttingData.
+                let feed = match tool.kind {
+                    ToolKind::Tap => rpm * tool.pitch.unwrap_or(data.fz),
+                    kind if kind.cuts_down() => rpm * data.fz,
+                    _ => rpm * f64::from(tool.flutes) * data.fz,
+                };
+                if !feed.is_finite() || !(0.0..=1.0e6).contains(&feed) {
+                    return Err(refuse("feed", format!("aus der Drehzahl {rpm} und dem Werkzeug folgt ein unzulässiger Vorschub")));
+                }
+                return Ok((Some(feed.round().max(1.0)), Some(rpm)));
+            }
+            match data.speeds(tool, max_rpm) {
+                Ok(s) => Ok((tool.feed.or(Some(s.feed)), tool.spindle_rpm.or(Some(s.spindle_rpm)))),
+                Err(_) => Ok((tool.feed, tool.spindle_rpm)),
+            }
+        }
+        None => Ok((tool.feed, tool.spindle_rpm)),
     }
 }
 
@@ -549,9 +588,10 @@ pub(crate) struct SetupInput {
     stock_height: Option<f64>,
     stock_body: Option<String>,
     stock_material: Option<String>,
-    #[serde(default = "crate::linuxcnc")]
-    post: String,
-    /// 1 to 6 for G54 to G59; 0 or none: the post's default.
+    /// New setups default to LinuxCNC; an existing setup keeps its post when this is omitted.
+    #[serde(default)]
+    post: Option<String>,
+    /// 1 to 6 for G54 to G59; 0 removes the offset. Omitted: keep an existing setup's value.
     work_offset: Option<u8>,
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
@@ -620,7 +660,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         let setup = Setup {
             name: name.clone(),
             zero: ZeroSetup::default(),
-            post: input.post.clone(),
+            post: input.post.clone().unwrap_or_else(crate::linuxcnc),
             work_offset: input.work_offset.filter(|n| *n != 0),
             coolant: input.coolant.unwrap_or(false),
             orientation: input.orientation.unwrap_or_default(),
@@ -678,16 +718,13 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
             None => Vec::new(),
         };
-        let setup = Setup {
-            name: name.clone(),
-            zero: was_zero.unwrap_or_default(),
-            post: input.post.clone(),
-            work_offset: input.work_offset.filter(|n| *n != 0),
-            coolant,
-            orientation,
-            stock,
-            operations,
+        let post = input.post.clone().or_else(|| found.and_then(|i| job.setups.get(i).map(|s| s.post.clone()))).unwrap_or_else(crate::linuxcnc);
+        let work_offset = match input.work_offset {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => found.and_then(|i| job.setups.get(i).and_then(|s| s.work_offset)),
         };
+        let setup = Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, work_offset, coolant, orientation, stock, operations };
         let i = match found {
             Some(i) => {
                 job.setups[i] = setup;
@@ -1118,7 +1155,7 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
         JobKind::Edit => {
             let i = index(input.number, "number")?;
             let op = &job.setups[s].operations[i];
-            host.open_form(&op.entry, form_params(&job.name, i + 1, op)).map_err(|e| {
+            host.open_form(&op.entry, form_params(&job.name, &setup_name, i + 1, op)).map_err(|e| {
                 refuse(
                     "kind",
                     format!(
@@ -1163,8 +1200,8 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
 
 /// What operation `number`'s form opens with: its fields, its picks in place of the fields filled
 /// from them (so the app checks the picks against the model as it is now, and a new pick is not
-/// outvoted by an old field), the job, and `replace`, so Apply changes it in place.
-pub(crate) fn form_params(job: &str, number: usize, op: &OperationRecord) -> Value {
+/// outvoted by an old field), its job and owning setup, and `replace`, so Apply changes it in place.
+pub(crate) fn form_params(job: &str, setup: &str, number: usize, op: &OperationRecord) -> Value {
     let mut params = op.params.clone();
     if let Some(picked) = &op.picked {
         for key in &picked.filled {
@@ -1175,6 +1212,7 @@ pub(crate) fn form_params(job: &str, number: usize, op: &OperationRecord) -> Val
         }
     }
     params.insert("job".into(), json!(job));
+    params.insert("setup".into(), json!(setup));
     params.insert("add".into(), json!(true));
     params.insert(crate::REPLACE.into(), json!(number));
     Value::Object(params)
@@ -1600,9 +1638,52 @@ fn tool_data(t: &Tool, job: Option<&str>) -> Value {
     json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t), "form": tool_form(t, job)})
 }
 
-/// A job as the overview's data: each setup with its operations, each operation with the entry
-/// and the fields its form opens with (`ui.start` `plugin.edit` changes it in place), then the
-/// tools.
+/// A setup as a fully prefilled `setup` form. Unlike the manifest defaults, these values are the
+/// existing job's state, so applying an unrelated edit cannot reset its control or work offset.
+fn setup_form(job: &str, setup: &Setup) -> Value {
+    let mut form = Map::new();
+    form.insert("job".into(), json!(job));
+    form.insert("name".into(), json!(setup.name.clone()));
+    form.insert("zero".into(), json!(setup.zero.mode));
+    if matches!(setup.zero.mode, ZeroMode::Point | ZeroMode::Axes) {
+        form.insert("zero_x".into(), json!(setup.zero.at[0]));
+        form.insert("zero_y".into(), json!(setup.zero.at[1]));
+        form.insert("zero_z".into(), json!(setup.zero.at[2]));
+    }
+    if is_box(setup.zero.mode) {
+        form.insert("box_x".into(), json!(setup.zero.corner.x));
+        form.insert("box_y".into(), json!(setup.zero.corner.y));
+        form.insert("box_z".into(), json!(setup.zero.corner.z));
+    }
+    form.insert("follows".into(), json!(setup.zero.follows));
+    form.insert("post".into(), json!(setup.post.clone()));
+    form.insert("work_offset".into(), json!(setup.work_offset.unwrap_or(0)));
+    form.insert("coolant".into(), json!(setup.coolant));
+    form.insert("orientation".into(), json!(setup.orientation));
+    let stock = &setup.stock;
+    form.insert("stock_kind".into(), json!(stock.kind));
+    form.insert("stock_margin".into(), json!(stock.margin));
+    form.insert("stock_min_x".into(), json!(stock.min[0]));
+    form.insert("stock_min_y".into(), json!(stock.min[1]));
+    form.insert("stock_min_z".into(), json!(stock.min[2]));
+    form.insert("stock_max_x".into(), json!(stock.max[0]));
+    form.insert("stock_max_y".into(), json!(stock.max[1]));
+    form.insert("stock_max_z".into(), json!(stock.max[2]));
+    form.insert("stock_center_x".into(), json!(stock.center[0]));
+    form.insert("stock_center_y".into(), json!(stock.center[1]));
+    form.insert("stock_diameter".into(), json!(stock.diameter));
+    form.insert("stock_inner_diameter".into(), json!(stock.inner_diameter));
+    form.insert("stock_base".into(), json!(stock.base));
+    form.insert("stock_height".into(), json!(stock.height));
+    form.insert("stock_body".into(), json!(stock.body.clone()));
+    form.insert("stock_material".into(), json!(stock.material.clone()));
+    // An empty field is left out ("leer: wie bisher"): the app's form takes no null for a number.
+    form.retain(|_, v| !v.is_null());
+    Value::Object(form)
+}
+
+/// A job as the overview's data: each setup with its fully prefilled form and operations, each
+/// operation with the entry and fields its form opens with (`ui.start` `plugin.edit`), then tools.
 fn job_data_of(job: &JobFile) -> Value {
     let setups: Vec<Value> = job
         .setups
@@ -1630,11 +1711,11 @@ fn job_data_of(job: &JobFile) -> Value {
                         "tool": op_tool(op),
                         "skip": op.skip,
                         "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
-                        "form": form_params(&job.name, n + 1, op),
+                        "form": form_params(&job.name, &setup.name, n + 1, op),
                     })
                 })
                 .collect();
-            json!({"name": setup.name, "current": setup.name == job.current, "about": about, "operations": operations})
+            json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup), "operations": operations})
         })
         .collect();
     json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Some(&job.name))).collect::<Vec<_>>()})

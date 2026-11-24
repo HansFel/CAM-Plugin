@@ -66,6 +66,9 @@ Job …". The library and the machine list are files in the `cam` folder and sen
 so after such a click the window looks at them again every two seconds for three minutes, until a
 form applied in the app shows. A tool whose kind the form does not offer (T-slot cutter, plasma
 torch) and a lathe have no "Ändern". Changing a job's tool is one undo step in SolidCraft.
+The window also starts a new job with an unused name, adds a setup with an unused name and opens
+any operation family into the current setup. "Aufspannung ändern" opens that setup's complete form,
+with its actual control, work offset, zero, orientation and stock, not the manifest's defaults.
 "Bahnen zeigen" on a setup (FCam 0.28 on) opens the toolpath view below the tree: the setup's
 operations as FCam plans them for the program, in work coordinates with the setup's zero at 0,
 from above (X/Y), from the front (X/Z) or from the side (Y/Z), with the stock, the zero's axes,
@@ -85,7 +88,8 @@ again from the job as it is now (the shown program does not follow later changes
 "In cam-Ordner schreiben" writes it through FCam with its setup sheet, "Speichern unter …" saves
 exactly the shown text anywhere through the system's file dialog (no setup sheet, and FCam does
 not know about it), and "Kopieren" puts it on the clipboard. `--programm JOB/AUFSPANNUNG` shows
-a setup's program at start. The
+a setup's program at start. A case-insensitive search filters the shown lines and keeps their
+original line numbers. The
 app's channel must be on (Preferences ›
 Assistant › "Let AI agents connect", the default, or `--control PORT`).
 
@@ -108,7 +112,8 @@ and ending, and the torch data of a plasma table. A setup does not use it yet; c
 against its machine comes with program folders.
 
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
-arc lead radius and holding tabs (count, width, height) for an outside contour.
+arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its
+lead; ramping with holding tabs is explicitly unsupported and refused rather than becoming a plunge.
 
 A setup has a stock (`stock_kind`, "Rohteil"): the box round the model plus a margin (the default),
 a fixed box, a round bar, a tube, the box of a body, or the stock of the preceding setup. A stock
@@ -155,7 +160,8 @@ The program names it (`Rectangle pocket finish`).
 
 `job` with `kind: post` writes the program into the `cam` folder: under `file` when it is given,
 otherwise under the job's name (with the setup's when the job has several) and the ending of the
-setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program.
+setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program
+and writes nothing, also when `file` is given (from 0.31; before, a given name was still written).
 Without the folder (the dialog's preview has none) the program is still shown, and `file_note`
 says why it was not written.
 
@@ -178,7 +184,13 @@ library's own data for that material, else the starting tables), the spindle hel
 top speed of the milling machines in `maschinen.fcam-machines.json` (a setup names no machine; the
 feed follows the speed reached; without a list there is no limit). Only a tool without either, or a setup without a material, falls back to
 the entry's default (F600, S12000 for milling). Up to 0.29.0 the material was not looked at, so a
-library tool with cutting data by material only ran at that default.
+library tool with cutting data by material only ran at that default. A tool with its own spindle
+speed but no feed (0.31 on) gets the feed for that speed: n · flutes · fz for a milling tool, n · fz
+for a drill, n · pitch for a tap; an impossible feed is refused on `feed`.
+
+Changing a setup (0.31 on) keeps its control and work offset when the call leaves them out, and the
+setup dialog starts with the setup's own values; `work_offset: 0` still removes the offset. An
+operation's edit form carries its setup, and FCam refuses to apply it when another setup is current.
 
 `sketch` (contour or pocket), `sketch-slot` and the engraving of `sketch-edge` also have
 `depth_at` ("Tiefe bis"): one horizontal face, straight horizontal edge or sketch point picked on

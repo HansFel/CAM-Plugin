@@ -97,8 +97,20 @@ pub fn duration(seconds: f64) -> String {
     }
 }
 
+/// Lines matching `query`, case-insensitively, with their zero-based numbers in the full program.
+pub fn matching_lines<'a>(program: &'a Program, query: &str) -> Vec<(usize, &'a str)> {
+    let needle = query.trim().to_lowercase();
+    program
+        .lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| needle.is_empty() || line.to_lowercase().contains(&needle))
+        .map(|(n, line)| (n, line.as_str()))
+        .collect()
+}
+
 /// Draws the program and returns the button clicked, if any.
-pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool) -> Option<Click> {
+pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String) -> Option<Click> {
     let mut click = None;
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!("Programm „{}“ · {}", program.job, program.setup));
@@ -137,16 +149,27 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool) -> Option<Click> {
             click = Some(Click::Close);
         }
     });
+    ui.horizontal_wrapped(|ui| {
+        ui.add(egui::TextEdit::singleline(query).hint_text("G-Code suchen, z. B. G83 oder T2 …").desired_width(260.0));
+        if !query.trim().is_empty() && ui.small_button("Leeren").clicked() {
+            query.clear();
+        }
+    });
     ui.separator();
+    let matching = matching_lines(program, query);
+    if !query.trim().is_empty() {
+        ui.weak(format!("{} von {} Zeilen; die Zeilennummern bleiben die des vollständigen Programms", matching.len(), program.lines.len()));
+    }
     let row = ui.text_style_height(&TextStyle::Monospace);
     let digits = program.lines.len().max(1).to_string().len();
-    egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row, program.lines.len(), |ui, range| {
+    egui::ScrollArea::both().auto_shrink([false, false]).show_rows(ui, row, matching.len(), |ui, range| {
         for i in range {
-            let line = program.lines.get(i).map_or("", String::as_str);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:>digits$}", i + 1)).monospace().weak());
-                ui.label(RichText::new(line).monospace());
-            });
+            if let Some((number, line)) = matching.get(i).copied() {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{:>digits$}", number + 1)).monospace().weak());
+                    ui.label(RichText::new(line).monospace());
+                });
+            }
         }
     });
     click

@@ -319,7 +319,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
     };
     // A posted job's setup sheet is written beside its program, never shown in the reply.
     let sheet_page = result.as_object_mut().and_then(|fields| fields.remove(job::SHEET_HTML)).and_then(|v| v.as_str().map(str::to_owned));
-    if let Some(name) = file {
+    if let Some(name) = file.filter(|_| save) {
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
         host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
         write_sheet(host, &mut result, &name, sheet_page.as_deref());
@@ -330,6 +330,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
         // A posted job without a file name is written under its own name. Without the folder
         // (the dialog's preview has none) the program is still shown, and the reply says why it
         // was not written.
+        // `save: false` writes nothing, also with a file name given.
         if save {
             match host.write_file(job::CAM_GRANT, &name, text.as_bytes()) {
                 Ok(()) => {
@@ -1792,7 +1793,10 @@ mod tests {
             let name = entry["name"].as_str().unwrap();
             // A dialog hook (SolidCraft 0.46, `dialog@0.1`) only on an entry FCam's hook answers.
             if entry.get("dialog_hook").is_some() {
-                assert!(entry["dialog_hook"] == true && (name == "tool" || OPERATION_ENTRIES.contains(&name)), "{name}: dialog_hook");
+                assert!(
+                    entry["dialog_hook"] == true && (name == "tool" || name == "setup" || OPERATION_ENTRIES.contains(&name)),
+                    "{name}: dialog_hook"
+                );
                 assert!(manifest["capabilities"].as_array().unwrap().contains(&json!("dialog@0.1")), "{name}: dialog_hook needs dialog@0.1");
             }
             // Without a schema the host gives the entry an empty one.

@@ -356,6 +356,51 @@ impl Builder {
         }
     }
 
+    /// Ramps from the current height to `z` through an optional lead and then around `lp`.
+    /// The lead is used only on the first lap; the tool finishes at the loop's start. An explicit
+    /// ramp never silently becomes a plunge here: an impractical number of laps is refused.
+    fn ramp_lead_loop(&mut self, lead: Option<&Piece>, lp: &[Piece], z: f64, angle: f64) -> Result<()> {
+        let Some(from) = self.pos.map(|p| p.z) else { return Err(CamError::Unsafe("a ramp before the first positioning move".into())) };
+        let drop = from - z;
+        if !(drop > 1e-9) {
+            // A zero-height pass still has to travel through its checked lead before the loop.
+            if let Some(piece) = lead {
+                self.cut_piece(piece, from, from)?;
+            }
+            return Ok(());
+        }
+        if !(angle > 0.0 && angle.is_finite()) {
+            return self.plunge_to(z);
+        }
+        let lead_length = lead.map_or(0.0, Piece::length);
+        let loop_length: f64 = lp.iter().map(Piece::length).sum();
+        if !(loop_length > 1e-3 && loop_length.is_finite() && lead_length.is_finite()) {
+            return invalid("a ramp with its lead needs a finite, nonempty contour");
+        }
+        let laps = ((drop / angle.tan() - lead_length) / loop_length - 1e-9).ceil().max(1.0);
+        if !(laps <= MAX_RAMP_LAPS) {
+            return invalid(format!("the requested ramp needs more than {MAX_RAMP_LAPS} laps; use a steeper angle or a longer contour"));
+        }
+        let total = lead_length + laps * loop_length;
+        let mut done = 0.0;
+        if let Some(piece) = lead {
+            let z0 = from - drop * done / total;
+            done += piece.length();
+            self.cut_piece(piece, z0, from - drop * (done / total).min(1.0))?;
+        }
+        for _ in 0..laps as usize {
+            for piece in lp {
+                let z0 = from - drop * done / total;
+                done += piece.length();
+                self.cut_piece(piece, z0, from - drop * (done / total).min(1.0))?;
+            }
+        }
+        match self.pos {
+            Some(p) => self.cut_to(Vec2::new(p.x, p.y), z),
+            None => Ok(()),
+        }
+    }
+
     /// Up to the retract height (if below it), then across to `p` at that height: the return
     /// between passes, where the tool goes back to where it plunges.
     pub(crate) fn return_to(&mut self, p: Vec2) -> Result<()> {
@@ -499,6 +544,9 @@ pub fn contour_with_tabs(
     tabs.validate()?;
     check_leave(params.stock_to_leave, tool)?;
     check_ramp(params.ramp_angle)?;
+    if params.ramp_angle > 0.0 && !tabs.is_empty() {
+        return Err(CamError::Unsupported("ramping with holding tabs is not supported yet; cut without tabs or use a straight plunge".into()));
+    }
     let shape = Shape::from_regions(regions, params.tolerance)?;
     let away = tool.radius() + params.stock_to_leave;
     let loops = match params.side {
@@ -587,11 +635,19 @@ fn cut_loop_with_leads(
     b.travel_to(plunge)?;
     for (k, &z) in levels.iter().enumerate() {
         if k > 0 {
-            b.return_to(plunge)?;
+            // Only the first ramp uses the lead. Its start is not cleared uniformly, while the
+            // previous ramp left the loop's start exactly at the previous level.
+            b.return_to(if params.ramp_angle > 0.0 { s } else { plunge })?;
         }
-        b.plunge_to(z)?;
-        if let Some(piece) = &in_piece {
-            b.cut_piece(piece, z, z)?;
+        if params.ramp_angle > 0.0 {
+            let from = k.checked_sub(1).and_then(|previous| levels.get(previous)).copied().unwrap_or(cut.heights.top);
+            b.plunge_to(from)?;
+            b.ramp_lead_loop(if k == 0 { in_piece.as_ref() } else { None }, lp, z, params.ramp_angle)?;
+        } else {
+            b.plunge_to(z)?;
+            if let Some(piece) = &in_piece {
+                b.cut_piece(piece, z, z)?;
+            }
         }
         if windows.is_empty() || z >= tab_top - 1e-9 {
             b.cut_loop(&run, z)?;

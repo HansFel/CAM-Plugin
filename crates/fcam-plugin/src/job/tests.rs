@@ -126,6 +126,63 @@ fn several_jobs_share_the_design_and_a_saved_job_keeps_no_old_field() {
 }
 
 #[test]
+fn changing_a_setup_keeps_its_post_and_work_offset_by_default() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc", "work_offset": 2})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    let setup = folder.job("Platte")["setups"][0].clone();
+    assert_eq!((setup["post"].as_str(), setup["work_offset"].as_u64()), (Some("fanuc"), Some(2)), "{setup}");
+
+    // Explicit values still work: zero removes the offset, and a named post replaces the old one.
+    run(&mut folder, "setup", json!({"job": "Platte", "work_offset": 0})).unwrap();
+    let setup = folder.job("Platte")["setups"][0].clone();
+    assert_eq!(setup["post"], "fanuc");
+    assert!(setup.get("work_offset").is_none(), "{setup}");
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "linuxcnc"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["post"], "linuxcnc");
+}
+
+#[test]
+fn the_overview_setup_form_round_trips_without_resetting_the_setup() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc", "work_offset": 2, "zero_x": 1, "zero_y": 2, "zero_z": 3, "stock_margin": 1}))
+        .unwrap();
+    let before = folder.job("Platte");
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let form = shown["data"]["jobs"][0]["setups"][0]["form"].clone();
+    assert_eq!((form["post"].as_str(), form["work_offset"].as_u64()), (Some("fanuc"), Some(2)), "{form}");
+    assert_eq!(form["zero"], "axes");
+    assert_eq!((form["zero_x"].as_f64(), form["zero_y"].as_f64(), form["zero_z"].as_f64()), (Some(1.0), Some(2.0), Some(3.0)));
+    assert_eq!(form["stock_kind"], "model_box");
+    assert!(form.as_object().unwrap().values().all(|v| !v.is_null()), "the app's form takes no null: {form}");
+    // Applying the fully populated dialog is a no-op in the stored setup, including its defaults.
+    run(&mut folder, "setup", form).unwrap();
+    assert_eq!(folder.job("Platte"), before);
+}
+
+#[test]
+fn an_edit_form_cannot_replace_an_operation_after_the_setup_changed() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let form = shown["data"]["jobs"][0]["setups"][1]["operations"][0]["form"].clone();
+    assert_eq!(form["setup"], "B", "the form keeps its owning setup");
+
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "current", "setup": "Aufspannung 1"})).unwrap();
+    let before = folder.job("Platte");
+    let e = run(&mut folder, "rect", form.clone()).unwrap_err();
+    assert_eq!(e.field, "replace", "{e:?}");
+    assert!(e.reason.contains("gehört zu Aufspannung `B`"), "{e:?}");
+    assert_eq!(folder.job("Platte"), before, "a refused apply changes nothing");
+
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "current", "setup": "B"})).unwrap();
+    run(&mut folder, "rect", form).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][1]["operations"][0]["params"]["setup"], "B");
+}
+
+#[test]
 fn the_design_document_is_read_in_parts_and_without_them_in_one_reply() {
     // SolidCraft 0.46.1 gives a plugin's main document in parts of 1 MiB (`get-document`): 1.6 MB
     // of a job-free key beside the job come in two parts and an empty one.
@@ -270,12 +327,12 @@ fn a_posted_job_without_a_file_name_is_written_under_its_own_name() {
     assert_eq!(posted["file"], "Platte Rückseite _2_.h");
     assert!(folder.files.contains_key(&("cam".to_owned(), "Platte Rückseite _2_.h".to_owned())));
 
-    // `save: false` only shows the program; a given name still wins.
+    // `save: false` only shows the program and writes nothing, a given name too.
     folder.files.clear();
     let shown = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
     assert!(shown.get("file").is_none() && folder.files.is_empty(), "{shown}");
     let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "rueck.h", "save": false})).unwrap();
-    assert_eq!(named["file"], "rueck.h");
+    assert!(named.get("file").is_none() && named.get("sheet").is_none() && folder.files.is_empty(), "{named}");
     // Listing a job writes nothing.
     folder.files.clear();
     run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
@@ -903,27 +960,56 @@ fn the_stock_of_the_preceding_setup_needs_one() {
     assert_eq!(e.field, "stock_kind");
 }
 
+fn speeds(tool: &Tool, material: &str, max_rpm: Option<f64>) -> (Option<f64>, Option<f64>) {
+    super::speeds_for(tool, material, max_rpm).unwrap()
+}
+
 #[test]
 fn a_tool_without_speeds_runs_with_its_cutting_data_for_the_stock_material() {
     let mut t = Tool::new(1, ToolKind::FlatEndmill, 6.0, 20.0);
     t.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.03, ap: 0.5, ae: 0.4 });
     // The library's own data: n = 200000 / (π · 6) = 10610.3, F = n · 2 flutes · 0.03 = 636.6.
-    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(637.0), Some(10610.0)));
+    assert_eq!(speeds(&t, "aluminium", None), (Some(637.0), Some(10610.0)));
     // No own data for steel: the starting table (vc 100, fz 0.005 · D = 0.03) gives 5305 and 318.
-    assert_eq!(super::speeds_for(&t, "steel", None), (Some(318.0), Some(5305.0)));
+    assert_eq!(speeds(&t, "steel", None), (Some(318.0), Some(5305.0)));
     // No material, or one without any data: nothing, the entry's fallback applies.
-    assert_eq!(super::speeds_for(&t, "", None), (None, None));
-    assert_eq!(super::speeds_for(&t, "titan", None), (None, None));
+    assert_eq!(speeds(&t, "", None), (None, None));
+    assert_eq!(speeds(&t, "titan", None), (None, None));
     // Held to the machine: Ø2 with vc 200 would turn 31831; at 24000 the feed follows, 24000 · 2 · 0.02 = 960.
     let mut small = Tool::new(9, ToolKind::FlatEndmill, 2.0, 8.0);
     small.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.02, ap: 0.5, ae: 0.4 });
-    assert_eq!(super::speeds_for(&small, "aluminium", None), (Some(1273.0), Some(31831.0)));
-    assert_eq!(super::speeds_for(&small, "aluminium", Some(24000.0)), (Some(960.0), Some(24000.0)));
+    assert_eq!(speeds(&small, "aluminium", None), (Some(1273.0), Some(31831.0)));
+    assert_eq!(speeds(&small, "aluminium", Some(24000.0)), (Some(960.0), Some(24000.0)));
+    // An explicit 8000 rpm with no own feed needs F = 8000 · 2 · 0.03 = 480, not 637 from 10610 rpm.
+    let mut fixed_rpm = t.clone();
+    fixed_rpm.spindle_rpm = Some(8000.0);
+    assert_eq!(speeds(&fixed_rpm, "aluminium", None), (Some(480.0), Some(8000.0)));
+    // A valid explicit rpm must not depend on whether the unused vc-derived rpm overflows.
+    let mut extreme = Tool::new(10, ToolKind::FlatEndmill, 1.0, 5.0);
+    extreme.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 10000.0, fz: 0.002, ap: 0.5, ae: 0.4 });
+    extreme.spindle_rpm = Some(1000.0);
+    assert_eq!(speeds(&extreme, "aluminium", None), (Some(4.0), Some(1000.0)));
+    // Downward tools use feed per revolution; a tap uses its pitch per revolution.
+    let mut drill = Tool::new(11, ToolKind::Drill, 5.0, 30.0);
+    drill.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 80.0, fz: 0.1, ap: 1.0, ae: 1.0 });
+    drill.spindle_rpm = Some(1000.0);
+    assert_eq!(speeds(&drill, "aluminium", None), (Some(100.0), Some(1000.0)));
+    let mut tap = Tool::new(12, ToolKind::Tap, 8.0, 20.0);
+    tap.pitch = Some(1.25);
+    tap.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 20.0, fz: 0.1, ap: 1.0, ae: 1.0 });
+    tap.spindle_rpm = Some(800.0);
+    assert_eq!(speeds(&tap, "aluminium", None), (Some(1000.0), Some(800.0)));
+    // At 1e6 rpm, two flutes and fz 1.0 the tool would need 2e6 mm/min, above the 1e6 limit.
+    // That is an error, never a feed belonging to the unused vc-derived rpm.
+    let mut too_fast = t.clone();
+    too_fast.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 1.0, ap: 0.5, ae: 0.4 });
+    too_fast.spindle_rpm = Some(1.0e6);
+    assert_eq!(super::speeds_for(&too_fast, "aluminium", None).unwrap_err().field, "feed");
     // The tool's own values win; a missing one is filled.
     t.feed = Some(500.0);
-    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(500.0), Some(10610.0)));
+    assert_eq!(speeds(&t, "aluminium", None), (Some(500.0), Some(10610.0)));
     t.spindle_rpm = Some(8000.0);
-    assert_eq!(super::speeds_for(&t, "aluminium", None), (Some(500.0), Some(8000.0)));
+    assert_eq!(speeds(&t, "aluminium", None), (Some(500.0), Some(8000.0)));
 
     // In a job: a library tool with only aluminium data, the stock aluminium.
     let mut folder = platte();
@@ -1103,8 +1189,8 @@ fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
         (Some(1), Some("rect"), Some(true), Some(1))
     );
     assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
-    // The form opens with the operation's own fields and replaces it in place.
-    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "add": true, "replace": 1})));
+    // The form opens with the operation's fields and setup identity, and replaces it in place.
+    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1})));
     assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
     assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
     assert_eq!(data["library"], json!({"tools": []}));

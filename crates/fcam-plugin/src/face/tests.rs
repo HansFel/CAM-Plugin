@@ -143,6 +143,15 @@ fn a_missing_body_names_the_body() {
 }
 
 #[test]
+fn the_job_tools_real_flute_length_reaches_the_facing_plan() {
+    let params = json!({"body": "Body1", "stock_top": 1, "depth": 2, "tool_diameter": 6, "flute_length": 20});
+    assert!(super::FACE_KEYS.contains(&"flute_length"), "the job must fill the real tool's flute length");
+    let input: FaceInput = serde_json::from_value(params).unwrap();
+    let planned = face_plan(&mut plate(false), input).unwrap();
+    assert_eq!(planned.program.operations[0].tool.flute_length, 20.0);
+}
+
+#[test]
 fn the_plan_posts_the_same_as_the_face_entry() {
     let params = json!({"body": "Body1", "stock_top": 1, "depth": 2, "margin": 1, "tool_diameter": 6});
     let input: FaceInput = serde_json::from_value(params.clone()).unwrap();

@@ -783,6 +783,71 @@ fn ramps_replace_plunges_into_material() {
 }
 
 #[test]
+fn a_contour_ramp_respects_its_leads_and_never_plunges_for_tabs() {
+    let ramp = 3.0f64.to_radians();
+    let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+    let c = cut(0.0, -6.0, 3.0);
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
+    let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
+    let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
+    let path = contour_with(&regions, &tool(6.0), &params, &leads, &c, None).unwrap();
+    verify(&path, &c.heights).unwrap();
+    // By hand: the first approach reaches the top Z0; the second reaches only the already
+    // cleared first level Z-3. Neither pass may plunge to its new bottom (-3, then -6).
+    let pts = path.points(0.002);
+    let mut angle = 0.0f64;
+    let mut vertical_bottoms = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        if !w[1].1 || b.z >= a.z - 1e-9 {
+            continue;
+        }
+        let run = (b.x - a.x).hypot(b.y - a.y);
+        if run < 1e-9 {
+            vertical_bottoms.push(b.z);
+        } else {
+            angle = angle.max((a.z - b.z).atan2(run));
+        }
+    }
+    assert_eq!(vertical_bottoms, vec![0.0, -3.0], "{vertical_bottoms:?}");
+    assert!(angle <= ramp + 1e-6 && angle > 0.01, "{angle}");
+    assert!(path.moves.iter().any(|m| matches!(m, Move::Arc { .. })), "the lead arcs stay arcs");
+
+    // Until ramping can preserve tab windows, the combination must refuse rather than plunge.
+    let tabs = Tabs { count: 4, spacing: 0.0, width: 2.0, height: 2.0 };
+    let e = contour_with_tabs(&regions, &tool(6.0), &params, &leads, &tabs, &c, None).unwrap_err();
+    assert!(format!("{e}").contains("ramping with holding tabs"), "{e}");
+}
+
+#[test]
+fn a_zero_height_ramp_still_follows_the_lead() {
+    let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+    let c = cut(0.0, 0.0, 3.0);
+    let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
+    let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
+    let ramped = contour_with(
+        &regions,
+        &tool(6.0),
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians() },
+        &leads,
+        &c,
+        None,
+    )
+    .unwrap();
+    let direct = contour_with(
+        &regions,
+        &tool(6.0),
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 },
+        &leads,
+        &c,
+        None,
+    )
+    .unwrap();
+    // With no Z travel the requested ramp changes nothing; the checked lead geometry is identical.
+    assert_eq!(ramped.moves, direct.moves);
+}
+
+#[test]
 fn pocket_with_passes_up_to_a_diameter_apart_still_clears_the_middle() {
     // A 40 × 30 pocket, a 6 mm tool, passes 5 apart: rings 3, 8 and 13 from the walls. The last
     // leaves a strip down the middle (15 from the long walls) more than a radius from it.

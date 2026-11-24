@@ -59,6 +59,7 @@ pub(crate) const FACE_KEYS: &[&str] = &[
     "margin",
     "tool_number",
     "tool_diameter",
+    "flute_length",
     "corner_radius",
     "stepover",
     "overrun",
@@ -90,6 +91,9 @@ pub(crate) struct FaceInput {
     #[serde(default = "one")]
     tool_number: u32,
     tool_diameter: f64,
+    /// The real tool's flute length, filled for a job; a standalone entry sizes its preview tool.
+    #[serde(default)]
+    flute_length: Option<f64>,
     /// A corner-radius end mill's corner radius (mm); none for a flat end mill.
     #[serde(default)]
     corner_radius: Option<f64>,
@@ -162,7 +166,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     }
     // The flute length is the cut's height, known once the body is; the tool's kind and corner
     // radius are checked first.
-    crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, 1.0, input.corner_radius)?;
+    crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, input.flute_length.unwrap_or(1.0), input.corner_radius)?;
     let stepover = positive("stepover", input.stepover, 0.7 * input.tool_diameter)?;
     if stepover > input.tool_diameter {
         return Err(refuse("stepover", "must be at most the tool diameter"));
@@ -194,7 +198,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     }
     let retract = top + RETRACT_GAP;
     let clearance = (highest - input.zero_z + CLEARANCE_GAP).max(retract + 8.0);
-    let flute_length = (top - bottom).abs().max(1.0) + 5.0;
+    let flute_length = input.flute_length.unwrap_or_else(|| (top - bottom).abs().max(1.0) + 5.0);
     let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
     let stepover = crate::area_stepover(&tool, input.stepover.map(|_| stepover), 0.7)?;
     let cut = Cut { heights: Heights { clearance, retract, top, bottom }, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
