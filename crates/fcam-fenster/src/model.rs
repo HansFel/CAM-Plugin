@@ -231,6 +231,11 @@ pub enum Action {
         job: String,
         setup: String,
     },
+    /// Make the setup's program to look at, without writing it.
+    Show {
+        job: String,
+        setup: String,
+    },
 }
 
 impl Action {
@@ -246,6 +251,7 @@ impl Action {
             Action::Remove { job, setup, number } => ("job", json!({"job": job, "setup": setup, "kind": "remove", "number": number})),
             Action::Current { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "current"})),
             Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
+            Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
             Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
             Action::RemoveTool { job: None, number } => ("tool", json!({"ziel": "library", "number": number, "remove": true})),
             Action::TakeTool { job, number } => ("tool", json!({"job": job, "number": number, "take": true})),
@@ -256,7 +262,10 @@ impl Action {
     /// Whether the action changes the design (and so is sent with the revision it was made on).
     /// The library and the machine list are files in the `cam` folder, not the design.
     pub fn edits(&self) -> bool {
-        !matches!(self, Action::Edit { .. } | Action::Post { .. } | Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. })
+        !matches!(
+            self,
+            Action::Edit { .. } | Action::Post { .. } | Action::Show { .. } | Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. }
+        )
     }
 
     /// Whether the action may change the `cam` folder's lists, which send no design event: the
@@ -282,6 +291,10 @@ impl Action {
             Action::TakeTool { job, number } => format!("T{number} in den Job „{job}“ übernommen"),
             Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
+            Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
+                Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
+                None => "Programm erzeugt, nicht gespeichert".to_owned(),
+            },
             Action::Post { .. } => match result.get("file").and_then(Value::as_str) {
                 Some(file) => {
                     // FCam 0.29 on writes the setup sheet beside it.

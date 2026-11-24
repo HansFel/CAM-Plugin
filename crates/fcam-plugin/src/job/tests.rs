@@ -13,6 +13,9 @@ struct Folder {
     /// The parts read through `get-document`, once the host has it (SolidCraft 0.46.1 on); `None`
     /// for a host without it.
     parts: Option<usize>,
+    /// What a long run reported, and after how many reports the user cancels it.
+    progress: Vec<(f32, String)>,
+    cancel_after: Option<usize>,
 }
 
 impl Host for Folder {
@@ -36,6 +39,14 @@ impl Host for Folder {
         let Some(parts) = self.parts.as_mut() else { return Ok(None) };
         *parts += 1;
         Ok(Some(self.storage.part(offset, len)))
+    }
+
+    fn progress(&mut self, fraction: f32, message: &str) {
+        self.progress.push((fraction, message.to_owned()));
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.cancel_after.is_some_and(|n| self.progress.len() >= n)
     }
 }
 
@@ -302,6 +313,29 @@ fn a_written_program_gets_its_setup_sheet_beside_it() {
     let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "teil.ngc"})).unwrap();
     assert_eq!(named["sheet"], "teil.einrichteblatt.html");
     assert!(folder.files.contains_key(&("cam".to_owned(), "teil.einrichteblatt.html".to_owned())));
+}
+
+#[test]
+fn writing_a_program_reports_each_operation_and_stops_when_cancelled() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let holes = json!({"job": "Platte", "x": 10, "y": 10, "columns": 2, "spacing_x": 20, "depth": 8, "tool_number": 2});
+    run(&mut folder, "hole-pattern", holes).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let steps: Vec<(f32, &str)> = folder.progress.iter().map(|(f, m)| (*f, m.as_str())).collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].0, 0.0);
+    assert_eq!(steps[1].0, 0.5);
+    assert!(steps[0].1.starts_with("Bearbeitung 1 von 2: ") && steps[1].1.starts_with("Bearbeitung 2 von 2: "), "{steps:?}");
+
+    // Cancelled after the first report: refused before the second, and no file is written.
+    folder.files.retain(|(grant, _), _| grant != "cam");
+    folder.progress.clear();
+    folder.cancel_after = Some(1);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.starts_with("abgebrochen vor Bearbeitung 2 von 2"), "{}", e.reason);
+    assert!(!folder.files.keys().any(|(grant, _)| grant == "cam"), "nothing written");
 }
 
 #[test]

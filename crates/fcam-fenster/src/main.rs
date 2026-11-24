@@ -3,20 +3,23 @@
 //! does: every click is an ordinary FCam call (`fcam.job`) or the app's own edit form
 //! (`ui.start` `plugin.edit`), so undo, the checks and the read-back stay exactly as in the app.
 //!
-//! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG]`: by default the most recently started
-//! SolidCraft; `--bahnen` opens that setup's toolpath view at once.
+//! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG] [--programm JOB/AUFSPANNUNG]`: by default
+//! the most recently started SolidCraft; `--bahnen` opens that setup's toolpath view at once,
+//! `--programm` its G-code program.
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
 mod control;
 mod model;
+mod program;
 mod view;
 mod worker;
 
 fn main() -> eframe::Result {
     let port = port_arg(std::env::args().skip(1));
     let paths = paths_arg(std::env::args().skip(1));
+    let program = setup_arg("--programm", std::env::args().skip(1));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("FCam-Fenster")
@@ -24,7 +27,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([320.0, 240.0]),
         ..Default::default()
     };
-    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths)))))
+    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program)))))
 }
 
 /// `--port N` or `--port=N` among the arguments.
@@ -41,9 +44,15 @@ fn port_arg(mut args: impl Iterator<Item = String>) -> Option<u16> {
 }
 
 /// `--bahnen JOB/AUFSPANNUNG`: the setup whose toolpaths the window shows from the start.
-fn paths_arg(mut args: impl Iterator<Item = String>) -> Option<worker::PathsFor> {
+fn paths_arg(args: impl Iterator<Item = String>) -> Option<worker::PathsFor> {
+    setup_arg("--bahnen", args)
+}
+
+/// `FLAG JOB/AUFSPANNUNG` or `FLAG=JOB/AUFSPANNUNG` among the arguments.
+fn setup_arg(flag: &str, mut args: impl Iterator<Item = String>) -> Option<worker::PathsFor> {
+    let with_value = format!("{flag}=");
     while let Some(a) = args.next() {
-        let value = if a == "--bahnen" { args.next() } else { a.strip_prefix("--bahnen=").map(str::to_owned) };
+        let value = if a == flag { args.next() } else { a.strip_prefix(&with_value).map(str::to_owned) };
         if let Some(v) = value {
             let (job, setup) = v.split_once('/')?;
             return (!job.is_empty() && !setup.is_empty()).then(|| worker::PathsFor { job: job.to_owned(), setup: setup.to_owned() });
@@ -54,7 +63,7 @@ fn paths_arg(mut args: impl Iterator<Item = String>) -> Option<worker::PathsFor>
 
 #[cfg(test)]
 mod tests {
-    use super::{paths_arg, port_arg};
+    use super::{paths_arg, port_arg, setup_arg};
 
     #[test]
     fn the_port_comes_from_the_arguments() {
@@ -73,5 +82,7 @@ mod tests {
         assert!(paths_arg(args(&["--bahnen=Platte/Seite"])).is_some_and(|p| p.setup == "Seite"));
         assert!(paths_arg(args(&["--bahnen", "Platte"])).is_none(), "a setup is needed");
         assert!(paths_arg(args(&[])).is_none());
+        let p = setup_arg("--programm", args(&["--bahnen", "A/B", "--programm", "Platte/Aufspannung 2"])).unwrap();
+        assert_eq!((p.job.as_str(), p.setup.as_str()), ("Platte", "Aufspannung 2"));
     }
 }

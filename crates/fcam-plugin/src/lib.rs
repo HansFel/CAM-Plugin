@@ -131,6 +131,17 @@ pub trait Host {
         Err(EntryError::host(OPEN_FORM, "only the app opens forms; run the entry with its fields instead"))
     }
 
+    /// Reports how far a long run is (`fraction` 0 to 1, and the step): `craft:plugin/control.progress`
+    /// on `wasm32`, shown in the app's operations panel. Other hosts show nothing.
+    fn progress(&mut self, fraction: f32, message: &str) {
+        let _ = (fraction, message);
+    }
+
+    /// Whether the user cancelled this run: `craft:plugin/control.cancelled` on `wasm32`.
+    fn cancelled(&mut self) -> bool {
+        false
+    }
+
     /// The open design's identity and revision, `{document_id, revision}`:
     /// `craft:plugin/design-state.get-token` on `wasm32` (`design@0.1`). A client passes it back
     /// as `expected_design`, so its edit is refused when the design changed in between. `None`:
@@ -1388,6 +1399,14 @@ mod guest {
             craft::plugin::forms::open(entry, &params.to_string()).map_err(|e| super::EntryError::host(super::OPEN_FORM, describe(&e)))
         }
 
+        fn progress(&mut self, fraction: f32, message: &str) {
+            craft::plugin::control::progress(fraction.clamp(0.0, 1.0), message);
+        }
+
+        fn cancelled(&mut self) -> bool {
+            craft::plugin::control::cancelled()
+        }
+
         fn design_token(&mut self) -> Option<Value> {
             let text = craft::plugin::design_state::get_token().ok()?;
             serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
@@ -1733,6 +1752,9 @@ mod tests {
         // lowercase letters, digits and inner hyphens.
         assert!(MANIFEST.len() <= 64 * 1024, "plugin.json is {} bytes", MANIFEST.len());
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+        // The app (0.48.1; not its `plugin check`) refuses a description over 240 printable characters.
+        let description = manifest["description"].as_str().unwrap();
+        assert!(description.chars().count() <= 240, "the description has {} characters", description.chars().count());
         let names: Vec<&str> = manifest["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, ENTRIES);
         for name in ENTRIES {

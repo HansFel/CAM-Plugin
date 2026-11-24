@@ -1255,8 +1255,15 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     let mut sheet_operations = Vec::new();
     let mut travel: Option<([f64; 3], [f64; 3])> = None;
     let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    let count = setup.operations.len();
     for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
+        // A long job shows how far it is in the app's operations panel, and stops when cancelled
+        // there: nothing is written then.
+        if host.cancelled() {
+            return Err(refuse("job", format!("abgebrochen vor Bearbeitung {number} von {count}; nichts geschrieben")));
+        }
+        host.progress(i as f32 / count as f32, &format!("Bearbeitung {number} von {count}: {}", op.name));
         if op.skip {
             let tool = u32::try_from(op_tool(op)).unwrap_or(u32::MAX);
             sheet_operations.push(SheetOperation {

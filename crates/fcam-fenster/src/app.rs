@@ -3,6 +3,7 @@
 //! setup whose "Bahnen zeigen" was clicked.
 
 use crate::model::{Action, Job, MachineRow, Operation, Overview, Setup, ToolRow};
+use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
 use crate::worker::{self, PathsFor, Request, Update};
 use eframe::egui::{self, Color32, RichText};
@@ -24,16 +25,22 @@ pub struct FcamWindow {
     /// The setup whose toolpaths are shown below the tree.
     paths_for: Option<PathsFor>,
     view: ViewState,
+    /// The program shown below the tree, made with "Programm anzeigen" or written.
+    program: Option<Program>,
 }
 
 impl FcamWindow {
-    pub fn new(ctx: &egui::Context, port: Option<u16>, paths: Option<PathsFor>) -> FcamWindow {
+    /// `program`: the setup whose program is made and shown once connected.
+    pub fn new(ctx: &egui::Context, port: Option<u16>, paths: Option<PathsFor>, program: Option<PathsFor>) -> FcamWindow {
         let (requests, requests_rx) = channel();
         let (updates_tx, updates) = channel();
         let again = requests.clone();
         let ctx = ctx.clone();
         if let Some(p) = &paths {
             let _ = requests.send(Request::ShowPaths(Some(p.clone())));
+        }
+        if let Some(p) = program {
+            let _ = requests.send(Request::Act(Action::Show { job: p.job, setup: p.setup }));
         }
         std::thread::spawn(move || worker::run(port, requests_rx, again, updates_tx, move || ctx.request_repaint()));
         FcamWindow {
@@ -48,6 +55,7 @@ impl FcamWindow {
             on_top: false,
             paths_for: paths,
             view: ViewState::default(),
+            program: None,
         }
     }
 
@@ -67,6 +75,7 @@ impl FcamWindow {
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
                 Update::PathsOff => self.paths_for = None,
+                Update::Program(p) => self.program = Some(*p),
             }
         }
     }
@@ -115,6 +124,24 @@ impl eframe::App for FcamWindow {
                 ui.weak("Ändern öffnet das FCam-Formular in SolidCraft; Änderungen am Job sind ein Schritt im Verlauf (Rückgängig).");
             }
         });
+        if let Some(shown) = self.program.clone() {
+            let mut click = None;
+            egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
+                click = program::show(ui, &shown, self.busy);
+            });
+            let (job, setup) = (shown.job.clone(), shown.setup.clone());
+            match click {
+                Some(Click::Again) => self.send(Action::Show { job, setup }),
+                Some(Click::Write) => self.send(Action::Post { job, setup }),
+                Some(Click::SaveAs) => match program::save_as(&shown) {
+                    Ok(Some(path)) => self.message = Some((true, format!("Programm gespeichert: {}", path.display()))),
+                    Ok(None) => {}
+                    Err(e) => self.message = Some((false, e)),
+                },
+                Some(Click::Close) => self.program = None,
+                None => {}
+            }
+        }
         if self.paths_for.is_some() {
             let paths = self.overview.as_ref().and_then(|o| o.paths.clone());
             let mut close = false;
@@ -276,6 +303,13 @@ impl FcamWindow {
                     .clicked()
                 {
                     self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                if ui
+                    .add_enabled(can_post, egui::Button::new("Programm anzeigen"))
+                    .on_hover_text("den G-Code dieser Aufspannung unten im Fenster, ohne ihn zu schreiben; dort auch speichern")
+                    .clicked()
+                {
+                    self.send(Action::Show { job: job.name.clone(), setup: setup.name.clone() });
                 }
                 let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
                 if self.paths_for.as_ref() == Some(&this) {

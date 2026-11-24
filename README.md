@@ -29,6 +29,13 @@ SolidCraft 0.46.1 or later: FCam reads its data through the storage interface of
 app's 16 MiB. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
 folder is read once and moved into the design by its next change.
 
+FCam 0.30 declares the `job` entry a long job (`"job": true`). From SolidCraft 0.48.0 on, writing
+a program may then take up to ten minutes and a million host calls instead of 30 seconds and 256; the app shows it
+in its operations panel as "FCam: job" with "Bearbeitung 3 von 7: …" and a bar, and its red X
+cancels it before the next operation, writing nothing. A job has no preview in its dialog.
+SolidCraft 0.47 installs and runs FCam 0.30 as before, with the ordinary limits (tried with its
+`plugin check` and a headless run).
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the
@@ -69,7 +76,16 @@ each operation can be hidden in the legend, and pointing at it fades the others.
 The paths are planned again from the model, the same way the program is; they are not read back
 from a written program, which FCam checks when it writes one. Arcs come as points within 0.02 mm,
 to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
-An operation that does not plan says why in the legend, and the others still show. The
+An operation that does not plan says why in the legend, and the others still show.
+"Programm anzeigen" on a setup (window of FCam 0.30) makes the setup's program as "Programm
+schreiben" would (`job kind post`, `save: false`) and shows it below the tree, line by line with
+its numbers, its length, the estimated time and how it read back against its toolpaths;
+"Programm schreiben" shows the program it wrote the same way. Below it, "Neu erzeugen" makes it
+again from the job as it is now (the shown program does not follow later changes by itself),
+"In cam-Ordner schreiben" writes it through FCam with its setup sheet, "Speichern unter …" saves
+exactly the shown text anywhere through the system's file dialog (no setup sheet, and FCam does
+not know about it), and "Kopieren" puts it on the clipboard. `--programm JOB/AUFSPANNUNG` shows
+a setup's program at start. The
 app's channel must be on (Preferences ›
 Assistant › "Let AI agents connect", the default, or `--control PORT`).
 

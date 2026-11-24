@@ -48,6 +48,11 @@ fn each_action_is_the_job_entrys_fields() {
     assert_eq!(mv.call().unwrap().1["to"], 1);
     let post = Action::Post { job: job.clone(), setup: setup.clone() };
     assert_eq!(post.call().unwrap().1["save"], true);
+    // "Programm anzeigen": the same post, written nowhere, and no edit of the design.
+    let show = Action::Show { job: job.clone(), setup: setup.clone() };
+    assert_eq!(show.call(), Some(("job", json!({"job": "Platte", "setup": "Aufspannung 1", "kind": "post", "save": false}))));
+    assert!(!show.edits());
+    assert_eq!(show.done(&json!({"gcode": ["G0 X0", "M30"]})), "Programm erzeugt (2 Zeilen), nicht gespeichert");
     assert!(!post.edits() && mv.edits() && Action::Remove { job: job.clone(), setup, number: 1 }.edits());
     let edit = Action::Edit { entry: "rect".into(), form: json!({}) };
     assert_eq!(edit.call(), None);

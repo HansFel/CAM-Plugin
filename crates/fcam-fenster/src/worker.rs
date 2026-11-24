@@ -4,6 +4,7 @@
 
 use crate::control::{Connection, Fcam, control_dir, find_port, read_token};
 use crate::model::{self, Action, Overview};
+use crate::program::Program;
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -42,6 +43,8 @@ pub enum Update {
     Busy(bool),
     /// The paths are not shown any more (the installed FCam has none).
     PathsOff,
+    /// A setup's program, made or written.
+    Program(Box<Program>),
 }
 
 /// Runs until the window is closed (the request channel ends).
@@ -121,7 +124,14 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     let outcome = act(f, &action, design.as_ref());
                     send(Update::Busy(false));
                     match outcome {
-                        Ok(text) => send(Update::Message { ok: true, text }),
+                        Ok((text, reply)) => {
+                            if let Action::Show { job, setup } | Action::Post { job, setup } = &action
+                                && let Some(program) = Program::from_reply(job, setup, &reply)
+                            {
+                                send(Update::Program(Box::new(program)));
+                            }
+                            send(Update::Message { ok: true, text });
+                        }
                         Err(e) => {
                             if lost(&e) {
                                 fcam = None;
@@ -210,15 +220,17 @@ fn watch(mut events: Connection, generation: u64, again: Sender<Request>) {
     });
 }
 
-fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Result<String, String> {
-    match action {
-        Action::Edit { entry, form } => f.open_form(entry, form).map(|r| action.done(&r)),
+/// Runs `action`: the status line's text and FCam's reply.
+fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Result<(String, Value), String> {
+    let reply = match action {
+        Action::Edit { entry, form } => f.open_form(entry, form)?,
         _ => {
             let (entry, params) = action.call().ok_or_else(|| "keine FCam-Aktion".to_owned())?;
             let expected = if action.edits() { design } else { None };
-            f.run(entry, params, expected).map(|r| action.done(&r))
+            f.run(entry, params, expected)?
         }
-    }
+    };
+    Ok((action.done(&reply), reply))
 }
 
 /// Whether an error means the connection is gone.
