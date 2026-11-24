@@ -27,6 +27,17 @@ fn each_orientation_turns_its_tool_direction_onto_setup_z_and_keeps_the_frame_ri
 }
 
 #[test]
+fn the_matrix_is_the_same_exact_frame_as_to_setup() {
+    for turn in ALL {
+        let matrix = turn.matrix();
+        let point = [1.25, -7.5, 40.0];
+        let expected = turn.to_setup(point);
+        let actual: [f64; 3] = std::array::from_fn(|row| (0..3).map(|column| matrix[row][column] * point[column]).sum());
+        assert_eq!(actual, expected, "{turn:?}");
+    }
+}
+
+#[test]
 fn a_cross_bore_along_x_stands_upright_in_a_setup_from_plus_x() {
     // A Ø19 bore on the axis Y0 Z20, opening into the face X50 (outward normal +X).
     let mut faces = json!({"body": "Saugbacke", "faces": [

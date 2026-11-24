@@ -26,6 +26,20 @@ pub struct Overview {
     pub paths: Option<Paths>,
 }
 
+/// Exact model-to-setup transform: work = axes · (model point − zero).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+pub struct WorkFrame {
+    pub zero: [f64; 3],
+    pub axes: [[f64; 3]; 3],
+}
+
+impl WorkFrame {
+    pub fn to_work(self, model: [f64; 3]) -> [f64; 3] {
+        let p = [model[0] - self.zero[0], model[1] - self.zero[1], model[2] - self.zero[2]];
+        self.axes.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2])
+    }
+}
+
 /// One setup's planned toolpaths in work coordinates (mm, the setup's zero at 0), as FCam plans
 /// them for its program. They are not read back from a written program.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -38,6 +52,9 @@ pub struct Paths {
     pub error: Option<String>,
     #[serde(default)]
     pub orientation: String,
+    /// Exact model-to-setup transform supplied by the same planning path as the toolpaths.
+    #[serde(default)]
+    pub work_frame: Option<WorkFrame>,
     #[serde(default)]
     pub stock: Option<Stock>,
     #[serde(default)]
@@ -45,6 +62,76 @@ pub struct Paths {
     /// How many points all runs have together.
     #[serde(default)]
     pub points: usize,
+    /// The body selected in SolidCraft, as component-local display triangles, if any.
+    #[serde(default)]
+    pub model: Option<BodyMesh>,
+    /// A selection or mesh read failure; the toolpaths still show on their own.
+    #[serde(default)]
+    pub model_error: Option<String>,
+}
+
+/// An evaluated body's display mesh in its owning component's local millimetres.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct BodyMesh {
+    pub body: String,
+    pub component: u64,
+    pub frame: String,
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl BodyMesh {
+    /// Validates the bounded `model.mesh` reply instead of trusting host-provided indices.
+    pub fn from_reply(reply: &Value) -> Result<BodyMesh, String> {
+        let mesh: BodyMesh = serde_json::from_value(reply.clone()).map_err(|e| format!("Modellnetz unlesbar: {e}"))?;
+        if mesh.frame != "component-local-mm" {
+            return Err(format!("unbekanntes Koordinatensystem `{}`", mesh.frame));
+        }
+        if mesh.positions.is_empty() || mesh.positions.len() > 8192 || mesh.triangles.len() > 16384 {
+            return Err("Modellnetz ist leer oder überträgt das zulässige Maß".to_owned());
+        }
+        if mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Modellnetz enthält einen nicht endlichen Punkt".to_owned());
+        }
+        if mesh.triangles.iter().flatten().any(|i| (*i as usize) >= mesh.positions.len()) {
+            return Err("Modellnetz verweist auf einen fehlenden Punkt".to_owned());
+        }
+        Ok(mesh)
+    }
+
+    /// The same display triangles in the setup's work frame, exactly where its toolpaths are.
+    pub fn to_work(&self, frame: WorkFrame) -> BodyMesh {
+        BodyMesh {
+            body: self.body.clone(),
+            component: self.component,
+            frame: "work-mm".to_owned(),
+            positions: self.positions.iter().map(|p| frame.to_work(*p)).collect(),
+            triangles: self.triangles.clone(),
+        }
+    }
+}
+
+/// The first selected body name: a face/edge owns `body`, a body pick uses `name` instead.
+pub fn selected_body(selection: &Value) -> Option<String> {
+    selection.get("items")?.as_array()?.iter().find_map(|item| {
+        if let Some(body) = item.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(body.to_owned());
+        }
+        let is_body = [item.get("kind"), item.get("type")].into_iter().filter_map(|value| value.and_then(Value::as_str)).any(|kind| kind == "body");
+        is_body.then(|| item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).flatten()
+    })
+}
+
+/// Whether a selection is assembly-specific. Such items are refused until occurrence placement is
+/// available; drawing their local body at the component origin would be misleading.
+pub fn assembly_selection(selection: &Value) -> bool {
+    selection.get("items").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("source_body").is_some()
+                || item.get("component").is_some_and(|v| !v.is_null())
+                || item.get("occurrence_path").and_then(Value::as_array).is_some_and(|path| !path.is_empty())
+        })
+    })
 }
 
 /// The stock in work coordinates.

@@ -61,6 +61,11 @@ impl Orientation {
         }
     }
 
+    /// The exact signed row-major matrix of `to_setup`, for a display mesh to use the same frame.
+    pub(crate) fn matrix(self) -> [[f64; 3]; 3] {
+        self.axes().map(|(axis, sign)| std::array::from_fn(|column| if column == axis { sign } else { 0.0 }))
+    }
+
     /// A model point or direction in setup coordinates.
     pub(crate) fn to_setup(self, p: [f64; 3]) -> [f64; 3] {
         self.axes().map(|(axis, sign)| sign * p[axis])

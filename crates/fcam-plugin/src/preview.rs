@@ -303,6 +303,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         "job": job.name,
         "setup": setup.name,
         "orientation": setup.orientation.label(),
+        "work_frame": {"zero": zero, "axes": setup.orientation.matrix()},
         "stock": stock,
         "operations": operations,
         "points": MAX_VIEW_POINTS - left,

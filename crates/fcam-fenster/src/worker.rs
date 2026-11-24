@@ -60,6 +60,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut shown: Option<Overview> = None;
     let mut watch_files_until: Option<Instant> = None;
     let mut paths_for: Option<PathsFor> = None;
+    let mut meshes = MeshCache::default();
     loop {
         if fcam.is_none() {
             match connect(port) {
@@ -83,14 +84,41 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => {
                 // Quietly: a changed tree is shown, an unchanged one or an error is not.
+                let mut model_refreshed = false;
                 if watch_files_until.is_some_and(|t| Instant::now() < t)
                     && let Some(f) = fcam.as_mut()
-                    && let Ok(overview) = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r))
-                    && shown.as_ref() != Some(&overview)
+                    && let Ok(mut overview) = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r))
                 {
-                    design = overview.design.clone();
-                    shown = Some(overview.clone());
-                    send(Update::Data(Box::new(overview)));
+                    let unchanged = shown.as_ref().is_some_and(|before| {
+                        let mut before = before.clone();
+                        if let Some(paths) = before.paths.as_mut() {
+                            paths.model = None;
+                            paths.model_error = None;
+                        }
+                        before == overview
+                    });
+                    if !unchanged {
+                        load_model(f, &mut meshes, &mut overview);
+                        model_refreshed = true;
+                        design = overview.design.clone();
+                        shown = Some(overview.clone());
+                        send(Update::Data(Box::new(overview)));
+                    }
+                }
+                if paths_for.is_some()
+                    && !model_refreshed
+                    && let Some(f) = fcam.as_mut()
+                {
+                    let mut latest = shown.clone();
+                    if let Some(o) = latest.as_mut() {
+                        load_model(f, &mut meshes, o);
+                        if latest != shown {
+                            shown = latest.clone();
+                            if let Some(o) = latest {
+                                send(Update::Data(Box::new(o)));
+                            }
+                        }
+                    }
                 }
                 continue;
             }
@@ -163,6 +191,8 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             }
             match loaded {
                 Ok(overview) => {
+                    let mut overview = overview;
+                    load_model(f, &mut meshes, &mut overview);
                     design = overview.design.clone();
                     shown = Some(overview.clone());
                     send(Update::Data(Box::new(overview)));
@@ -184,6 +214,59 @@ pub fn overview_params(paths: Option<&PathsFor>) -> Value {
     match paths {
         Some(p) => json!({"data": true, "paths": {"job": p.job, "setup": p.setup}}),
         None => json!({"data": true}),
+    }
+}
+
+/// The last body mesh read, in its component's own coordinates, with the body and the design
+/// revision it belongs to: the poll every two seconds asks only for the selection while neither
+/// changed, not for the whole mesh again.
+#[derive(Default)]
+struct MeshCache {
+    last: Option<(Option<Value>, String, model::BodyMesh)>,
+}
+
+impl MeshCache {
+    fn get(&mut self, f: &mut Fcam, design: Option<&Value>, body: &str) -> Result<model::BodyMesh, String> {
+        if let Some((d, b, mesh)) = &self.last
+            && d.as_ref() == design
+            && b == body
+        {
+            return Ok(mesh.clone());
+        }
+        self.last = None;
+        let reply = f.conn.call("command", json!({"command": "model.mesh", "params": {"body": body, "tolerance": 0.05}}))?;
+        let mesh = model::BodyMesh::from_reply(&reply)?;
+        self.last = Some((design.cloned(), body.to_owned(), mesh.clone()));
+        Ok(mesh)
+    }
+}
+
+/// Refreshes only the selected body's display mesh. Selection is not part of the design revision,
+/// so the worker also polls this while toolpaths are shown, without replanning the operations.
+fn load_model(f: &mut Fcam, meshes: &mut MeshCache, overview: &mut Overview) {
+    let Some(paths) = overview.paths.as_mut() else { return };
+    paths.model = None;
+    paths.model_error = None;
+    let Some(frame) = paths.work_frame else {
+        paths.model_error = Some("diese FCam-Version liefert keinen work_frame für die Modellvorschau".to_owned());
+        return;
+    };
+    let selection = f.conn.call("command", json!({"command": "selection.get", "params": {"detail": true}}));
+    let selection = match selection {
+        Ok(reply) => reply,
+        Err(e) => {
+            paths.model_error = Some(e);
+            return;
+        }
+    };
+    if model::assembly_selection(&selection) {
+        paths.model_error = Some("Baugruppen werden in der Modellvorschau noch nicht unterstützt; wähle ein Einzelteil".to_owned());
+        return;
+    }
+    let Some(body) = model::selected_body(&selection) else { return };
+    match meshes.get(f, overview.design.as_ref(), &body) {
+        Ok(mesh) => paths.model = Some(mesh.to_work(frame)),
+        Err(e) => paths.model_error = Some(e),
     }
 }
 

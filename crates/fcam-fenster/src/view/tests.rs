@@ -1,7 +1,7 @@
 //! The view's geometry, with values worked out by hand.
 
-use super::{Fit, Projection, bounds, colour, nice_step, pan_for_zoom};
-use crate::model::{PathOperation, Paths, Run, Stock};
+use super::{Fit, Projection, bounds, bounds_with_model, colour, mesh_shape, nice_step, pan_for_zoom};
+use crate::model::{BodyMesh, PathOperation, Paths, Run, Stock};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::collections::BTreeSet;
 
@@ -107,6 +107,51 @@ fn each_projection_shows_its_two_axes() {
     assert_eq!(Projection::Top.project(p), [1.0, 2.0]);
     assert_eq!(Projection::Front.project(p), [1.0, 3.0]);
     assert_eq!(Projection::Side.project(p), [2.0, 3.0]);
+}
+
+fn model() -> BodyMesh {
+    BodyMesh {
+        body: "Test".into(),
+        component: 1,
+        frame: "component-local-mm".into(),
+        positions: vec![[100.0, 100.0, 100.0], [-20.0, -30.0, -40.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        triangles: vec![[2, 3, 4], [2, 3, 5]],
+    }
+}
+
+#[test]
+fn the_model_expands_bounds_only_when_shown() {
+    let mut p = paths();
+    p.model = Some(model());
+    assert_eq!(bounds_with_model(&p, Projection::Top, &BTreeSet::new(), true, true), [-20.0, -30.0, 120.0, 100.0]);
+    assert_eq!(bounds_with_model(&p, Projection::Top, &BTreeSet::new(), true, false), [-5.0, -5.0, 120.0, 80.0]);
+}
+
+#[test]
+fn mesh_triangles_are_shaded_and_sorted_back_to_front() {
+    let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+    let fit = Fit::new([-1.0, -1.0, 2.0, 2.0], rect, 1.0, Vec2::ZERO);
+    let mesh = mesh_shape(&fit, Projection::Top, &model());
+    assert_eq!(mesh.indices, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(mesh.vertices.len(), 6);
+    assert!(mesh.vertices.iter().all(|v| v.pos.x.is_finite() && v.pos.y.is_finite()));
+}
+
+#[test]
+fn the_front_view_paints_nearer_negative_y_triangles_last() {
+    let mesh = BodyMesh {
+        body: "Front".into(),
+        component: 1,
+        frame: "component-local-mm".into(),
+        positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 5.0, 1.0], [1.0, 5.0, 1.0], [0.0, 6.0, 1.0]],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+    };
+    let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+    let fit = Fit::new([-1.0, -1.0, 2.0, 2.0], rect, 1.0, Vec2::ZERO);
+    let mesh = mesh_shape(&fit, Projection::Front, &mesh);
+    let first: f32 = mesh.vertices[..3].iter().map(|v| v.pos.y).sum();
+    let second: f32 = mesh.vertices[3..].iter().map(|v| v.pos.y).sum();
+    assert!(first < second, "nearer Y=0 is painted last: {first} {second}: {:?}", mesh.vertices);
 }
 
 #[test]

@@ -77,7 +77,11 @@ away. The wheel zooms about the cursor, dragging moves the picture, a double cli
 each operation can be hidden in the legend, and pointing at it fades the others. The window asks
 `overview` with `paths: {job, setup}` for this, on every reload, so the view follows each change.
 The paths are planned again from the model, the same way the program is; they are not read back
-from a written program, which FCam checks when it writes one. Arcs come as points within 0.02 mm,
+from a written program, which FCam checks when it writes one. With "Modell" enabled (0.32 on), the body
+selected in SolidCraft also appears as shaded display triangles behind the paths, transformed from
+`model.mesh` into the setup's exact work frame and polled in the background. Assembly occurrences
+are currently refused rather than drawn at a guessed placement. This is not a material-removal or
+collision simulation. Arcs come as points within 0.02 mm,
 to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
 An operation that does not plan says why in the legend, and the others still show.
 "Programm anzeigen" on a setup (window of FCam 0.30) makes the setup's program as "Programm

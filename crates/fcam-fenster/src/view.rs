@@ -4,7 +4,7 @@
 //!
 //! The wheel zooms about the cursor, dragging moves the picture, a double click fits it again.
 
-use crate::model::{PathOperation, Paths, Stock};
+use crate::model::{BodyMesh, PathOperation, Paths, Stock};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use std::collections::BTreeSet;
 
@@ -61,6 +61,8 @@ pub struct ViewState {
     pub rapids: bool,
     /// Draws each cut as wide as its cutter (from above): roughly what the operation takes away.
     pub cutter_width: bool,
+    /// Shows the selected SolidCraft body's display mesh behind the toolpaths.
+    pub show_model: bool,
     /// Operation numbers the user hid.
     pub hidden: BTreeSet<usize>,
     zoom: f32,
@@ -71,7 +73,16 @@ pub struct ViewState {
 
 impl Default for ViewState {
     fn default() -> ViewState {
-        ViewState { projection: Projection::Top, rapids: true, cutter_width: false, hidden: BTreeSet::new(), zoom: 1.0, pan: Vec2::ZERO, shown: None }
+        ViewState {
+            projection: Projection::Top,
+            rapids: true,
+            cutter_width: false,
+            show_model: true,
+            hidden: BTreeSet::new(),
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            shown: None,
+        }
     }
 }
 
@@ -103,6 +114,21 @@ pub fn bounds(paths: &Paths, projection: Projection, hidden: &BTreeSet<usize>, r
         let (lo, hi) = stock_box(stock);
         grow(projection.project(lo));
         grow(projection.project(hi));
+    }
+    b
+}
+
+/// The same bounds, optionally grown around the selected body's display mesh.
+pub fn bounds_with_model(paths: &Paths, projection: Projection, hidden: &BTreeSet<usize>, rapids: bool, show_model: bool) -> [f64; 4] {
+    let mut b = bounds(paths, projection, hidden, rapids);
+    if show_model && let Some(mesh) = &paths.model {
+        for p in &mesh.positions {
+            let q = projection.project(*p);
+            b[0] = b[0].min(q[0]);
+            b[1] = b[1].min(q[1]);
+            b[2] = b[2].max(q[0]);
+            b[3] = b[3].max(q[1]);
+        }
     }
     b
 }
@@ -209,6 +235,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
         ui.checkbox(&mut state.rapids, "Eilgänge");
         ui.add_enabled(state.projection == Projection::Top, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
             .on_hover_text("jeder Schnitt so breit wie sein Fräser: ungefähr, was die Bearbeitung wegnimmt");
+        ui.checkbox(&mut state.show_model, "Modell").on_hover_text("den in SolidCraft ausgewählten Körper hinter den Bahnen zeigen");
         if ui.button("Einpassen").on_hover_text("oder Doppelklick ins Bild").clicked() {
             state.fit_again();
         }
@@ -221,6 +248,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
             }
         }
     });
+    if state.show_model {
+        ui.horizontal_wrapped(|ui| {
+            match &paths.model {
+                Some(mesh) => ui.weak(format!("Modell: {} · {} Dreiecke · Arbeitskoordinaten der Aufspannung", mesh.body, mesh.triangles.len())),
+                None => ui.weak("Modell in SolidCraft auswählen; die Bahnen bleiben unverändert"),
+            };
+            if let Some(e) = &paths.model_error {
+                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("Modell: {e}"));
+            }
+        });
+    }
     let size = ui.available_size().max(Vec2::new(120.0, 120.0));
     let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
     let rect = response.rect;
@@ -239,10 +277,15 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
             state.zoom = zoom;
         }
     }
-    let b = bounds(paths, state.projection, &state.hidden, state.rapids);
+    let b = bounds_with_model(paths, state.projection, &state.hidden, state.rapids, state.show_model);
     let fit = Fit::new(b, rect, state.zoom, state.pan);
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
     let step = grid(&painter, &fit, rect, ui.visuals().weak_text_color().gamma_multiply(0.25));
+    if state.show_model
+        && let Some(mesh) = &paths.model
+    {
+        draw_mesh(&painter, &fit, state.projection, mesh);
+    }
     if let Some(stock) = &paths.stock {
         draw_stock(&painter, &fit, state.projection, stock, ui.visuals().text_color());
     }
@@ -310,6 +353,56 @@ fn grid(painter: &egui::Painter, fit: &Fit, rect: Rect, colour: Color32) -> f64 
         v += step;
     }
     step
+}
+
+/// Filled display triangles, shaded by their facing and painted back to front. This is display
+/// geometry only, never a claim of stock removal or collision verification.
+fn draw_mesh(painter: &egui::Painter, fit: &Fit, projection: Projection, mesh: &BodyMesh) {
+    painter.add(mesh_shape(fit, projection, mesh));
+}
+
+/// Builds the shaded display mesh separately so its projection and ordering can be tested.
+fn mesh_shape(fit: &Fit, projection: Projection, mesh: &BodyMesh) -> egui::Mesh {
+    let axis = match projection {
+        Projection::Top => 2,
+        Projection::Front => 1,
+        Projection::Side => 0,
+    };
+    let mut shaded = Vec::with_capacity(mesh.triangles.len());
+    for tri in &mesh.triangles {
+        let (Some(a), Some(b), Some(c)) = (
+            tri.first().and_then(|i| mesh.positions.get(*i as usize)),
+            tri.get(1).and_then(|i| mesh.positions.get(*i as usize)),
+            tri.get(2).and_then(|i| mesh.positions.get(*i as usize)),
+        ) else {
+            continue;
+        };
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let normal = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let length2 = normal.iter().map(|n| n * n).sum::<f64>();
+        if length2 <= 1e-18 {
+            continue;
+        }
+        let depth = (a[axis] + b[axis] + c[axis]) / 3.0;
+        let facing = normal[axis].abs() / length2.sqrt();
+        // Light enough that the dashed grey rapids and the paths stay readable on top of it.
+        let colour = Color32::from_rgb(100, 120, 150).gamma_multiply((0.05 + 0.13 * facing) as f32);
+        let points = [fit.to_screen(projection.project(*a)), fit.to_screen(projection.project(*b)), fit.to_screen(projection.project(*c))];
+        shaded.push((depth, points, colour));
+    }
+    shaded.sort_by(|a, b| match projection {
+        Projection::Top | Projection::Side => a.0.total_cmp(&b.0),
+        // Front looks from -Y: nearer triangles have smaller Y and must be painted last.
+        Projection::Front => b.0.total_cmp(&a.0),
+    });
+    let mut out = egui::Mesh::default();
+    for (_, points, colour) in shaded {
+        let base = out.vertices.len() as u32;
+        out.vertices.extend(points.map(|pos| egui::epaint::Vertex { pos, uv: Pos2::ZERO, color: colour }));
+        out.indices.extend([base, base + 1, base + 2]);
+    }
+    out
 }
 
 fn draw_stock(painter: &egui::Painter, fit: &Fit, projection: Projection, stock: &Stock, colour: Color32) {

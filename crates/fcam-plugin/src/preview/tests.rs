@@ -336,6 +336,7 @@ fn the_window_gets_each_operations_path_in_work_coordinates() {
     let out = paths(&mut host, None);
     assert!(out.get("error").is_none(), "{out}");
     assert_eq!(out["job"], "Platte");
+    assert_eq!(out["work_frame"], json!({"zero": [10.0, 20.0, 5.0], "axes": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}));
     let ops = out["operations"].as_array().unwrap();
     assert_eq!(ops.len(), 2, "every operation in order, the skipped one too");
     assert_eq!(ops[1]["skip"], json!(true));

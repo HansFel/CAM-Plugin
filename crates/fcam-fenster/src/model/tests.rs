@@ -1,6 +1,44 @@
 use super::*;
 
 #[test]
+fn the_selection_names_the_first_selected_body() {
+    assert_eq!(selected_body(&json!({"count": 0, "items": []})), None);
+    assert_eq!(selected_body(&json!({"items": [{"kind": "face", "body": "Body 17"}]})), Some("Body 17".to_owned()));
+    assert_eq!(selected_body(&json!({"items": [{"type": "body", "name": "Body 18"}]})), Some("Body 18".to_owned()));
+}
+
+#[test]
+fn assembly_selection_is_refused_instead_of_drawing_the_component_at_the_origin() {
+    assert!(assembly_selection(&json!({"items": [{"kind": "body", "source_body": "Part"}]})));
+    assert!(assembly_selection(&json!({"items": [{"kind": "body", "occurrence_path": ["Asm", "Part"]}]})));
+    assert!(!assembly_selection(&json!({"items": [{"kind": "body", "name": "Part", "occurrence_path": []}]})));
+}
+
+#[test]
+fn the_model_is_transformed_into_the_setups_work_frame() {
+    let frame = WorkFrame { zero: [50.0, 0.0, 20.0], axes: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] };
+    let reply = json!({"body": "B", "component": 1, "frame": "component-local-mm",
+        "positions": [[50, 0, 20], [60, 0, 20], [50, 10, 20]], "triangles": [[0, 1, 2]]});
+    let mesh = BodyMesh::from_reply(&reply).unwrap().to_work(frame);
+    assert_eq!(mesh.positions, vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 0.0]]);
+    assert_eq!(mesh.frame, "work-mm");
+}
+
+#[test]
+fn the_model_mesh_is_checked_before_it_is_drawn() {
+    let reply = json!({"body": "Box", "component": 1, "frame": "component-local-mm",
+        "positions": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "triangles": [[0, 1, 2]]});
+    let mesh = BodyMesh::from_reply(&reply).unwrap();
+    assert_eq!((mesh.body.as_str(), mesh.positions.len(), mesh.triangles.len()), ("Box", 3, 1));
+    let mut bad = reply.clone();
+    bad["triangles"] = json!([[0, 1, 3]]);
+    assert!(BodyMesh::from_reply(&bad).unwrap_err().contains("fehlenden Punkt"));
+    let mut bad = reply.clone();
+    bad["positions"] = json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, f64::NAN, 0.0]]);
+    assert!(BodyMesh::from_reply(&bad).is_err());
+}
+
+#[test]
 fn guided_forms_never_reuse_a_job_or_setup_name() {
     let mut data = sample();
     data["data"]["jobs"][0]["setups"][0]["form"] = json!({"post": "fanuc", "work_offset": 2});
