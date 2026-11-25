@@ -16,6 +16,7 @@
 //! deletion are in the same transaction as the drawing; the host commits it only when the entry
 //! succeeds, so a refused call changes nothing.
 
+use fcam_core::{Move, Program, SimReport, ToolKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
@@ -234,6 +235,13 @@ pub(crate) struct PathsRequest {
     /// By default the job's current setup.
     #[serde(default)]
     pub(crate) setup: Option<String>,
+    /// Also cut the planned operations from the stock as a height field, for the window's
+    /// material-removal view. Off by default so an ordinary path reload stays cheap.
+    #[serde(default)]
+    pub(crate) simulate: bool,
+    /// Simulation grid size in mm; empty picks one from the stock's area.
+    #[serde(default)]
+    pub(crate) cell: Option<f64>,
 }
 
 /// The planned toolpaths of one setup, for the FCam window's view: in work coordinates (the
@@ -254,10 +262,14 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     let s = job.setup_index(request.setup.as_deref())?;
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let zero = job::setup_zero(host, &job, s)?;
-    // The stock is drawn when it resolves; a job without a model has none to show.
-    let stock = job::setup_stock(host, &job, s).map(|shape| stock_view(&shape, zero, setup.orientation)).unwrap_or(Value::Null);
+    // The stock is drawn when it resolves; a job without a model has none to show. A requested
+    // simulation reports that failure instead of silently pretending there was no stock.
+    let stock_shape = job::setup_stock(host, &job, s);
+    let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.orientation)).unwrap_or(Value::Null);
     let mut left = MAX_VIEW_POINTS;
     let mut operations = Vec::new();
+    let mut planned_operations = Vec::new();
+    let mut incomplete = false;
     for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
         let mut row = json!({"number": number, "name": op.name});
@@ -270,7 +282,10 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         let planned = job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
             .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params));
         match planned {
-            Err(e) => row["error"] = json!(e.reason),
+            Err(e) => {
+                incomplete = true;
+                row["error"] = json!(e.reason);
+            }
             Ok(planned) => {
                 let mut runs = Vec::new();
                 let mut tools = Vec::new();
@@ -295,10 +310,22 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                 } else {
                     row["runs"] = json!(runs);
                 }
+                if request.simulate {
+                    planned_operations.push((number, op.name.clone(), planned.program));
+                }
             }
         }
         operations.push(row);
     }
+    let simulation = if request.simulate {
+        Some(match stock_shape {
+            Ok(shape) => simulate_stock(&shape, zero, setup.orientation, request.cell, &planned_operations, incomplete)
+                .unwrap_or_else(|e| json!({"error": e.reason, "complete": false})),
+            Err(e) => json!({"error": e.reason, "complete": false}),
+        })
+    } else {
+        None
+    };
     Ok(json!({
         "job": job.name,
         "setup": setup.name,
@@ -307,7 +334,136 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         "stock": stock,
         "operations": operations,
         "points": MAX_VIEW_POINTS - left,
+        "simulation": simulation,
     }))
+}
+
+/// Most cells the automatic simulation grid aims for. The window runs this off its UI thread.
+const SIM_CELLS: f64 = 250_000.0;
+/// A bounded mesh leaves room for the toolpaths in the host's 1 MiB reply limit.
+const MAX_SIM_TRIANGLES: usize = 1200;
+
+/// Cuts the already planned operations from the stock in job order. This is deliberately a
+/// height-field simulation: it checks rapids through stock and material above the flutes, not
+/// fixtures, holders, undercuts or collisions with the finished part.
+fn simulate_stock(
+    shape: &StockShape,
+    zero: [f64; 3],
+    turn: Orientation,
+    requested_cell: Option<f64>,
+    planned: &[(usize, String, Program)],
+    incomplete: bool,
+) -> Result<Value, EntryError> {
+    let shape = stock_in_work(shape, zero, turn)?;
+    let (min, max) = shape.min_max();
+    let automatic = (((max[0] - min[0]) * (max[1] - min[1])) / SIM_CELLS).sqrt().max(0.05);
+    let cell = match requested_cell {
+        Some(cell) if cell.is_finite() && cell >= 0.05 => cell,
+        Some(_) => return Err(refuse("cell", "die Zellgröße der Simulation muss endlich und mindestens 0,05 mm sein")),
+        None => automatic,
+    };
+    let mut stock = shape.stock_map(cell)?;
+    let through = min[2] - 0.01;
+    let mut removed = 0.0;
+    let mut rows = Vec::new();
+    let mut warnings = Vec::new();
+    for (number, name, program) in planned {
+        let mut report = SimReport::default();
+        for operation in &program.operations {
+            let mut path = operation.path.clone();
+            // A torch cuts above the sheet but through it: represent that cut in the height field.
+            if operation.tool.kind == ToolKind::Plasma {
+                for movement in &mut path.moves {
+                    if let Move::Feed { to, .. } | Move::Arc { to, .. } = movement {
+                        to.z = through;
+                    }
+                }
+            }
+            // Start at the first move's target so no motion before the operation is invented.
+            let Some(start) = path.moves.iter().find_map(Move::target) else { continue };
+            let one = stock
+                .cut(&operation.tool, &path, start)
+                .map_err(|e| refuse("paths", format!("Materialsimulation von Bearbeitung {number} ({name}): {e}")))?;
+            report.removed += one.removed;
+            report.rapid_hits.extend(one.rapid_hits);
+            report.too_deep.extend(one.too_deep);
+        }
+        removed += report.removed;
+        if !report.rapid_hits.is_empty() {
+            warnings.push(format!("Bearbeitung {number} ({name}): {} Eilgänge durch Material", report.rapid_hits.len()));
+        }
+        if !report.too_deep.is_empty() {
+            warnings
+                .push(format!("Bearbeitung {number} ({name}): {} Schnitte erreichen Material oberhalb der Schneidenlänge", report.too_deep.len()));
+        }
+        if !(report.removed > 1e-9) {
+            warnings.push(format!("Bearbeitung {number} ({name}) nimmt bei {cell} mm Zellgröße kein Material ab; Erreichbarkeit und Aufmaß prüfen"));
+        }
+        rows.push(json!({
+            "number": number,
+            "name": name,
+            "removed": report.removed,
+            "rapid_hits": report.rapid_hits,
+            "too_deep": report.too_deep,
+        }));
+    }
+    if incomplete {
+        warnings.push("Simulation unvollständig: mindestens eine Bearbeitung konnte nicht geplant werden".to_owned());
+    }
+    let (positions, _normals, indices) = stock.mesh(MAX_SIM_TRIANGLES);
+    let positions: Vec<[f64; 3]> = positions.iter().map(|p| p.map(|v| round3(f64::from(v)))).collect();
+    // A trailing partial triangle (never expected) is dropped, as `chunks_exact` did.
+    let triangles: Vec<[u32; 3]> = indices.as_chunks::<3>().0.to_vec();
+    Ok(json!({
+        "cell": cell,
+        "removed": removed,
+        "complete": !incomplete,
+        "operations": rows,
+        "warnings": warnings,
+        "mesh": {"positions": positions, "triangles": triangles},
+    }))
+}
+
+/// The exact stock in the setup's work frame. A signed axis permutation turns a box into another
+/// box. A bar or tube remains exact only while its axis is the setup's Z; otherwise a height field
+/// would be the wrong representation and the simulation says so.
+fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Result<StockShape, EntryError> {
+    let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
+    match *shape {
+        StockShape::Box { min, max } => {
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for corner in 0..8 {
+                let point = work([
+                    if corner & 1 == 0 { min[0] } else { max[0] },
+                    if corner & 2 == 0 { min[1] } else { max[1] },
+                    if corner & 4 == 0 { min[2] } else { max[2] },
+                ]);
+                for axis in 0..3 {
+                    lo[axis] = lo[axis].min(point[axis]);
+                    hi[axis] = hi[axis].max(point[axis]);
+                }
+            }
+            Ok(StockShape::Box { min: lo, max: hi })
+        }
+        StockShape::Round { center, radius, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+            let a = work([center[0], center[1], z0]);
+            let b = work([center[0], center[1], z1]);
+            Ok(StockShape::Round { center: [a[0], a[1]], radius, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
+        }
+        StockShape::Tube { center, outer, inner, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+            let a = work([center[0], center[1], z0]);
+            let b = work([center[0], center[1], z1]);
+            Ok(StockShape::Tube { center: [a[0], a[1]], outer, inner, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
+        }
+        StockShape::Round { .. } | StockShape::Tube { .. } => {
+            Err(refuse("paths", "ein Rundstab oder Rohr quer zur Werkzeugachse kann nicht als Höhenfeld simuliert werden; nimm dafür einen Kasten"))
+        }
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
 }
 
 /// The points split into runs at feed and rapid; each run starts where its first move began (the

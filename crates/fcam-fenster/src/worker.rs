@@ -27,6 +27,8 @@ pub enum Request {
     Refresh,
     /// Show this setup's toolpaths from now on (with every reload), or none.
     ShowPaths(Option<PathsFor>),
+    /// Ask for the material-removal simulation of the shown paths with every reload, or not.
+    Simulate(bool),
     Act(Action),
     /// The event connection of generation `n` ended: the app closed or restarted.
     Lost(u64),
@@ -43,6 +45,8 @@ pub enum Update {
     Busy(bool),
     /// The paths are not shown any more (the installed FCam has none).
     PathsOff,
+    /// The simulation is on or off now: off again when the installed FCam cannot simulate.
+    Simulation(bool),
     /// A setup's program, made or written.
     Program(Box<Program>),
 }
@@ -61,6 +65,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut watch_files_until: Option<Instant> = None;
     let mut paths_for: Option<PathsFor> = None;
     let mut meshes = MeshCache::default();
+    let mut simulate = false;
     loop {
         if fcam.is_none() {
             match connect(port) {
@@ -87,7 +92,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 let mut model_refreshed = false;
                 if watch_files_until.is_some_and(|t| Instant::now() < t)
                     && let Some(f) = fcam.as_mut()
-                    && let Ok(mut overview) = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r))
+                    && let Ok(mut overview) = f.run("overview", overview_params(paths_for.as_ref(), simulate), None).and_then(|r| model::parse(&r))
                 {
                     let unchanged = shown.as_ref().is_some_and(|before| {
                         let mut before = before.clone();
@@ -135,6 +140,10 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     paths_for = p;
                     refresh = true;
                 }
+                Request::Simulate(enabled) => {
+                    simulate = enabled;
+                    refresh = true;
+                }
                 Request::Lost(g) if g == generation => {
                     fcam = None;
                     design = None;
@@ -175,7 +184,21 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             if paths_for.is_some() {
                 send(Update::Busy(true));
             }
-            let mut loaded = f.run("overview", overview_params(paths_for.as_ref()), None).and_then(|r| model::parse(&r));
+            let mut loaded = f.run("overview", overview_params(paths_for.as_ref(), simulate), None).and_then(|r| model::parse(&r));
+            // An FCam before 0.33 refuses `paths.simulate`: drop only the simulation, before the
+            // check below would read the same refusal as "no paths" and close the whole view.
+            if let Err(e) = &loaded
+                && simulate
+                && e.contains("simulate")
+            {
+                simulate = false;
+                send(Update::Simulation(false));
+                send(Update::Message {
+                    ok: false,
+                    text: "Dieses FCam kann noch keine Materialabtragssimulation (ab 0.33); die Bahnen bleiben sichtbar".to_owned(),
+                });
+                loaded = f.run("overview", overview_params(paths_for.as_ref(), false), None).and_then(|r| model::parse(&r));
+            }
             if paths_for.is_some() {
                 send(Update::Busy(false));
             }
@@ -187,7 +210,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 paths_for = None;
                 send(Update::Message { ok: false, text: "Die Bahnen-Ansicht braucht FCam 0.28 oder neuer".to_owned() });
                 send(Update::PathsOff);
-                loaded = f.run("overview", overview_params(None), None).and_then(|r| model::parse(&r));
+                loaded = f.run("overview", overview_params(None, false), None).and_then(|r| model::parse(&r));
             }
             match loaded {
                 Ok(overview) => {
@@ -210,8 +233,11 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
 }
 
 /// The overview's fields: the tree as data, and the toolpaths of `paths` when the window shows them.
-pub fn overview_params(paths: Option<&PathsFor>) -> Value {
+/// `simulate` is sent only when on: an FCam before the simulation (0.28 to 0.32) refuses the
+/// unknown field, and its toolpath view must keep working unchanged while the box is off.
+pub fn overview_params(paths: Option<&PathsFor>, simulate: bool) -> Value {
     match paths {
+        Some(p) if simulate => json!({"data": true, "paths": {"job": p.job, "setup": p.setup, "simulate": true}}),
         Some(p) => json!({"data": true, "paths": {"job": p.job, "setup": p.setup}}),
         None => json!({"data": true}),
     }

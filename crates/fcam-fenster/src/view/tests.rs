@@ -1,7 +1,10 @@
 //! The view's geometry, with values worked out by hand.
 
-use super::{Fit, Projection, bounds, bounds_with_model, colour, mesh_shape, nice_step, pan_for_zoom};
-use crate::model::{BodyMesh, PathOperation, Paths, Run, Stock};
+use super::{
+    BODY, Fit, Projection, STOCK_LEFT, ViewState, bounds, bounds_with_model, colour, mesh_shape, nice_step, pan_for_zoom, shaded_mesh,
+    simulation_lines,
+};
+use crate::model::{BodyMesh, PathOperation, Paths, Run, Simulation, Stock};
 use eframe::egui::{Pos2, Rect, Vec2};
 use std::collections::BTreeSet;
 
@@ -155,9 +158,68 @@ fn the_front_view_paints_nearer_negative_y_triangles_last() {
 }
 
 #[test]
+fn the_simulation_is_off_until_the_user_asks_for_it() {
+    assert!(!ViewState::default().simulate, "a simulation costs a run of every operation");
+}
+
+#[test]
+fn the_simulation_summary_names_volume_cell_and_its_limits() {
+    let sim = Simulation { cell: 0.25, removed: 12_345.0, complete: true, ..Simulation::default() };
+    let (summary, problems) = simulation_lines(Some(&sim));
+    assert_eq!(summary, "Simulation: 12.345 cm³ abgetragen · Zelle 0.25 mm · Höhenfeld, keine Kollisionsprüfung");
+    assert!(problems.is_empty());
+}
+
+#[test]
+fn an_incomplete_simulation_says_so_and_shows_its_warnings() {
+    let sim = Simulation {
+        cell: 0.5,
+        removed: 1000.0,
+        complete: false,
+        warnings: vec!["Bearbeitung 2 (Tasche): 3 Eilgänge durch Material".into()],
+        ..Simulation::default()
+    };
+    let (summary, problems) = simulation_lines(Some(&sim));
+    assert!(summary.contains("unvollständig"), "{summary}");
+    assert_eq!(problems, vec!["Bearbeitung 2 (Tasche): 3 Eilgänge durch Material".to_owned()]);
+}
+
+#[test]
+fn a_failed_simulation_shows_why_and_no_volume() {
+    let sim = Simulation { error: Some("kein Rohteil".into()), ..Simulation::default() };
+    let (summary, problems) = simulation_lines(Some(&sim));
+    assert_eq!(summary, "Simulation: nicht möglich");
+    assert_eq!(problems, vec!["Simulation: kein Rohteil".to_owned()]);
+    assert_eq!(simulation_lines(None).0, "Simulation: wird berechnet …");
+}
+
+#[test]
+fn the_stock_left_mesh_skips_triangles_with_missing_points() {
+    let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+    let fit = Fit::new([-1.0, -1.0, 2.0, 2.0], rect, 1.0, Vec2::ZERO);
+    let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let mesh = shaded_mesh(&fit, Projection::Top, &positions, &[[0, 1, 2], [0, 1, 7]], STOCK_LEFT);
+    assert_eq!(mesh.indices, vec![0, 1, 2], "the triangle naming point 7 is left out");
+}
+
+#[test]
 fn an_operation_keeps_its_colour_and_neighbours_differ() {
     assert_eq!(colour(3), colour(3));
     assert_ne!(colour(1), colour(2));
     assert_eq!(colour(1), colour(9), "eight colours, then again");
     assert_eq!(colour(0), colour(1), "no panic on 0");
+}
+
+#[test]
+fn the_body_keeps_its_light_tint_and_the_stock_left_differs() {
+    // A triangle square to the view from above takes the full tint: ambient + facing.
+    let rect = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(400.0, 400.0));
+    let fit = Fit::new([-1.0, -1.0, 2.0, 2.0], rect, 1.0, Vec2::ZERO);
+    let flat = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+    let tint = |shade| shaded_mesh(&fit, Projection::Top, &flat, &[[0, 1, 2]], shade).vertices[0].color;
+    // The 0.32 tint keeps the dashed rapids readable on the body; the simulation must not undo it.
+    assert_eq!(tint(BODY), eframe::egui::Color32::from_rgb(100, 120, 150).gamma_multiply(0.05 + 0.13));
+    assert_ne!(tint(BODY), tint(STOCK_LEFT));
+    // The stock left is drawn under the paths too, so it stays as faint as the body.
+    assert!(tint(STOCK_LEFT).a() <= eframe::egui::Color32::WHITE.gamma_multiply(0.25).a(), "{:?}", tint(STOCK_LEFT));
 }

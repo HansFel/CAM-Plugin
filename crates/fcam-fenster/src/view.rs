@@ -4,7 +4,7 @@
 //!
 //! The wheel zooms about the cursor, dragging moves the picture, a double click fits it again.
 
-use crate::model::{BodyMesh, PathOperation, Paths, Stock};
+use crate::model::{BodyMesh, PathOperation, Paths, Simulation, Stock};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use std::collections::BTreeSet;
 
@@ -63,6 +63,10 @@ pub struct ViewState {
     pub cutter_width: bool,
     /// Shows the selected SolidCraft body's display mesh behind the toolpaths.
     pub show_model: bool,
+    /// Asks FCam for the height-field material-removal simulation with every reload. Off by
+    /// default: it costs a run of every planned operation. The worker turns it off again when the
+    /// installed FCam cannot simulate (`Update::Simulation`).
+    pub simulate: bool,
     /// Operation numbers the user hid.
     pub hidden: BTreeSet<usize>,
     zoom: f32,
@@ -78,6 +82,7 @@ impl Default for ViewState {
             rapids: true,
             cutter_width: false,
             show_model: true,
+            simulate: false,
             hidden: BTreeSet::new(),
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -200,18 +205,19 @@ pub fn colour(number: usize) -> Color32 {
     PALETTE[number.saturating_sub(1) % PALETTE.len()]
 }
 
-/// The view: its controls, the operations to show or hide, and the picture.
-pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
+/// The view: its controls, the operations to show or hide, and the picture. Returns the new
+/// state of the "Simulation" box when the user switched it, so the worker can ask again.
+pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> Option<bool> {
     let Some(paths) = paths else {
         ui.weak("lade die Bahnen …");
         // The panel keeps the height its content takes: the view holds its place while it loads.
         ui.allocate_space(ui.available_size());
-        return;
+        return None;
     };
     if let Some(e) = &paths.error {
         ui.colored_label(Color32::from_rgb(200, 70, 50), format!("Bahnen: {e}"));
         ui.allocate_space(ui.available_size());
-        return;
+        return None;
     }
     let key = (paths.job.clone(), paths.setup.clone(), state.projection);
     if state.shown.as_ref() != Some(&key) {
@@ -228,6 +234,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
              Das ist nicht das geschriebene Programm zurückgelesen; das prüft FCam beim Schreiben.",
         );
     });
+    let mut toggled = None;
     ui.horizontal_wrapped(|ui| {
         for p in Projection::ALL {
             ui.selectable_value(&mut state.projection, p, p.label());
@@ -236,6 +243,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
         ui.add_enabled(state.projection == Projection::Top, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
             .on_hover_text("jeder Schnitt so breit wie sein Fräser: ungefähr, was die Bearbeitung wegnimmt");
         ui.checkbox(&mut state.show_model, "Modell").on_hover_text("den in SolidCraft ausgewählten Körper hinter den Bahnen zeigen");
+        if ui
+            .checkbox(&mut state.simulate, "Simulation")
+            .on_hover_text(
+                "Materialabtrag als Höhenfeld: das Restmaterial nach allen Bearbeitungen, Eilgänge durch Material \
+                 und Schnitte über der Schneidenlänge. Keine Prüfung von Spannmitteln, Halter oder Hinterschnitten.",
+            )
+            .changed()
+        {
+            toggled = Some(state.simulate);
+        }
         if ui.button("Einpassen").on_hover_text("oder Doppelklick ins Bild").clicked() {
             state.fit_again();
         }
@@ -258,6 +275,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
                 ui.colored_label(Color32::from_rgb(200, 70, 50), format!("Modell: {e}"));
             }
         });
+    }
+    let simulation = if state.simulate { paths.simulation.as_ref() } else { None };
+    if state.simulate {
+        let (summary, problems) = simulation_lines(simulation);
+        ui.horizontal_wrapped(|ui| {
+            ui.weak(summary);
+        });
+        for p in problems {
+            ui.colored_label(Color32::from_rgb(200, 70, 50), p);
+        }
     }
     let size = ui.available_size().max(Vec2::new(120.0, 120.0));
     let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
@@ -286,6 +313,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
     {
         draw_mesh(&painter, &fit, state.projection, mesh);
     }
+    if let Some(left) = simulation.and_then(|s| s.mesh.as_ref()) {
+        painter.add(shaded_mesh(&fit, state.projection, &left.positions, &left.triangles, STOCK_LEFT));
+    }
     if let Some(stock) = &paths.stock {
         draw_stock(&painter, &fit, state.projection, stock, ui.visuals().text_color());
     }
@@ -301,6 +331,24 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) {
         corner = format!("{across} {:.2}  {up} {:.2}   ·   {corner}", q[0], q[1]);
     }
     painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, corner, FontId::monospace(12.0), ui.visuals().text_color());
+    toggled
+}
+
+/// The simulation's one-line summary and the lines to show in red: its failure, its warnings.
+/// `None` is a reply without a simulation yet (still loading, or an FCam that has none).
+pub fn simulation_lines(simulation: Option<&Simulation>) -> (String, Vec<String>) {
+    let Some(s) = simulation else {
+        return ("Simulation: wird berechnet …".to_owned(), Vec::new());
+    };
+    if let Some(e) = &s.error {
+        return ("Simulation: nicht möglich".to_owned(), vec![format!("Simulation: {e}")]);
+    }
+    let mut summary = format!("Simulation: {} cm³ abgetragen · Zelle {} mm", trim(s.removed / 1000.0), trim(s.cell));
+    if !s.complete {
+        summary.push_str(" · unvollständig");
+    }
+    summary.push_str(" · Höhenfeld, keine Kollisionsprüfung");
+    (summary, s.warnings.clone())
 }
 
 /// One operation's entry in the legend: its colour, a box to show or hide it, and why it has no
@@ -363,18 +411,36 @@ fn draw_mesh(painter: &egui::Painter, fit: &Fit, projection: Projection, mesh: &
 
 /// Builds the shaded display mesh separately so its projection and ordering can be tested.
 fn mesh_shape(fit: &Fit, projection: Projection, mesh: &BodyMesh) -> egui::Mesh {
+    shaded_mesh(fit, projection, &mesh.positions, &mesh.triangles, BODY)
+}
+
+/// How a display mesh is tinted: its base colour, times `ambient + facing · (how square the
+/// triangle faces the viewer)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shade {
+    pub base: Color32,
+    pub ambient: f32,
+    pub facing: f32,
+}
+
+/// The selected body: light enough that the dashed grey rapids and the paths stay readable on top
+/// of it (0.32).
+pub(crate) const BODY: Shade = Shade { base: Color32::from_rgb(100, 120, 150), ambient: 0.05, facing: 0.13 };
+
+/// The simulated stock left: warm so it stands apart from the body, and as light, for the paths.
+pub(crate) const STOCK_LEFT: Shade = Shade { base: Color32::from_rgb(190, 150, 95), ambient: 0.06, facing: 0.16 };
+
+/// Any display triangles (the body, the simulated stock left), shaded by their facing and sorted
+/// back to front. A triangle naming a missing point is skipped, never a panic.
+fn shaded_mesh(fit: &Fit, projection: Projection, positions: &[[f64; 3]], triangles: &[[u32; 3]], shade: Shade) -> egui::Mesh {
     let axis = match projection {
         Projection::Top => 2,
         Projection::Front => 1,
         Projection::Side => 0,
     };
-    let mut shaded = Vec::with_capacity(mesh.triangles.len());
-    for tri in &mesh.triangles {
-        let (Some(a), Some(b), Some(c)) = (
-            tri.first().and_then(|i| mesh.positions.get(*i as usize)),
-            tri.get(1).and_then(|i| mesh.positions.get(*i as usize)),
-            tri.get(2).and_then(|i| mesh.positions.get(*i as usize)),
-        ) else {
+    let mut shaded = Vec::with_capacity(triangles.len());
+    for tri in triangles {
+        let (Some(a), Some(b), Some(c)) = (positions.get(tri[0] as usize), positions.get(tri[1] as usize), positions.get(tri[2] as usize)) else {
             continue;
         };
         let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
@@ -386,8 +452,7 @@ fn mesh_shape(fit: &Fit, projection: Projection, mesh: &BodyMesh) -> egui::Mesh 
         }
         let depth = (a[axis] + b[axis] + c[axis]) / 3.0;
         let facing = normal[axis].abs() / length2.sqrt();
-        // Light enough that the dashed grey rapids and the paths stay readable on top of it.
-        let colour = Color32::from_rgb(100, 120, 150).gamma_multiply((0.05 + 0.13 * facing) as f32);
+        let colour = shade.base.gamma_multiply(shade.ambient + shade.facing * facing as f32);
         let points = [fit.to_screen(projection.project(*a)), fit.to_screen(projection.project(*b)), fit.to_screen(projection.project(*c))];
         shaded.push((depth, points, colour));
     }

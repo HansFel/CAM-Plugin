@@ -78,6 +78,7 @@ impl FcamWindow {
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
                 Update::PathsOff => self.paths_for = None,
+                Update::Simulation(enabled) => self.view.simulate = enabled,
                 Update::Program(p) => {
                     self.program = Some(*p);
                     self.program_query.clear();
@@ -168,7 +169,9 @@ impl eframe::App for FcamWindow {
                         close = true;
                     }
                 });
-                view::show(ui, &mut self.view, paths.as_ref());
+                if let Some(enabled) = view::show(ui, &mut self.view, paths.as_ref()) {
+                    let _ = self.requests.send(Request::Simulate(enabled));
+                }
             });
             if close {
                 self.show_paths(None);

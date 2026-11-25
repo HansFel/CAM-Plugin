@@ -80,8 +80,20 @@ The paths are planned again from the model, the same way the program is; they ar
 from a written program, which FCam checks when it writes one. With "Modell" enabled (0.32 on), the body
 selected in SolidCraft also appears as shaded display triangles behind the paths, transformed from
 `model.mesh` into the setup's exact work frame and polled in the background. Assembly occurrences
-are currently refused rather than drawn at a guessed placement. This is not a material-removal or
-collision simulation. Arcs come as points within 0.02 mm,
+are currently refused rather than drawn at a guessed placement. The body is display geometry, not a
+collision check.
+
+With "Simulation" enabled (0.33 on; off by default, since it runs every planned operation again)
+the window adds `simulate: true` to `paths`, and FCam also cuts the planned operations from the
+setup's stock in job order as a height field (`fcam-core`'s stock map, about 250 000 cells, or
+`cell` in mm, at least 0.05). The reply's `simulation` gives the volume removed in all and per
+operation, the moves where a rapid runs through stock or material reaches above the flutes, a
+warning for each, and the stock left as at most 1200 display triangles in work millimetres, which
+the window draws in a warm tint behind the paths and checks before it draws (bounds, finite points,
+indices). An operation that does not plan makes the simulation "unvollständig". It checks no
+fixtures, holders, undercuts or the finished part, and a bar or tube across the tool axis is
+refused. An FCam before 0.33 refuses the field: the window then turns the box off and keeps the
+paths. Arcs come as points within 0.02 mm,
 to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
 An operation that does not plan says why in the legend, and the others still show.
 "Programm anzeigen" on a setup (window of FCam 0.30) makes the setup's program as "Programm

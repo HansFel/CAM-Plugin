@@ -181,7 +181,43 @@ fn the_paths_of_fcam_028_are_read_with_the_tree() {
 #[test]
 fn the_overview_asks_for_the_paths_only_while_they_are_shown() {
     use crate::worker::{PathsFor, overview_params};
-    assert_eq!(overview_params(None), json!({"data": true}));
+    assert_eq!(overview_params(None, false), json!({"data": true}));
+    assert_eq!(overview_params(None, true), json!({"data": true}), "no paths, nothing to simulate");
     let p = PathsFor { job: "Platte".into(), setup: "Aufspannung 2".into() };
-    assert_eq!(overview_params(Some(&p)), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2"}}));
+    assert_eq!(overview_params(Some(&p), false), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2"}}));
+}
+
+#[test]
+fn the_simulation_is_asked_for_only_when_switched_on() {
+    use crate::worker::{PathsFor, overview_params};
+    let p = PathsFor { job: "Platte".into(), setup: "Aufspannung 2".into() };
+    assert_eq!(overview_params(Some(&p), true), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2", "simulate": true}}));
+    // Off sends exactly what FCam 0.28 to 0.32 understand.
+    assert!(overview_params(Some(&p), false)["paths"].get("simulate").is_none());
+}
+
+fn simulated(mesh: Value) -> Value {
+    json!({"data": {"format": "fcam-overview", "version": 1, "jobs": [],
+        "paths": {"job": "Platte", "setup": "Aufspannung 1", "operations": [],
+            "simulation": {"cell": 0.5, "removed": 2000.0, "complete": true, "warnings": [], "mesh": mesh}}}})
+}
+
+#[test]
+fn a_sound_simulated_stock_is_kept() {
+    let o = parse(&simulated(json!({"positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "triangles": [[0, 1, 2]]}))).unwrap();
+    let sim = o.paths.unwrap().simulation.unwrap();
+    assert_eq!(sim.mesh.unwrap().triangles, vec![[0, 1, 2]]);
+    assert!(sim.warnings.is_empty());
+}
+
+#[test]
+fn a_simulated_stock_naming_a_missing_point_is_dropped_and_said() {
+    let o = parse(&simulated(json!({"positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "triangles": [[0, 1, 9]]}))).unwrap();
+    let paths = o.paths.unwrap();
+    let sim = paths.simulation.unwrap();
+    assert!(sim.mesh.is_none(), "unchecked host indices are never drawn");
+    assert_eq!(sim.removed, 2000.0, "the numbers still show");
+    assert!(sim.warnings.iter().any(|w| w.contains("fehlenden Punkt")), "{:?}", sim.warnings);
+    let empty = parse(&simulated(json!({"positions": [], "triangles": []}))).unwrap();
+    assert!(empty.paths.unwrap().simulation.unwrap().mesh.is_none());
 }

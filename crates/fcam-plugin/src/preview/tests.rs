@@ -313,7 +313,7 @@ fn a_zero_on_the_stock_box_is_drawn_where_the_post_puts_it() {
 
 /// The FCam window's toolpath data for job "Platte".
 fn paths(host: &mut Fake, setup: Option<&str>) -> Value {
-    let request = super::PathsRequest { job: "Platte".into(), setup: setup.map(str::to_owned) };
+    let request = super::PathsRequest { job: "Platte".into(), setup: setup.map(str::to_owned), simulate: false, cell: None };
     super::paths_data(host, &request)
 }
 
@@ -377,7 +377,7 @@ fn a_setup_or_job_that_is_not_there_is_said_in_the_data() {
     let mut host = host_with(json!([rect_op("Kontur", false, 5.0)]));
     let out = paths(&mut host, Some("gibt es nicht"));
     assert!(out["error"].as_str().unwrap().contains("gibt es nicht"), "{out}");
-    let request = super::PathsRequest { job: "Fehlt".into(), setup: None };
+    let request = super::PathsRequest { job: "Fehlt".into(), setup: None, simulate: false, cell: None };
     assert!(super::paths_data(&mut host, &request)["error"].as_str().is_some());
 }
 
@@ -422,6 +422,56 @@ fn the_stock_is_given_in_work_coordinates() {
         super::stock_view(&tube, [10.0, 10.0, 30.0], Orientation::PlusZ),
         json!({"kind": "round", "center": [0.0, 0.0], "radius": 15.0, "inner": 5.0, "z": [-30.0, 0.0]})
     );
+}
+
+#[test]
+fn the_material_simulation_cuts_the_planned_pocket_and_returns_its_remaining_stock() {
+    let pocket = json!({"name": "Tasche", "entry": "rect", "params": {
+        "kind": "pocket", "x": 0, "y": 0, "length": 40, "width": 30, "depth": 2, "stepdown": 2, "tool_number": 1
+    }});
+    let job = json!({"format": "fcam-job", "version": 4, "name": "Platte", "current": "Aufspannung 1",
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "setups": [{"name": "Aufspannung 1", "post": "linuxcnc", "coolant": false,
+            "zero": {"mode": "axes", "at": [0.0, 0.0, 0.0]},
+            "stock": {"kind": "box", "min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]},
+            "operations": [pocket]}]});
+    let mut host = host_with(json!([])).with_document(json!({"jobs": {"Platte": job}}));
+    host.bodies = json!([{"name": "Body1", "bbox": {"min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]}}]);
+    let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: true, cell: Some(1.0) };
+    let out = super::paths_data(&mut host, &request);
+    let sim = &out["simulation"];
+    assert_eq!(sim["complete"], json!(true), "{sim}");
+    assert_eq!(sim["cell"], json!(1.0));
+    // A 40 x 30 x 2 pocket less the four unreachable square internal corners of a Ø6 cutter:
+    // 2400 - 4 * (3^2 - pi*3^2/4) * 2 = 2384.549 mm^3, within the 1 mm grid's quantisation.
+    let expected = 2400.0 - 4.0 * (9.0 - std::f64::consts::PI * 9.0 / 4.0) * 2.0;
+    let removed = sim["removed"].as_f64().unwrap();
+    assert!((removed - expected).abs() < 8.0, "removed {removed}, expected about {expected}");
+    assert_eq!(sim["operations"][0]["number"], json!(1));
+    assert!(sim["mesh"]["positions"].as_array().is_some_and(|p| !p.is_empty()));
+    assert!(sim["mesh"]["triangles"].as_array().is_some_and(|t| !t.is_empty()));
+    assert!(sim["mesh"]["positions"].as_array().unwrap().iter().any(|p| p[2].as_f64() == Some(-2.0)), "the pocket floor remains at Z-2");
+}
+
+#[test]
+fn the_simulation_names_an_operation_that_removes_nothing_and_refuses_a_side_bar() {
+    let contour = rect_op("Aussenkontur", false, 5.0);
+    let job = json!({"format": "fcam-job", "version": 4, "name": "Platte", "current": "Aufspannung 1",
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "setups": [{"name": "Aufspannung 1", "post": "linuxcnc", "coolant": false,
+            "zero": {"mode": "axes", "at": [0.0, 0.0, 0.0]},
+            "stock": {"kind": "box", "min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]},
+            "operations": [contour]}]});
+    let mut host = host_with(json!([])).with_document(json!({"jobs": {"Platte": job}}));
+    host.bodies = json!([{"name": "Body1", "bbox": {"min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]}}]);
+    let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: true, cell: Some(1.0) };
+    let out = super::paths_data(&mut host, &request);
+    assert_eq!(out["simulation"]["operations"][0]["removed"], json!(0.0));
+    assert!(out["simulation"]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("kein Material"))));
+
+    let bar = crate::stock::StockShape::Round { center: [0.0, 0.0], radius: 10.0, z0: -5.0, z1: 5.0 };
+    let error = super::stock_in_work(&bar, [0.0; 3], crate::turn::Orientation::PlusX).unwrap_err();
+    assert!(error.reason.contains("quer zur Werkzeugachse"), "{}", error.reason);
 }
 
 #[test]

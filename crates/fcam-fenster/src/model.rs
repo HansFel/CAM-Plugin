@@ -68,6 +68,63 @@ pub struct Paths {
     /// A selection or mesh read failure; the toolpaths still show on their own.
     #[serde(default)]
     pub model_error: Option<String>,
+    /// The opt-in height-field material-removal simulation of the same planned operations.
+    #[serde(default)]
+    pub simulation: Option<Simulation>,
+}
+
+/// What the planned operations removed from the stock, and the stock left as display triangles.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Simulation {
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub cell: f64,
+    #[serde(default)]
+    pub removed: f64,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub operations: Vec<SimulationOperation>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub mesh: Option<StockMesh>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SimulationOperation {
+    pub number: usize,
+    pub name: String,
+    #[serde(default)]
+    pub removed: f64,
+    #[serde(default)]
+    pub rapid_hits: Vec<usize>,
+    #[serde(default)]
+    pub too_deep: Vec<usize>,
+}
+
+/// The remaining stock in work millimetres. This is display geometry, not a collision body.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct StockMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl StockMesh {
+    /// Bounds and validates host-provided display geometry before fitting or drawing it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.positions.is_empty() || self.positions.len() > 8192 || self.triangles.len() > 4096 {
+            return Err("Simulationsnetz ist leer oder überträgt das zulässige Maß".to_owned());
+        }
+        if self.positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Simulationsnetz enthält einen nicht endlichen Punkt".to_owned());
+        }
+        if self.triangles.iter().flatten().any(|i| (*i as usize) >= self.positions.len()) {
+            return Err("Simulationsnetz verweist auf einen fehlenden Punkt".to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// An evaluated body's display mesh in its owning component's local millimetres.
@@ -263,12 +320,20 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
     let Some(data) = result.get("data") else {
         return Err("dieses FCam liefert keine Baumdaten: FCam 0.26 oder neuer installieren".to_owned());
     };
-    let overview: Overview = serde_json::from_value(data.clone()).map_err(|e| format!("Baumdaten unlesbar: {e}"))?;
+    let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| format!("Baumdaten unlesbar: {e}"))?;
     if overview.format != FORMAT {
         return Err(format!("Baumdaten im falschen Format `{}`", overview.format));
     }
     if overview.version > VERSION {
         return Err(format!("Baumdaten von einem neueren FCam (Version {}): FCam-Fenster erneuern", overview.version));
+    }
+    // A simulated stock that fails its bounds is dropped and said so; the tree, the toolpaths and
+    // the simulation's numbers still show. Nothing draws host indices it has not checked.
+    if let Some(sim) = overview.paths.as_mut().and_then(|p| p.simulation.as_mut())
+        && let Some(Err(e)) = sim.mesh.as_ref().map(StockMesh::validate)
+    {
+        sim.mesh = None;
+        sim.warnings.push(e);
     }
     Ok(overview)
 }
