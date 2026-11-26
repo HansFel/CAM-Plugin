@@ -36,6 +36,13 @@ cancels it before the next operation, writing nothing. A job has no preview in i
 SolidCraft 0.47 installs and runs FCam 0.30 as before, with the ordinary limits (tried with its
 `plugin check` and a headless run).
 
+FCam 0.34 gives every dialog its fields in the order `plugin.json` declares them
+(`"x-solidcraft-field-order": "declared"`, SolidCraft 0.49.1): the geometry and the kind first,
+then the sizes and depths, the tool, and the job last; and the first selection field in that
+order, "Geometrie" before "Tiefe bis", takes what is selected when the dialog opens. SolidCraft
+0.47 and 0.48.1 accept the package (their `plugin check` says so) and keep their own order:
+required fields first, then alphabetical.
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the

@@ -1802,9 +1802,23 @@ mod tests {
             // Without a schema the host gives the entry an empty one.
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
             assert!(
-                schema.keys().all(|k| ["type", "additionalProperties", "properties", "required", "x-solidcraft-icon"].contains(&k.as_str())),
+                schema.keys().all(|k| ["type", "additionalProperties", "properties", "required", "x-solidcraft-icon", "x-solidcraft-field-order"]
+                    .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // The dialog shows the fields in the order plugin.json gives them (SolidCraft 0.49.1;
+            // without it: required first, then alphabetical), and the first selection field in that
+            // order takes the current pick, so `geometry` stands before `depth_at`.
+            let fields = schema["properties"].as_object().unwrap();
+            if !fields.is_empty() {
+                assert_eq!(schema.get("x-solidcraft-field-order"), Some(&json!("declared")), "{name}: field order");
+                // serde_json's map sorts its keys: read the order from the entry's own line.
+                let line = MANIFEST.lines().find(|l| l.trim_start().starts_with(&format!("{{\"name\":\"{name}\""))).unwrap();
+                let at = |k: &str| line.find(&format!("\"{k}\":{{\"type\""));
+                if let (Some(g), Some(d)) = (at(selection::PICKS), at(selection::DEPTH_AT)) {
+                    assert!(g < d, "{name}: `{}` before `{}`", selection::PICKS, selection::DEPTH_AT);
+                }
+            }
             // Other fields pass to FCam, which refuses an unknown one by name: scripts give `body`,
             // `edges` or `sketch` without a pick, an edited operation's form sends them back, and
             // `replace` says which operation it replaces. SolidCraft 0.46 checks a schema with
