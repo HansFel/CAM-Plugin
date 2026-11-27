@@ -7,7 +7,7 @@
 //! `contour_plan`/`pocket_plan` path as the `sketch` entry, so readback, compensation, leads and
 //! tabs behave identically. Work coordinates are model coordinates less the work zero.
 
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 use fcam_core::Side;
 use serde::Deserialize;
@@ -64,8 +64,9 @@ pub(crate) struct ModelEdgesInput {
     /// a changed model never has another edge machined in its place.
     #[serde(default)]
     edge_names: Option<Vec<String>>,
-    /// A face name from `model.faces`: every edge around it.
-    face: Option<String>,
+    /// A face name from `model.faces`, or several: every edge around each, each face its own
+    /// outline (0.37: several pocket floors at one height).
+    face: Option<FaceNames>,
     /// Accepted because the grouped `sketch` entry's key list has it; ignored here.
     profiles: Option<String>,
     stepdown: Option<f64>,
@@ -103,6 +104,67 @@ pub(crate) struct ModelEdgesInput {
     zero_z: f64,
     #[serde(flatten)]
     flat: Flat,
+}
+
+/// One face name or several, as the `face` field takes them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum FaceNames {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl FaceNames {
+    /// The names given, trimmed, without empty ones and repeats.
+    fn names(&self) -> Vec<String> {
+        let all: Vec<&String> = match self {
+            FaceNames::One(name) => vec![name],
+            FaceNames::Many(names) => names.iter().collect(),
+        };
+        let mut out: Vec<String> = Vec::new();
+        for name in all.into_iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+            if !out.iter().any(|o| o == name) {
+                out.push(name.to_owned());
+            }
+        }
+        out
+    }
+}
+
+/// One outline from joined edges: the largest closed loop runs counter-clockwise as the outline,
+/// the others clockwise as its islands, as the `sketch` entry treats holes. Also the edges used.
+fn region_of(rest: Vec<(String, Seg2)>) -> Result<(Region2, Vec<String>), EntryError> {
+    // Join end to end into closed loops; an open chain is refused naming its loose end.
+    let (paths, used) = chain(rest)?;
+    let mut loops: Vec<(f64, Loop2)> = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let (Some(first), Some(last)) = (path.segs.first(), path.segs.last()) else {
+            return Err(refuse("edges", "leere Kette"));
+        };
+        let (start, end) = (ends(first).0, ends(last).1);
+        if !near(start, end) {
+            return Err(refuse("edges", format!("offen bei {} {}", mm(start.x), mm(start.y))));
+        }
+        let area: f64 = path.segs.iter().map(area2).sum();
+        let mut segs = path.segs.clone();
+        if area < 0.0 {
+            segs = segs.into_iter().rev().map(reversed).collect();
+        }
+        loops.push((area.abs(), Loop2 { segs }));
+    }
+    loops.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut loops = loops.into_iter();
+    let outer = loops.next().map(|(_, lp)| lp).ok_or_else(|| refuse("edges", "keine geschlossene Kontur aus den Kanten"))?;
+    let holes = loops
+        .map(|(_, mut lp)| {
+            let area: f64 = lp.segs.iter().map(area2).sum();
+            if area > 0.0 {
+                lp.segs = lp.segs.into_iter().rev().map(reversed).collect();
+            }
+            lp
+        })
+        .collect();
+    Ok((Region2 { outer, holes }, used))
 }
 
 #[derive(Deserialize)]
@@ -166,9 +228,9 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     }
     let _ = &input.profiles; // accepted for the grouped key list, not used here
     let given_edges = input.edges.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let given_face = input.face.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match (given_edges, given_face) {
-        (Some(_), Some(_)) | (None, None) => return Err(refuse("edges", "genau eine von `edges` oder `face` angeben")),
+    let given_faces: Vec<String> = input.face.as_ref().map(FaceNames::names).unwrap_or_default();
+    match (given_edges, given_faces.is_empty()) {
+        (Some(_), false) | (None, true) => return Err(refuse("edges", "genau eine von `edges` oder `face` angeben")),
         _ => {}
     }
     if input.body.trim().is_empty() {
@@ -180,16 +242,17 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     }
     let by_index: std::collections::BTreeMap<usize, &EdgeRow> = reply.edges.iter().map(|e| (e.index, e)).collect();
 
-    // The chosen edges: the indices given, or every edge around the face.
-    let chosen: Vec<&EdgeRow> = match (given_edges, given_face) {
-        (Some(list), _) => {
+    // The chosen edges: the indices given (one outline with its islands), or every edge around
+    // each face (each face its own outline, so several pocket floors give several pockets).
+    let groups: Vec<Vec<&EdgeRow>> = match given_edges {
+        Some(list) => {
             let mut indices = Vec::new();
             for part in list.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
                 let index: usize =
                     part.parse().map_err(|_| refuse("edges", format!("`{part}` ist keine Kantennummer; sie sind z. B. `3, 7, 12`")))?;
                 indices.push(index);
             }
-            match input.edge_names.as_deref() {
+            let rows = match input.edge_names.as_deref() {
                 Some(names) => named_edges(&reply.edges, &input.body, &indices, names)?,
                 None => {
                     let mut rows = Vec::new();
@@ -200,89 +263,80 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
                     }
                     rows
                 }
-            }
+            };
+            vec![rows]
         }
-        (None, Some(face)) => {
-            let rows: Vec<&EdgeRow> =
-                reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face)))).collect();
-            if rows.is_empty() {
-                return Err(refuse("face", format!("keine Kante von `{}` um die Fläche `{face}`", input.body)));
+        None => {
+            let mut groups = Vec::with_capacity(given_faces.len());
+            for face in &given_faces {
+                let rows: Vec<&EdgeRow> = reply
+                    .edges
+                    .iter()
+                    .filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face.as_str()))))
+                    .collect();
+                if rows.is_empty() {
+                    return Err(refuse("face", format!("keine Kante von `{}` um die Fläche `{face}`", input.body)));
+                }
+                groups.push(rows);
             }
-            rows
+            groups
         }
-        _ => unreachable!("checked above"),
     };
-    if chosen.len() > MAX_EDGES {
-        return Err(refuse("edges", format!("höchstens {MAX_EDGES} Kanten, es sind {}", chosen.len())));
+    let count: usize = groups.iter().map(Vec::len).sum();
+    if count > MAX_EDGES {
+        return Err(refuse("edges", format!("höchstens {MAX_EDGES} Kanten, es sind {count}")));
     }
 
-    // Reconstruct every edge exactly, and check all points lie at one Z.
-    let mut rest: Vec<(String, Seg2)> = Vec::with_capacity(chosen.len());
     let mut plane_z: Option<f64> = None;
-    for row in &chosen {
-        let zs = [row.start.as_ref().map(|p| p[2]), row.end.as_ref().map(|p| p[2]), Some(row.mid[2])];
-        let Some(first) = zs.iter().flatten().next() else {
-            return Err(refuse("edges", format!("Kante {} hat keine Punkte", row.index)));
-        };
-        if zs.iter().flatten().any(|z| (z - first).abs() > SAME) {
-            return Err(refuse(
-                "edges",
-                format!(
-                    "Kante {} liegt nicht in der XY-Ebene (Z {first} bis Z {})",
-                    row.index,
-                    zs.iter().flatten().copied().fold(f64::NEG_INFINITY, f64::max)
-                ),
-            ));
-        }
-        match plane_z {
-            None => plane_z = Some(*first),
-            Some(z) if (z - first).abs() > SAME => {
-                return Err(refuse("edges", format!("Kante {} liegt bei Z {first}, die anderen bei Z {z}", row.index)));
+    let mut regions: Vec<Region2> = Vec::with_capacity(groups.len());
+    let mut used = Vec::new();
+    // The body's faces, read once when an edge needs its cylinder.
+    let mut faces: Option<Vec<FaceRow>> = None;
+    for chosen in &groups {
+        // Reconstruct every edge exactly, and check all points lie at one Z.
+        let mut rest: Vec<(String, Seg2)> = Vec::with_capacity(chosen.len());
+        for row in chosen {
+            let zs = [row.start.as_ref().map(|p| p[2]), row.end.as_ref().map(|p| p[2]), Some(row.mid[2])];
+            let Some(first) = zs.iter().flatten().next() else {
+                return Err(refuse("edges", format!("Kante {} hat keine Punkte", row.index)));
+            };
+            if zs.iter().flatten().any(|z| (z - first).abs() > SAME) {
+                return Err(refuse(
+                    "edges",
+                    format!(
+                        "Kante {} liegt nicht in der XY-Ebene (Z {first} bis Z {})",
+                        row.index,
+                        zs.iter().flatten().copied().fold(f64::NEG_INFINITY, f64::max)
+                    ),
+                ));
             }
-            _ => {}
+            match plane_z {
+                None => plane_z = Some(*first),
+                Some(z) if (z - first).abs() > SAME => {
+                    let what = if given_faces.len() > 1 { "die gewählten Flächen liegen nicht auf einer Höhe" } else { "die anderen" };
+                    return Err(refuse("edges", format!("Kante {} liegt bei Z {first}, {what} bei Z {z}", row.index)));
+                }
+                _ => {}
+            }
+            let seg = match edge_seg(row) {
+                Ok(seg) => seg,
+                Err(refused) => {
+                    let faces = faces.get_or_insert_with(|| {
+                        host.run("model.faces", json!({"body": input.body}))
+                            .ok()
+                            .and_then(|v| host_reply::<FaceList>("model.faces", v).ok())
+                            .map_or_else(Vec::new, |l| l.faces)
+                    });
+                    cylinder_seg(row, faces).ok_or(refused)?
+                }
+            };
+            rest.push((row.index.to_string(), seg));
         }
-        rest.push((row.index.to_string(), edge_seg(row)?));
+        let (region, joined) = region_of(rest)?;
+        regions.push(region);
+        used.extend(joined);
     }
     let plane_z = plane_z.ok_or_else(|| refuse("edges", "keine Kante ausgewählt"))?;
-
-    // Join end to end into closed loops; an open chain is refused naming its loose end.
-    let (paths, used) = chain(rest)?;
-    let mut loops: Vec<(f64, Loop2)> = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let (Some(first), Some(last)) = (path.segs.first(), path.segs.last()) else {
-            return Err(refuse("edges", "leere Kette"));
-        };
-        let (start, end) = (ends(first).0, ends(last).1);
-        if !near(start, end) {
-            return Err(refuse("edges", format!("offen bei {} {}", mm(start.x), mm(start.y))));
-        }
-        let area: f64 = path.segs.iter().map(area2).sum();
-        // The outline runs counter-clockwise.
-        let mut segs = path.segs.clone();
-        if area < 0.0 {
-            segs = segs.into_iter().rev().map(reversed).collect();
-        }
-        loops.push((area.abs(), Loop2 { segs }));
-    }
-    if loops.is_empty() {
-        return Err(refuse("edges", "keine geschlossene Kontur aus den Kanten"));
-    }
-    // The largest loop is the outline, the others islands, as the `sketch` entry treats holes.
-    loops.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut loops = loops.into_iter();
-    let outer = loops.next().map(|(_, lp)| lp).ok_or_else(|| refuse("edges", "keine geschlossene Kontur aus den Kanten"))?;
-    let holes = loops
-        .map(|(_, mut lp)| {
-            // Islands run clockwise.
-            let area: f64 = lp.segs.iter().map(area2).sum();
-            if area > 0.0 {
-                lp.segs = lp.segs.into_iter().rev().map(reversed).collect();
-            }
-            lp
-        })
-        .collect();
-    let regions = vec![Region2 { outer, holes }];
-
     // Work coordinates and the plan, exactly as the `sketch` entry builds them.
     let zxy = [zero[0], zero[1]];
     let regions: Vec<Region2> = regions
@@ -293,10 +347,14 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
         })
         .collect();
     let plane_z = plane_z - zero[2];
-    input.flat.resolve_bottom(plane_z, zero[2])?;
     let part_top = highest_point(host)? - zero[2];
-    let mut map = input.flat.common_at(plane_z, 600.0, 12000.0)?;
-    let top = map.get("top").and_then(Value::as_f64).unwrap_or(plane_z);
+    // Faces picked down to themselves ("Tiefe bis" on the faces' own height): they are pocket
+    // floors, cut from the top of the part. Otherwise the faces' height is the top, as before.
+    let floors = !given_faces.is_empty() && input.flat.top.is_none() && input.flat.bottom_z.is_some_and(|z| ((z - zero[2]) - plane_z).abs() <= SAME);
+    let default_top = if floors { part_top } else { plane_z };
+    input.flat.resolve_bottom(default_top, zero[2])?;
+    let mut map = input.flat.common_at(default_top, 600.0, 12000.0)?;
+    let top = map.get("top").and_then(Value::as_f64).unwrap_or(default_top);
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
     map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("edges", e.to_string()))?);
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
@@ -337,10 +395,10 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?
         }
     };
-    match (given_edges, given_face) {
-        (Some(_), _) => planned.extra.insert("edges".into(), json!(used)),
-        (None, Some(face)) => planned.extra.insert("face".into(), json!(face)),
-        _ => unreachable!("checked above"),
+    match given_faces.as_slice() {
+        [] => planned.extra.insert("edges".into(), json!(used)),
+        [face] => planned.extra.insert("face".into(), json!(face)),
+        faces => planned.extra.insert("face".into(), json!(faces)),
     };
     Ok(planned)
 }
@@ -349,43 +407,97 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
 /// edge's index.
 fn edge_seg(row: &EdgeRow) -> Result<Seg2, EntryError> {
     let fail = || refuse("edges", format!("Kante {} ist weder Gerade noch Kreisbogen", row.index));
-    let (Some(s), Some(e)) = (&row.start, &row.end) else { return Err(fail()) };
-    let p0 = Vec2 { x: s[0], y: s[1] };
-    let p1 = Vec2 { x: e[0], y: e[1] };
-    let pm = Vec2 { x: row.mid[0], y: row.mid[1] };
-    let chord = dist(p0, p1);
+    let (p0, pm, p1) = points(row).ok_or_else(fail)?;
     let len = row.length;
     if !(len.is_finite() && len > 0.0) {
         return Err(fail());
     }
     // A line: the chord equals the length within 1e-6 relative, and mid lies on it within 0.001.
-    if (chord - len).abs() <= 1e-6 * len && dist_to_segment(pm, p0, p1) <= SAME {
+    if (dist(p0, p1) - len).abs() <= 1e-6 * len && dist_to_segment(pm, p0, p1) <= SAME {
         return Ok(Seg2::Line { a: p0, b: p1 });
     }
-    // A full circle: start equals end within 0.001; centre (start+mid)/2, 2πr equals length.
-    if chord <= SAME {
+    // A full circle (start equals end; centre (start+mid)/2) or an arc through start, mid, end:
+    // its arc length equals the length within 1e-4 relative.
+    match arc_through(p0, pm, p1) {
+        Some(Seg2::Arc { radius, sweep, .. }) if (radius * sweep.abs() - len).abs() <= 1e-4 * len => Ok(arc_through(p0, pm, p1).ok_or_else(fail)?),
+        _ => Err(fail()),
+    }
+}
+
+/// An edge's start, mid and end in model XY.
+fn points(row: &EdgeRow) -> Option<(Vec2, Vec2, Vec2)> {
+    let (s, e) = (row.start.as_ref()?, row.end.as_ref()?);
+    Some((Vec2 { x: s[0], y: s[1] }, Vec2 { x: row.mid[0], y: row.mid[1] }, Vec2 { x: e[0], y: e[1] }))
+}
+
+/// The arc from `p0` through `pm` to `p1`, or the full circle through `p0` and `pm` when `p0` and
+/// `p1` are the same point; `None` when there is none.
+fn arc_through(p0: Vec2, pm: Vec2, p1: Vec2) -> Option<Seg2> {
+    if dist(p0, p1) <= SAME {
         let c = (p0 + pm) * 0.5;
         let r = dist(p0, c);
-        if r > 1e-9 && (2.0 * PI * r - len).abs() <= 1e-4 * len {
-            let start = (p0.y - c.y).atan2(p0.x - c.x);
-            return Ok(Seg2::Arc { center: c, radius: r, start, sweep: TAU });
-        }
-        return Err(fail());
+        let start = (p0.y - c.y).atan2(p0.x - c.x);
+        return (r > 1e-9).then_some(Seg2::Arc { center: c, radius: r, start, sweep: TAU });
     }
-    // An arc through start, mid, end: the circle through them, its arc length equals the length.
-    let Some((c, r)) = circumcircle(p0, pm, p1) else { return Err(fail()) };
+    let (c, r) = circumcircle(p0, pm, p1)?;
     let a0 = (p0.y - c.y).atan2(p0.x - c.x);
     let a1 = (p1.y - c.y).atan2(p1.x - c.x);
     let am = (pm.y - c.y).atan2(pm.x - c.x);
     let ccw_sweep = (a1 - a0).rem_euclid(TAU);
     let ccw = (am - a0).rem_euclid(TAU) <= ccw_sweep + 1e-12;
     let sweep = if ccw { ccw_sweep } else { -((a0 - a1).rem_euclid(TAU)) };
-    if sweep.abs() < 1e-12 || (r * sweep.abs() - len).abs() > 1e-4 * len {
-        return Err(fail());
-    }
-    Ok(Seg2::Arc { center: c, radius: r, start: a0, sweep })
+    (sweep.abs() >= 1e-12).then_some(Seg2::Arc { center: c, radius: r, start: a0, sweep })
 }
 
+/// The faces of a body as `model.faces` gives them; only the names and cylinders are read.
+#[derive(Deserialize)]
+struct FaceList {
+    faces: Vec<FaceRow>,
+}
+
+#[derive(Deserialize)]
+struct FaceRow {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    cylinder: Option<Cylinder>,
+}
+
+#[derive(Deserialize)]
+struct Cylinder {
+    axis: [f64; 3],
+    origin: [f64; 3],
+    radius: f64,
+}
+
+/// An edge [`edge_seg`] refused, as the arc of a cylinder face beside it. SolidCraft 0.50 gives
+/// `model.edges` lengths from its tessellation, a little short of a curved edge's (an R5 quarter
+/// circle 7.803 mm for 7.854), but `model.faces` gives the wall's cylinder exactly: the edge is
+/// that arc when a face its name lists is a cylinder along Z with the radius and centre of the
+/// circle through the edge's three points, and the length is no longer than the arc (FCam 0.37).
+fn cylinder_seg(row: &EdgeRow, faces: &[FaceRow]) -> Option<Seg2> {
+    let (p0, pm, p1) = points(row)?;
+    let arc = arc_through(p0, pm, p1)?;
+    let Seg2::Arc { center, radius, sweep, .. } = arc else { return None };
+    if !(row.length.is_finite() && row.length > 0.0 && row.length <= radius * sweep.abs() * (1.0 + 1e-4)) {
+        return None;
+    }
+    let name = row.name.as_deref()?;
+    let beside = |face: &FaceRow| face.name.as_deref().is_some_and(|f| name.split('|').any(|part| face_part(part) == f));
+    faces
+        .iter()
+        .filter(|f| beside(f))
+        .filter_map(|f| f.cylinder.as_ref())
+        .any(|cyl| {
+            let [ax, ay, az] = cyl.axis;
+            let norm = (ax * ax + ay * ay + az * az).sqrt();
+            norm > 1e-12
+                && (az.abs() / norm) >= 1.0 - 1e-6
+                && (cyl.radius - radius).abs() <= SAME.max(1e-4 * radius)
+                && dist(Vec2 { x: cyl.origin[0], y: cyl.origin[1] }, center) <= SAME
+        })
+        .then_some(arc)
+}
 /// The circle through three points as (centre, radius); `None` when they are collinear.
 fn circumcircle(a: Vec2, b: Vec2, c: Vec2) -> Option<(Vec2, f64)> {
     let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));

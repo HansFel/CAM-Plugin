@@ -1,5 +1,5 @@
 use super::{
-    Item, Surface, body, curves, cylinders, depth_pick, edge_indices, fill, fill_model_edges, picked, plane_face, positions, profiles, sketch,
+    Item, Surface, body, curves, cylinders, depth_pick, edge_indices, fill, fill_model_edges, picked, plane_faces, positions, profiles, sketch,
 };
 use crate::testhost::Storage;
 use crate::{EntryError, Host, execute_with};
@@ -266,7 +266,7 @@ fn selected_model_edges_or_one_planar_face_stand_for_the_sketch() {
 
     let mut host = picks(json!([top_face()]));
     let items = picked(&mut host).unwrap();
-    assert_eq!(plane_face(&items).unwrap().as_deref(), Some("Extrude1.end"));
+    assert_eq!(plane_faces(&items).unwrap(), ["Extrude1.end"]);
     let mut f = fields(json!({}));
     fill_model_edges(&mut host, &items, &mut f).unwrap();
     assert_eq!((f["face"].as_str(), f.get("edges"), f.get("edge_names")), (Some("Extrude1.end"), None, None));
@@ -277,11 +277,12 @@ fn selected_model_edges_or_one_planar_face_stand_for_the_sketch() {
     assert_eq!(fill_model_edges(&mut host, &items, &mut fields(json!({}))).unwrap_err().field, "sketch");
     let items = picked(&mut picks(json!([top_face(), edge(1)]))).unwrap();
     assert_eq!(fill_model_edges(&mut host, &items, &mut fields(json!({}))).unwrap_err().field, "edges");
+    // The same face picked twice is one face; several faces each stay (several pockets).
     let items = picked(&mut picks(json!([top_face(), top_face()]))).unwrap();
-    assert_eq!(plane_face(&items).unwrap_err().field, "face");
+    assert_eq!(plane_faces(&items).unwrap(), ["Extrude1.end"]);
     let unnamed = json!({"kind": "face", "body": "Body1", "surface": {"type": "plane", "point": [0, 0, 0], "normal": [0, 0, 1]}});
     let items = picked(&mut picks(json!([unnamed]))).unwrap();
-    assert!(plane_face(&items).unwrap_err().reason.contains("Kanten"));
+    assert!(plane_faces(&items).unwrap_err().reason.contains("Kanten"));
 }
 
 /// What the dialog's selection field sends (SolidCraft 0.44): `select.set` references.

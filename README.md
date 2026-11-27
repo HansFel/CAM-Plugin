@@ -59,6 +59,16 @@ is refused by Run, the pick with the setup's tool direction. A refusal after Run
 field by its title (`Feld „Tiefe bis“: …`), and the dialog stays
 open with what was entered.
 
+FCam 0.37: "Aus Skizze" takes several planar faces as Geometrie, and each becomes its own pocket
+(or contour) in one operation. The faces must lie at one height. With "Tiefe bis" on one of
+those faces, they are floors: they are cut from the top of the part down to that face, e.g. the
+seven pocket floors of a part picked at once. SolidCraft 0.50 gives `model.edges` lengths from
+its tessellation, so a curved edge comes out a little short of its arc (an R5 quarter circle as
+7.803 mm instead of 7.854). Such an edge is taken as an arc only when a cylinder face named in
+the edge's name (from `model.faces`, read once) runs along the tool axis and matches the radius
+and centre of the circle through the edge's start, mid and end points. Otherwise it stays
+refused.
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the

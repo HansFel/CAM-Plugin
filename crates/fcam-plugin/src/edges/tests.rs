@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::{EntryError, Host};
 
-use super::{MODEL_EDGES_KEYS, ModelEdgesInput, edge_seg, model_edges};
+use super::{FaceRow, MODEL_EDGES_KEYS, ModelEdgesInput, cylinder_seg, edge_seg, model_edges};
 
 struct Recorded {
     replies: BTreeMap<String, Value>,
@@ -294,4 +294,37 @@ fn recorded_edge_names_find_the_same_edges_after_the_model_numbers_them_anew_or_
     let mut odd = all;
     odd["edge_names"] = json!(["Extrude1.end|Extrude1.side0"]);
     assert_eq!(run(&mut host_with(rect_face_edges()), odd).unwrap_err().field, "edges");
+}
+
+/// SolidCraft 0.50 gives a curved edge's length from its tessellation, short of the arc: Test1's
+/// R5 pocket corner (edge 358) is 7.803 mm for 7.854. The edge is refused as it stands, and taken
+/// as the arc of the cylinder wall its name lists when that cylinder runs along Z with the radius
+/// and centre of the circle through the edge's points; any other cylinder leaves it refused.
+#[test]
+fn a_tessellated_arc_is_the_arc_of_the_cylinder_beside_it() {
+    // As model.edges gives it in Test1 after a setup from -Y (model X and Z in XY).
+    let row: super::EdgeRow = serde_json::from_value(json!({"index": 358,
+        "name": "F8:bottom#[F8:side:a1,F8:side:a2]|F8:side:a2", "length": 7.803371214393447,
+        "start": [32.5, 9.0, -6.0], "mid": [36.035533905216205, 10.46446609382853, -6.0], "end": [37.5, 14.0, -6.0]}))
+    .unwrap();
+    assert!(edge_seg(&row).is_err(), "the length alone is no arc");
+    let faces = |name: &str, axis: [f64; 3], origin: [f64; 3], radius: f64| -> Vec<FaceRow> {
+        serde_json::from_value(json!([
+            {"name": "F8:bottom", "plane_normal": [0, 0, 1]},
+            {"name": name, "cylinder": {"axis": axis, "origin": origin, "radius": radius}}
+        ]))
+        .unwrap()
+    };
+    let arc = cylinder_seg(&row, &faces("F8:side:a2", [0.0, 0.0, -1.0], [32.5, 14.0, -3.0], 5.0)).expect("the R5 corner");
+    let solidcore_record::Seg2::Arc { center, radius, sweep, .. } = arc else { panic!("an arc") };
+    assert!((center.x - 32.5).abs() < 1e-6 && (center.y - 14.0).abs() < 1e-6 && (radius - 5.0).abs() < 1e-6);
+    assert!((sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    for (why, wrong) in [
+        ("another face", faces("F8:side:a1", [0.0, 0.0, 1.0], [32.5, 14.0, 0.0], 5.0)),
+        ("another radius", faces("F8:side:a2", [0.0, 0.0, 1.0], [32.5, 14.0, 0.0], 5.2)),
+        ("another centre", faces("F8:side:a2", [0.0, 0.0, 1.0], [32.6, 14.0, 0.0], 5.0)),
+        ("not along Z", faces("F8:side:a2", [1.0, 0.0, 0.0], [32.5, 14.0, 0.0], 5.0)),
+    ] {
+        assert!(cylinder_seg(&row, &wrong).is_none(), "{why}");
+    }
 }

@@ -315,22 +315,23 @@ pub(crate) fn edge_indices(items: &[Item]) -> Vec<u64> {
     found
 }
 
-/// The name of the one selected planar face, or `None` when no planar face is selected. Two
-/// planar faces, or one the app gives no name, are refused: pick its edges instead.
-pub(crate) fn plane_face(items: &[Item]) -> Result<Option<String>, EntryError> {
-    let faces: Vec<&Option<String>> = items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Face { name, surface: Surface::Plane { .. }, .. } => Some(name),
-            _ => None,
-        })
-        .collect();
-    match faces.as_slice() {
-        [] => Ok(None),
-        [Some(name)] if !name.is_empty() => Ok(Some(name.clone())),
-        [_] => Err(refuse("face", "die ausgewählte Fläche hat keinen Namen; wähle ihre Kanten")),
-        _ => Err(refuse("face", format!("{} Flächen ausgewählt; wähle eine Fläche oder ihre Kanten", faces.len()))),
+/// The names of the selected planar faces, in pick order without repeats: each one is machined
+/// as its own outline (several pocket floors give several pockets). A face the app gives no name
+/// is refused: pick its edges instead.
+pub(crate) fn plane_faces(items: &[Item]) -> Result<Vec<String>, EntryError> {
+    let mut names: Vec<String> = Vec::new();
+    for it in items {
+        if let Item::Face { name, surface: Surface::Plane { .. }, .. } = it {
+            let name = name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| refuse("face", "eine ausgewählte Fläche hat keinen Namen; wähle ihre Kanten"))?;
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
     }
+    Ok(names)
 }
 
 /// The setup's work zero from its selection field ([`PICKS`]), axis by axis, as SolidCraftCAM
@@ -599,17 +600,19 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
 /// face fills `body` and `face` (a face is kept by its name).
 fn fill_model_edges(host: &mut dyn Host, items: &[Item], fields: &mut Map<String, Value>) -> Result<(), EntryError> {
     let edges = edge_indices(items);
-    let face = plane_face(items)?;
-    let Some(body) = body(items)?.filter(|_| !edges.is_empty() || face.is_some()) else {
-        return Err(refuse("sketch", "Skizze eintragen oder vorher Skizzenkurven, Modellkanten oder eine ebene Fläche auswählen"));
+    let faces = plane_faces(items)?;
+    let Some(body) = body(items)?.filter(|_| !edges.is_empty() || !faces.is_empty()) else {
+        return Err(refuse("sketch", "Skizze eintragen oder vorher Skizzenkurven, Modellkanten oder ebene Flächen auswählen"));
     };
-    if !edges.is_empty() && face.is_some() {
-        return Err(refuse("edges", "Kanten und eine Fläche ausgewählt; wähle nur die Kanten oder nur die Fläche"));
+    if !edges.is_empty() && !faces.is_empty() {
+        return Err(refuse("edges", "Kanten und Flächen ausgewählt; wähle nur die Kanten oder nur die Flächen"));
     }
     fields.insert("body".into(), Value::String(body.clone()));
-    match face {
-        Some(face) => fields.insert("face".into(), Value::String(face)),
-        None => {
+    match faces.as_slice() {
+        // One face stays a text, as FCam up to 0.36.2 recorded it; several are a list.
+        [face] => fields.insert("face".into(), Value::String(face.clone())),
+        [_, ..] => fields.insert("face".into(), json!(faces)),
+        [] => {
             if let Some(names) = edge_names(host, &body, &edges)? {
                 fields.insert("edge_names".into(), json!(names));
             }
