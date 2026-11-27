@@ -43,6 +43,19 @@ order, "Geometrie" before "Tiefe bis", takes what is selected when the dialog op
 0.47 and 0.48.1 accept the package (their `plugin check` says so) and keep their own order:
 required fields first, then alphabetical.
 
+FCam 0.36 needs SolidCraft 0.50.0: "Aufspannung" (`setup`) folds its fields into the sections
+Job, Lage, Nullpunkt, Rohteil, Steuerung and Entfernen (`x-solidcraft-section`,
+`"x-solidcraft-sections": "collapsible"`), and its choices show German titles (`oneOf`) instead
+of the stored values (`model_box`, `+z`, `min`, …), which stay what scripts send. An older app
+cannot draw a field with a section and offers the entry only to the CLI. While a dialog is open
+its hook marks what Run would refuse with "⚠" at the field at fault: the setup entry runs on a
+host that reads the design and keeps every change to itself (a job the design lacks, a stock
+that does not hold the model, an axis of the zero picked twice, removing the only setup, …);
+an operation's "Tiefe bis" pick is read in the job's current setup and, when it lies along the
+tool, named with that setup's tool direction; a tool number the job lacks is marked too. A
+refusal after Run names the field by its title (`Feld „Tiefe bis“: …`), and the dialog stays
+open with what was entered.
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the

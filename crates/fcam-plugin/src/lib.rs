@@ -246,6 +246,11 @@ pub fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> Result<S
     dialog::update_fields(host, entry, values)
 }
 
+/// A refusal of `entry` as the app shows it: `Feld „<the dialog's title>“: <reason>`.
+pub fn explain(entry: &str, e: &EntryError) -> String {
+    dialog::explain(entry, e)
+}
+
 /// Runs `entry` with `params` (a JSON object), reading the design through `host`.
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
@@ -1046,7 +1051,7 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 // with the G-code as a list of lines, readable in the dialog's JSON view.
 
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
-const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
+pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
@@ -1416,9 +1421,13 @@ mod guest {
 
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
+            // The app shows only the reason: it names the dialog's field itself.
             super::execute_with(&mut AppHost, &entry, &params).map_err(|e| match e.command {
                 Some(command) => PluginError::CommandFailed(CommandFailure { command, reason: e.reason }),
-                None => PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }),
+                None => {
+                    let reason = super::explain(&entry, &e);
+                    PluginError::InvalidInput(FieldFailure { field: e.field, reason })
+                }
             })
         }
     }
@@ -1787,7 +1796,8 @@ mod tests {
     #[test]
     fn the_plugin_dialog_can_draw_every_entry() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        const NOTES: &[&str] = &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when"];
+        // `x-solidcraft-section`: a heading above the field (SolidCraft 0.50).
+        const NOTES: &[&str] = &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-section"];
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         for entry in manifest["runtime"]["entries"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
@@ -1802,10 +1812,22 @@ mod tests {
             // Without a schema the host gives the entry an empty one.
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
             assert!(
-                schema.keys().all(|k| ["type", "additionalProperties", "properties", "required", "x-solidcraft-icon", "x-solidcraft-field-order"]
-                    .contains(&k.as_str())),
+                schema.keys().all(|k| [
+                    "type",
+                    "additionalProperties",
+                    "properties",
+                    "required",
+                    "x-solidcraft-icon",
+                    "x-solidcraft-field-order",
+                    "x-solidcraft-sections"
+                ]
+                .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // Folding sections (SolidCraft 0.50): the only style there is.
+            if let Some(style) = schema.get("x-solidcraft-sections") {
+                assert_eq!(style, "collapsible", "{name}");
+            }
             // The dialog shows the fields in the order plugin.json gives them (SolidCraft 0.49.1;
             // without it: required first, then alphabetical), and the first selection field in that
             // order takes the current pick, so `geometry` stands before `depth_at`.
@@ -1950,7 +1972,12 @@ mod tests {
         }
         let field = c["field"].as_str().unwrap_or_else(|| panic!("{name}.{key}: condition {c}"));
         assert_ne!(field, key, "{name}.{key}: a field can't depend on itself");
-        let choices = properties.get(field).and_then(|f| f["enum"].as_array()).unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
+        let choices: Vec<Value> = properties
+            .get(field)
+            .and_then(|f| {
+                f["enum"].as_array().cloned().or_else(|| f["oneOf"].as_array().map(|options| options.iter().map(|o| o["const"].clone()).collect()))
+            })
+            .unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
         let values: Vec<&Value> = match (c.get("eq"), c.get("in")) {
             (Some(v), None) => vec![v],
             (None, Some(list)) => list.as_array().unwrap().iter().collect(),

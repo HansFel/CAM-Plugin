@@ -100,3 +100,66 @@ fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     hook(&mut host, "setup", json!({"job": "Platte"}));
     assert_eq!(host.0.writes, writes, "the dialog hook only reads");
 }
+
+/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes).
+struct OneFace {
+    design: Storage,
+    normal: [f64; 3],
+}
+
+impl Host for OneFace {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if command == "model.faces" {
+            return Ok(json!({"faces": [{"index": 3, "name": "F3", "plane_normal": self.normal, "point": [0.0, 0.0, 10.0]}]}));
+        }
+        self.design.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no model in this test")))
+    }
+}
+
+/// A "Tiefe bis" face the entry would refuse is marked while the dialog is open, with the
+/// direction the setup's tool comes from; one square to it is not.
+#[test]
+fn a_depth_face_along_the_tool_of_a_turned_setup_is_marked_at_its_field() {
+    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0] };
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "orientation": "+x"}"#).unwrap();
+    let values = json!({"job": "Platte", "depth_at": [{"type": "face", "body": "Body1", "index": 3}]});
+    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
+    let text = reply["depth_at"]["hint"].as_str().unwrap();
+    assert!(text.starts_with("⚠ ") && text.contains("nicht waagrecht"), "{reply}");
+    assert!(text.contains("Werkzeug von +X") && text.contains("quer zu X im Modell"), "{text}");
+    // The face square to X is the right one in that setup.
+    host.normal = [1.0, 0.0, 0.0];
+    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
+    assert!(reply.get("depth_at").is_none(), "{reply}");
+    // An entry without a depth pick never reads it.
+    assert!(serde_json::from_str::<Value>(&update_fields(&mut host, "rect", &values.to_string()).unwrap()).unwrap().get("depth_at").is_none());
+}
+
+/// The setup dialog shows what Run would refuse at the field at fault, before Run, and reads only.
+#[test]
+fn the_setup_dialog_marks_what_the_entry_would_refuse() {
+    let mut host = Design::default();
+    let reply = hook(&mut host, "setup", json!({"job": "Fehlt"}));
+    assert!(reply["job"]["hint"].as_str().unwrap().starts_with("⚠ "), "{reply}");
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "remove": true}));
+    assert!(reply["remove"]["hint"].as_str().unwrap().contains("einzige Aufspannung"), "{reply}");
+    // A value in a field the dialog hides is not sent on Run, so it is no fault.
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "zero": "model_origin", "zero_x": 5}));
+    assert!(!reply.to_string().contains('⚠'), "{reply}");
+    assert!(hook(&mut host, "setup", json!({"job": "Platte", "zero": "axes", "zero_x": 5})).get("zero_x").is_none());
+    let writes = host.0.writes;
+    hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu", "orientation": "-z"}));
+    assert_eq!(host.0.writes, writes, "the dry run keeps the job unchanged");
+    assert!(host.0.job("Platte")["setups"].as_array().unwrap().len() == 1);
+}
+
+/// A refusal names the dialog's field, as the app shows only the reason.
+#[test]
+fn a_refusal_names_the_field_by_its_title() {
+    use crate::{explain, refuse};
+    assert_eq!(explain("sketch", &refuse("depth_at", "nicht waagrecht")), "Feld „Tiefe bis“: nicht waagrecht");
+    assert_eq!(explain("setup", &refuse("remove", "x")), "Feld „Aufspannung entfernen“: x");
+    assert_eq!(explain("setup", &refuse("params", "x")), "x", "a field the dialog lacks");
+    assert_eq!(explain("setup", &EntryError::host("model.faces", "weg")), "weg", "a failed command");
+}
