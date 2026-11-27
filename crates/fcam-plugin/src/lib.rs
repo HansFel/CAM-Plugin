@@ -4,8 +4,11 @@
 //! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
 //! (`wit/plugin.wit`, taken unchanged from SolidCraft), for the app's plugin host to call.
 //!
-//! Every entry reads only its parameters for now. Entries that query the open design go through
-//! the host's commands once `fcam-host` names what they need.
+//! `about` and `contour` read only their parameters. `contour-from-face` reads a face of the open
+//! design through the host's read-only commands `model.faces` and `model.edges` ([`Host`]; the
+//! manifest lists them in `runtime.commands`), see [`face`].
+
+pub mod face;
 
 use fcam_core::{
     CamError, ContourParams, Cut, Feeds, Heights, Operation, Post, Program, Side, TimeModel, Tool, ToolKind, contour, emit, estimate, readback,
@@ -16,7 +19,9 @@ use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Vec2};
 
 /// The entries this plugin exports, as its manifest names them.
-pub const ENTRIES: &[&str] = &["about", "contour"];
+pub const ENTRIES: &[&str] = &["about", "contour", "contour-from-face"];
+/// The host commands an entry may call, as the manifest's `runtime.commands` lists them.
+pub const HOST_COMMANDS: &[&str] = &["model.faces", "model.edges"];
 /// Most points of one polygon, and most regions in one call.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -41,12 +46,20 @@ impl From<CamError> for EntryError {
     }
 }
 
+/// The app's command surface, as the plugin sees it: `commands.run` on `wasm32`, a stand-in in
+/// tests.
+pub trait Host {
+    /// Runs the app command `command` with `args` and returns its reply.
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError>;
+}
+
 /// Runs `entry` with `params` (a JSON object) and returns its JSON result.
-pub fn execute(entry: &str, params: &str) -> Result<String, EntryError> {
+pub fn execute(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let result = match entry {
         "about" => about(),
         "contour" => contour_entry(serde_json::from_value(params).map_err(|e| refuse("params", e.to_string()))?)?,
+        "contour-from-face" => contour_from_face(host, params)?,
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
     };
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
@@ -170,6 +183,34 @@ fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
     }))
 }
 
+/// `contour`, with the outline read from a planar face of a body in the open design.
+///
+/// Takes `body` (its name), `face` (index or name from `model.faces`; default the one highest face
+/// that looks up) and every `contour` parameter except `polygon` and `regions`. `top` defaults to
+/// the face's height. Work XY is world XY.
+fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryError> {
+    let Value::Object(mut p) = params else { return Err(refuse("params", "the parameters are a JSON object")) };
+    for taken in ["polygon", "regions"] {
+        if p.contains_key(taken) {
+            return Err(refuse(taken, format!("contour-from-face reads the outline from the face; `{taken}` belongs to contour")));
+        }
+    }
+    let body = match p.remove("body") {
+        Some(Value::String(b)) if !b.is_empty() => b,
+        _ => return Err(refuse("body", "name the body whose face is cut, as model.faces knows it")),
+    };
+    let which = face::FaceRef::from_json(p.remove("face").as_ref())?;
+    let faces = host.run("model.faces", json!({"body": body}))?;
+    let edges = host.run("model.edges", json!({"body": body}))?;
+    let f = face::face_region(&faces, &edges, &which)?;
+    p.insert("regions".into(), serde_json::to_value(vec![&f.region]).map_err(|e| refuse("regions", e.to_string()))?);
+    p.entry("top").or_insert(json!(f.z));
+    let input: ContourInput = serde_json::from_value(Value::Object(p)).map_err(|e| refuse("params", e.to_string()))?;
+    let mut out = contour_entry(input)?;
+    out["face"] = json!({"body": body, "index": f.index, "name": f.face, "z": f.z, "holes": f.region.holes.len()});
+    Ok(out)
+}
+
 /// The generated `craft:plugin` bindings. Their glue needs `unsafe`; nothing else in FCam does.
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
@@ -181,9 +222,27 @@ mod guest {
 
     struct Fcam;
 
+    /// The host's `commands.run`.
+    struct Commands;
+
+    impl super::Host for Commands {
+        fn run(&mut self, command: &str, args: serde_json::Value) -> Result<serde_json::Value, super::EntryError> {
+            let reply = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| {
+                let why = match e {
+                    PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) => s,
+                    PluginError::CommandFailed(f) => f.reason,
+                    PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
+                    PluginError::Cancelled => "cancelled".into(),
+                };
+                super::refuse("body", format!("{command} failed: {why}"))
+            })?;
+            serde_json::from_str(&reply).map_err(|e| super::refuse("body", format!("{command} replied with no JSON: {e}")))
+        }
+    }
+
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
-            super::execute(&entry, &params).map_err(|e| PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }))
+            super::execute(&mut Commands, &entry, &params).map_err(|e| PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }))
         }
     }
 
@@ -194,8 +253,104 @@ mod guest {
 mod tests {
     use super::*;
 
+    /// A host for entries that must not call any command.
+    struct NoHost;
+
+    impl Host for NoHost {
+        fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+            panic!("this entry called the host command {command}")
+        }
+    }
+
+    /// The host replies recorded from SolidCraft 0.50.0 for the body `Teil` (`fixtures/`), and the
+    /// commands it was asked for.
+    struct Recorded {
+        faces: &'static str,
+        edges: &'static str,
+        calls: Vec<String>,
+    }
+
+    impl Recorded {
+        fn platte() -> Recorded {
+            Recorded { faces: include_str!("../fixtures/platte.faces.json"), edges: include_str!("../fixtures/platte.edges.json"), calls: vec![] }
+        }
+    }
+
+    impl Host for Recorded {
+        fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+            self.calls.push(command.into());
+            assert!(HOST_COMMANDS.contains(&command), "{command} is not in the manifest's runtime.commands");
+            if args["body"] != "Teil" {
+                return Err(refuse("body", format!("{command} failed: no body named {}", args["body"])));
+            }
+            let text = if command == "model.faces" { self.faces } else { self.edges };
+            Ok(serde_json::from_str(text).unwrap())
+        }
+    }
+
     fn run(entry: &str, params: Value) -> Result<Value, EntryError> {
-        execute(entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+        execute(&mut NoHost, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+    }
+
+    fn from_face(params: Value) -> Result<Value, EntryError> {
+        execute(&mut Recorded::platte(), "contour-from-face", &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+    }
+
+    fn plate_cut() -> Value {
+        json!({"body": "Teil", "tool": {"number": 1, "diameter": 6, "flute_length": 20}, "bottom": 0, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000})
+    }
+
+    #[test]
+    fn the_manifest_lists_the_entries_and_host_commands() {
+        let m: Value = serde_json::from_str(include_str!("../../../plugin/plugin.json")).unwrap();
+        let entries: Vec<&str> = m["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(entries, ENTRIES);
+        assert_eq!(m["runtime"]["commands"], json!(HOST_COMMANDS));
+    }
+
+    /// The rounded plate's top face (z 10) around the outside: arcs for the R5 corners, from the
+    /// face's height down to 0.
+    #[test]
+    fn a_contour_round_the_top_face_of_a_rounded_plate() {
+        let mut host = Recorded::platte();
+        let out: Value = serde_json::from_str(&execute(&mut host, "contour-from-face", &plate_cut().to_string()).unwrap()).unwrap();
+        assert_eq!(host.calls, ["model.faces", "model.edges"]);
+        assert_eq!(out["face"]["name"], "F1:+z");
+        assert_eq!(out["face"]["z"], 10.0);
+        assert_eq!(out["face"]["holes"], 1);
+        let gcode = out["gcode"].as_str().unwrap();
+        // The tool centre runs R5 + 3 = R8 round each corner: arcs, not facets.
+        assert!(gcode.contains("G2") || gcode.contains("G3"), "{gcode}");
+        assert!(gcode.contains("Z7.5"), "the first pass is 2.5 below the face at Z10: {gcode}");
+        assert!(gcode.contains("Z0"), "{gcode}");
+        assert_eq!(out["readback"]["within"], true);
+    }
+
+    #[test]
+    fn an_inside_contour_of_the_face_follows_its_hole() {
+        let mut p = plate_cut();
+        p["side"] = json!("inside");
+        p["tool"]["diameter"] = json!(4);
+        assert_eq!(from_face(p).unwrap()["readback"]["within"], true);
+    }
+
+    #[test]
+    fn contour_from_face_takes_no_outline_of_its_own_and_needs_a_body() {
+        let mut p = plate_cut();
+        p["polygon"] = json!([[0, 0], [1, 0], [1, 1]]);
+        assert_eq!(from_face(p).unwrap_err().field, "polygon");
+        let mut p = plate_cut();
+        p.as_object_mut().unwrap().remove("body");
+        assert_eq!(from_face(p).unwrap_err().field, "body");
+        let mut p = plate_cut();
+        p["body"] = json!("Anderes");
+        assert!(from_face(p).unwrap_err().reason.contains("no body named"));
+        let mut p = plate_cut();
+        p["face"] = json!("F1:+y");
+        assert_eq!(from_face(p).unwrap_err().field, "face");
+        let mut p = plate_cut();
+        p["spare"] = json!(1);
+        assert_eq!(from_face(p).unwrap_err().field, "params");
     }
 
     fn square() -> Value {
@@ -250,6 +405,6 @@ mod tests {
         p["tool"]["diameter"] = json!(-6);
         assert_eq!(run("contour", p).unwrap_err().field, "params");
         assert_eq!(run("pocket", json!({})).unwrap_err().field, "entry");
-        assert_eq!(execute("about", "not json").unwrap_err().field, "params");
+        assert_eq!(execute(&mut NoHost, "about", "not json").unwrap_err().field, "params");
     }
 }

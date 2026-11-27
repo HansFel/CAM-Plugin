@@ -1,0 +1,93 @@
+{
+  "format": "solidcraft/69",
+  "name": "platte.design",
+  "units": "mm",
+  "params": [],
+  "features": [
+    {
+      "id": 1,
+      "name": "Box1",
+      "suppressed": false,
+      "body_names": [
+        "Teil"
+      ],
+      "param_names": [
+        "d1",
+        "d2",
+        "d3"
+      ],
+      "type": "box",
+      "corner": [0.0, 0.0, 0.0],
+      "length": "40",
+      "width": "30",
+      "height": "10",
+      "operation": "new_body"
+    },
+    {
+      "id": 2,
+      "name": "Fillet1",
+      "suppressed": false,
+      "param_names": [
+        "d4"
+      ],
+      "edge_refs": [
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [40.0, 30.0, 10.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [40.0, 30.0, 10.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [40.0, 30.0, 10.0]
+        },
+        {
+          "dir": [0.0, 0.0, 1.0],
+          "min": [0.0, 0.0, 0.0],
+          "max": [40.0, 30.0, 10.0]
+        }
+      ],
+      "edge_names": [
+        "F1:-x|F1:-y",
+        "F1:+x|F1:-y",
+        "F1:+x|F1:+y",
+        "F1:+y|F1:-x"
+      ],
+      "type": "fillet",
+      "edges": [
+        [0.0, 0.0, 5.0],
+        [40.0, 0.0, 5.0],
+        [40.0, 30.0, 5.0],
+        [0.0, 30.0, 5.0]
+      ],
+      "radius": "5",
+      "turn": "auto",
+      "tangent_chain": false
+    },
+    {
+      "id": 3,
+      "name": "Hole1",
+      "suppressed": false,
+      "param_names": [
+        "d5"
+      ],
+      "face_names": [
+        "F1:+z"
+      ],
+      "type": "hole",
+      "position": [12.0, 15.0, 10.0],
+      "direction": [-0.0, 0.0, -1.0],
+      "diameter": "8",
+      "hole": {
+        "type": "simple"
+      }
+    }
+  ],
+  "next_id": 4,
+  "next_component_color_index": 0
+}

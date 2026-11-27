@@ -1,0 +1,16 @@
+{
+  "entry": "contour-from-face",
+  "design": "platte.design.json",
+  "params": {
+    "body": "Teil",
+    "tool": {"number": 1, "diameter": 6, "flute_length": 20},
+    "bottom": 0,
+    "stepdown": 2.5,
+    "feed": 600,
+    "spindle_rpm": 12000
+  },
+  "expect": {
+    "reply": {"result": {"face": {"name": "F1:+z", "z": 10, "holes": 1}, "readback": {"within": true}}},
+    "model": {"body_count": 1}
+  }
+}

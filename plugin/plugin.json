@@ -35,9 +35,37 @@
           },
           "required": ["tool", "bottom", "stepdown", "feed", "spindle_rpm"]
         }
+      },
+      {
+        "name": "contour-from-face",
+        "effect": "read",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "body": {"type": "string", "description": "The body whose face is cut, by name"},
+            "face": {"type": ["integer", "string"], "description": "The face, by index or name from model.faces; default the one highest face that looks up (+Z). Its edges must be lines or arcs of upright cylinders"},
+            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}}, "required": ["number", "diameter", "flute_length"]},
+            "side": {"type": "string", "enum": ["outside", "inside", "on"]},
+            "climb": {"type": "boolean"},
+            "stock_to_leave": {"type": "number"},
+            "top": {"type": "number", "description": "Default: the face's height (world Z)"},
+            "bottom": {"type": "number"},
+            "stepdown": {"type": "number"},
+            "clearance": {"type": "number"},
+            "retract": {"type": "number"},
+            "feed": {"type": "number", "description": "mm/min"},
+            "plunge": {"type": "number", "description": "mm/min"},
+            "spindle_rpm": {"type": "number"},
+            "coolant": {"type": "boolean"},
+            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
+            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
+            "name": {"type": "string"}
+          },
+          "required": ["body", "tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+        }
       }
     ],
-    "commands": [],
+    "commands": ["model.faces", "model.edges"],
     "limits": {"fuel": 20000000000, "memory_mib": 128, "deadline_ms": 30000}
   }
 }
