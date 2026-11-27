@@ -119,7 +119,7 @@
       }
     ],
     "ribbon_groups": [
-      {"label": "FCam", "icon": "icons/fcam.svg", "entries": ["contour", "contour-from-face"]}
+      {"label": "FCam", "icon": "icons/fcam.svg", "entries": ["contour-from-face"]}
     ],
     "commands": ["model.faces", "model.edges"],
     "permissions": {"files": [{"name": "programs", "read": false, "write": true}]},
