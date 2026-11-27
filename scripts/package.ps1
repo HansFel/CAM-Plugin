@@ -16,7 +16,17 @@ if (Test-Path "$dir\tests") { Remove-Item -Recurse -Force "$dir\tests" }
 $version = (Get-Content plugin\plugin.json -Raw | ConvertFrom-Json).version
 $zip = "target\package\fcam-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
-Compress-Archive -Path $dir -DestinationPath $zip
+# Not Compress-Archive: Windows PowerShell 5 writes `fcam\fcam.wasm`, and SolidCraft refuses a
+# backslash in a .zip path. Every entry is `fcam/<path>` with forward slashes.
+Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+$root = (Resolve-Path $dir).Path
+$archive = [System.IO.Compression.ZipFile]::Open((Join-Path (Get-Location) $zip), 'Create')
+try {
+    Get-ChildItem -Recurse -File $root | ForEach-Object {
+        $name = 'fcam/' + $_.FullName.Substring($root.Length + 1).Replace('\', '/')
+        [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $_.FullName, $name, 'Optimal')
+    }
+} finally { $archive.Dispose() }
 # The host test cases go into the folder only after zipping, so the zip users install has none:
 # solidcraft-cli plugin test target\package\fcam
 Copy-Item -Recurse plugin\tests "$dir\tests"
