@@ -64,6 +64,8 @@ finishing pass, and the job's tools; then the personal tool library and the mach
 so the tree is the entry's result and is not kept open; FCam moves it into a panel once a
 release has them.
 
+FCam-Fenster names its version in its title and, under the connection line, the FCam plugin it fits (the same major and minor version: both are built from this workspace) and the one installed (`plugin_version` of `plugin.tools`); a plugin that does not fit is shown in orange with what to install or build.
+
 Until then **FCam-Fenster** (`crates/fcam-fenster`, `cargo build --release -p fcam-fenster`)
 keeps the tree open beside SolidCraft, in its own window. It talks to the running app over its
 control channel (`docs/control-protocol.md` in SolidCraft), as an agent's MCP bridge does: it finds

@@ -29,6 +29,8 @@ pub struct FcamWindow {
     program: Option<Program>,
     /// Case-insensitive search in the shown program; original line numbers stay visible.
     program_query: String,
+    /// The installed FCam plugin's version, once the app named it.
+    plugin: Option<String>,
 }
 
 impl FcamWindow {
@@ -59,6 +61,7 @@ impl FcamWindow {
             view: ViewState::default(),
             program: None,
             program_query: String::new(),
+            plugin: None,
         }
     }
 
@@ -83,6 +86,7 @@ impl FcamWindow {
                     self.program = Some(*p);
                     self.program_query.clear();
                 }
+                Update::Plugin(v) => self.plugin = v,
             }
         }
     }
@@ -107,6 +111,16 @@ impl eframe::App for FcamWindow {
                 let colour = if self.connected { Color32::from_rgb(60, 150, 80) } else { Color32::from_rgb(200, 70, 50) };
                 ui.label(RichText::new(&self.connection).color(colour));
             });
+            let fit = crate::version::fit(self.plugin.as_deref());
+            let text = RichText::new(crate::version::line(self.plugin.as_deref())).small();
+            match fit {
+                crate::version::Fit::PluginOlder | crate::version::Fit::PluginNewer => {
+                    ui.label(text.color(Color32::from_rgb(210, 140, 30)));
+                }
+                _ => {
+                    ui.label(text.weak());
+                }
+            }
             ui.horizontal(|ui| {
                 if ui.add_enabled(self.connected, egui::Button::new("Neu laden")).clicked() {
                     let _ = self.requests.send(Request::Refresh);

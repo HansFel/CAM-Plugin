@@ -13,6 +13,7 @@ mod app;
 mod control;
 mod model;
 mod program;
+mod version;
 mod view;
 mod view3d;
 mod worker;
@@ -23,7 +24,7 @@ fn main() -> eframe::Result {
     let program = setup_arg("--programm", std::env::args().skip(1));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("FCam-Fenster")
+            .with_title(format!("FCam-Fenster {}", version::VERSION))
             .with_inner_size([520.0, 820.0])
             .with_min_inner_size([320.0, 240.0]),
         ..Default::default()

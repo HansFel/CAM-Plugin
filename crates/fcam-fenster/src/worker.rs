@@ -49,6 +49,8 @@ pub enum Update {
     Simulation(bool),
     /// A setup's program, made or written.
     Program(Box<Program>),
+    /// The installed FCam plugin's version; none while unknown or not connected.
+    Plugin(Option<String>),
 }
 
 /// Runs until the window is closed (the request channel ends).
@@ -66,7 +68,14 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut paths_for: Option<PathsFor> = None;
     let mut meshes = MeshCache::default();
     let mut simulate = false;
+    let mut plugin: Option<String> = None;
     loop {
+        // The installed FCam's version, known after the first call and again after a reinstall.
+        let now = fcam.as_ref().and_then(|f| f.installed().map(str::to_owned));
+        if now != plugin {
+            plugin = now;
+            send(Update::Plugin(plugin.clone()));
+        }
         if fcam.is_none() {
             match connect(port) {
                 Ok((conn, events, p)) => {

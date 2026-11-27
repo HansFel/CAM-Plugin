@@ -144,11 +144,18 @@ pub fn reply_result(msg: Value) -> Result<Value, String> {
 pub struct Fcam {
     pub conn: Connection,
     approval: Option<String>,
+    /// The installed FCam's version (`plugin_version` of the same reply), once asked.
+    installed: Option<String>,
 }
 
 impl Fcam {
     pub fn new(conn: Connection) -> Fcam {
-        Fcam { conn, approval: None }
+        Fcam { conn, approval: None, installed: None }
+    }
+
+    /// The installed FCam plugin's version, as the app last named it.
+    pub fn installed(&self) -> Option<&str> {
+        self.installed.as_deref()
     }
 
     /// The approval of the FCam package installed now (`plugin.tools`), asked once and again
@@ -160,6 +167,7 @@ impl Fcam {
         let reply = self.conn.call("command", json!({"command": "plugin.tools", "params": {"name": format!("{PLUGIN}.overview")}}))?;
         let approval = approval_of(&reply)?;
         self.approval = Some(approval.clone());
+        self.installed = version_of(&reply);
         Ok(approval)
     }
 
@@ -196,6 +204,15 @@ pub fn entry_call(entry: &str, approval: &str, params: Value, expected: Option<&
         inner["expected_design"] = design.clone();
     }
     json!({"command": format!("{PLUGIN}.{entry}"), "params": inner})
+}
+
+/// The plugin's version in a `plugin.tools` reply (`plugin_version`, SolidCraft 0.45 on).
+pub fn version_of(reply: &Value) -> Option<String> {
+    reply
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| tools.iter().find_map(|t| t.get("plugin_version").and_then(Value::as_str)))
+        .map(str::to_owned)
 }
 
 /// The approval in a `plugin.tools` reply for one tool.

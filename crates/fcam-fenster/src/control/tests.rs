@@ -92,3 +92,10 @@ fn a_missing_fcam_is_said() {
     assert!(approval_of(&json!({"tools": []})).unwrap_err().contains("nicht installiert"));
     assert_eq!(approval_of(&json!({"tools": [{"approval": "A"}]})), Ok("A".to_owned()));
 }
+
+#[test]
+fn the_installed_plugin_version_comes_from_the_tools_reply() {
+    let reply = json!({"tools": [{"name": "fcam.overview", "approval": "H", "plugin_version": "0.35.0"}]});
+    assert_eq!(super::version_of(&reply).as_deref(), Some("0.35.0"));
+    assert_eq!(super::version_of(&json!({"tools": []})), None);
+}
