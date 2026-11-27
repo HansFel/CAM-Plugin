@@ -80,7 +80,9 @@ release has them.
 FCam-Fenster names its version in its title and, under the connection line, the FCam plugin it fits (the same major and minor version: both are built from this workspace) and the one installed (`plugin_version` of `plugin.tools`); a plugin that does not fit is shown in orange with what to install or build.
 
 Until then **FCam-Fenster** (`crates/fcam-fenster`, `cargo build --release -p fcam-fenster`)
-keeps the tree open beside SolidCraft, in its own window. It talks to the running app over its
+keeps the tree open beside SolidCraft, in its own window. `scripts/fenster-verknuepfung.ps1`
+puts a shortcut with FCam's icon on the desktop and in the Start menu (`fcam-fenster --icon
+DATEI.ico` writes the icon). It talks to the running app over its
 control channel (`docs/control-protocol.md` in SolidCraft), as an agent's MCP bridge does: it finds
 the most recently started app through `control/current.port` and its launch token (`--port N`
 picks another; `--bahnen JOB/AUFSPANNUNG` opens that setup's toolpath view at start), asks `overview` with `data: true` (FCam 0.26 on: the tree as data, with each

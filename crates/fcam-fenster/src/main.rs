@@ -5,12 +5,14 @@
 //!
 //! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG] [--programm JOB/AUFSPANNUNG]`: by default
 //! the most recently started SolidCraft; `--bahnen` opens that setup's toolpath view at once,
-//! `--programm` its G-code program.
+//! `--programm` its G-code program. `fcam-fenster --icon DATEI.ico` writes the window's icon as a
+//! Windows icon file and ends (for a desktop shortcut).
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
 mod control;
+mod icon;
 mod model;
 mod palette;
 mod program;
@@ -20,6 +22,13 @@ mod view3d;
 mod worker;
 
 fn main() -> eframe::Result {
+    if let Some(path) = setup_value("--icon", std::env::args().skip(1)) {
+        if let Err(e) = icon::write_ico(std::path::Path::new(&path)) {
+            eprintln!("{path}: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let port = port_arg(std::env::args().skip(1));
     let paths = paths_arg(std::env::args().skip(1));
     let program = setup_arg("--programm", std::env::args().skip(1));
@@ -27,7 +36,8 @@ fn main() -> eframe::Result {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(format!("FCam-Fenster {}", version::VERSION))
             .with_inner_size([520.0, 820.0])
-            .with_min_inner_size([320.0, 240.0]),
+            .with_min_inner_size([320.0, 240.0])
+            .with_icon(std::sync::Arc::new(icon::window())),
         ..Default::default()
     };
     eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program)))))
@@ -49,6 +59,20 @@ fn port_arg(mut args: impl Iterator<Item = String>) -> Option<u16> {
 /// `--bahnen JOB/AUFSPANNUNG`: the setup whose toolpaths the window shows from the start.
 fn paths_arg(args: impl Iterator<Item = String>) -> Option<worker::PathsFor> {
     setup_arg("--bahnen", args)
+}
+
+/// `FLAG VALUE` or `FLAG=VALUE` among the arguments.
+fn setup_value(flag: &str, mut args: impl Iterator<Item = String>) -> Option<String> {
+    let with_value = format!("{flag}=");
+    while let Some(a) = args.next() {
+        if a == flag {
+            return args.next();
+        }
+        if let Some(v) = a.strip_prefix(&with_value) {
+            return Some(v.to_owned());
+        }
+    }
+    None
 }
 
 /// `FLAG JOB/AUFSPANNUNG` or `FLAG=JOB/AUFSPANNUNG` among the arguments.
