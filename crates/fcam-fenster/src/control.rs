@@ -186,7 +186,16 @@ impl Fcam {
 
     fn run_once(&mut self, entry: &str, params: Value, expected: Option<&Value>) -> Result<Value, String> {
         let approval = self.approval()?;
-        let reply = self.conn.call("command", entry_call(entry, &approval, params, expected))?;
+        let reply = match self.conn.call("command", entry_call(entry, &approval, params.clone(), expected)) {
+            // SolidCraft 0.51 knows `fcam.<entry>` only in a design whose session has the package
+            // registered; after a run from FCam's own dialog the active one may not. `plugin.run`
+            // with the installed package's folder runs the same entry, approval and all.
+            Err(e) if e.starts_with(&format!("unknown command `{PLUGIN}.")) => {
+                let Some(folder) = installed_folder() else { return Err(e) };
+                self.conn.call("command", folder_call(&folder, entry, &approval, params, expected))?
+            }
+            other => other?,
+        };
         Ok(reply.get("result").cloned().unwrap_or(reply))
     }
 
@@ -206,6 +215,23 @@ pub fn entry_call(entry: &str, approval: &str, params: Value, expected: Option<&
     json!({"command": format!("{PLUGIN}.{entry}"), "params": inner})
 }
 
+/// The `command` request that runs FCam entry `entry` as `plugin.run` from the package `folder`.
+pub fn folder_call(folder: &str, entry: &str, approval: &str, params: Value, expected: Option<&Value>) -> Value {
+    let mut inner = json!({"path": folder, "approval": approval, "entry": entry, "params": params});
+    if let Some(design) = expected {
+        inner["expected_design"] = design.clone();
+    }
+    json!({"command": "plugin.run", "params": inner})
+}
+
+/// The folder SolidCraft installs FCam into: `SOLIDCRAFT_PLUGINS_DIR`, else
+/// `%LOCALAPPDATA%\SolidCraft\plugins`, with `fcam` in it.
+fn installed_folder() -> Option<String> {
+    let dir = std::env::var_os("SOLIDCRAFT_PLUGINS_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|d| std::path::Path::new(&d).join("SolidCraft").join("plugins")))?;
+    Some(dir.join(PLUGIN).to_string_lossy().into_owned())
+}
 /// The plugin's version in a `plugin.tools` reply (`plugin_version`, SolidCraft 0.45 on).
 pub fn version_of(reply: &Value) -> Option<String> {
     reply
