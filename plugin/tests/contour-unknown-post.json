@@ -1,0 +1,16 @@
+{
+  "entry": "contour",
+  "params": {
+    "polygon": [[0, 0], [40, 0], [40, 30], [0, 30]],
+    "tool": {"number": 1, "diameter": 6, "flute_length": 20},
+    "bottom": -5,
+    "stepdown": 2.5,
+    "feed": 600,
+    "spindle_rpm": 12000,
+    "post": "nope"
+  },
+  "expect": {
+    "error": "invalid_input",
+    "message": "no post `nope`"
+  }
+}

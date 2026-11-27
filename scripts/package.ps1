@@ -10,8 +10,13 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 & $wt component new target\wasm32-unknown-unknown\release\fcam_plugin.wasm -o "$dir\fcam.wasm"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item plugin\plugin.json "$dir\plugin.json"
+if (Test-Path "$dir\tests") { Remove-Item -Recurse -Force "$dir\tests" }
 $version = (Get-Content plugin\plugin.json -Raw | ConvertFrom-Json).version
 $zip = "target\package\fcam-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
 Compress-Archive -Path $dir -DestinationPath $zip
+# The host test cases go into the folder only after zipping, so the zip users install has none:
+# solidcraft-cli plugin test target\package\fcam
+Copy-Item -Recurse plugin\tests "$dir\tests"
 "package: $zip"
+"tests:   solidcraft-cli plugin test $dir"
