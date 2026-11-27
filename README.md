@@ -103,6 +103,15 @@ refused. An FCam before 0.33 refuses the field: the window then turns the box of
 paths. Arcs come as points within 0.02 mm,
 to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
 An operation that does not plan says why in the legend, and the others still show.
+"3D" (window of FCam 0.35) shows the same data in space, to see how the part lies in its stock:
+the selected body shaded and lit, the stock as light glass with its edges (the hidden ones
+dashed; a bar or tube as its circles and outline), the work zero's three axes, an arrow where the
+tool comes from (work +Z: a turned setup turns the part, not the tool) and the paths. With
+"Simulation" on, the stock left replaces the glass. Dragging turns the view, Shift+drag or the
+right mouse button moves it, the wheel zooms, a double click fits it again; "Iso", "Oben",
+"Vorne" and "Rechts" are the usual views ("Oben" and "Vorne" match the flat views). It is an
+orthographic picture painted back to front with egui (`crates/fcam-fenster/src/view3d.rs`),
+large triangles split first so they sort right; display only, no collision check.
 "Programm anzeigen" on a setup (window of FCam 0.30) makes the setup's program as "Programm
 schreiben" would (`job kind post`, `save: false`) and shows it below the tree, line by line with
 its numbers, its length, the estimated time and how it read back against its toolpaths;

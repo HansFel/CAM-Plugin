@@ -5,6 +5,7 @@
 //! The wheel zooms about the cursor, dragging moves the picture, a double click fits it again.
 
 use crate::model::{BodyMesh, PathOperation, Paths, Simulation, Stock};
+use crate::view3d::{self, Orbit};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use std::collections::BTreeSet;
 
@@ -69,10 +70,13 @@ pub struct ViewState {
     pub simulate: bool,
     /// Operation numbers the user hid.
     pub hidden: BTreeSet<usize>,
+    /// The 3D view (0.35) instead of the flat projection: the part in its stock, turned by dragging.
+    pub three_d: bool,
+    pub orbit: Orbit,
     zoom: f32,
     pan: Vec2,
-    /// The job and setup the zoom belongs to: another setup is fitted again.
-    shown: Option<(String, Option<String>, Projection)>,
+    /// The job, setup and view the zoom belongs to: another one is fitted again.
+    shown: Option<(String, Option<String>, Projection, bool)>,
 }
 
 impl Default for ViewState {
@@ -84,6 +88,8 @@ impl Default for ViewState {
             show_model: true,
             simulate: false,
             hidden: BTreeSet::new(),
+            three_d: false,
+            orbit: Orbit::ISO,
             zoom: 1.0,
             pan: Vec2::ZERO,
             shown: None,
@@ -219,7 +225,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         ui.allocate_space(ui.available_size());
         return None;
     }
-    let key = (paths.job.clone(), paths.setup.clone(), state.projection);
+    let key = (paths.job.clone(), paths.setup.clone(), state.projection, state.three_d);
     if state.shown.as_ref() != Some(&key) {
         state.fit_again();
         state.shown = Some(key);
@@ -237,10 +243,20 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
     let mut toggled = None;
     ui.horizontal_wrapped(|ui| {
         for p in Projection::ALL {
-            ui.selectable_value(&mut state.projection, p, p.label());
+            if ui.selectable_label(!state.three_d && state.projection == p, p.label()).clicked() {
+                state.projection = p;
+                state.three_d = false;
+            }
+        }
+        if ui
+            .selectable_label(state.three_d, "3D")
+            .on_hover_text("Werkstück im Rohteil, Nullpunkt und Werkzeugrichtung räumlich; Ziehen dreht, Umschalt+Ziehen verschiebt")
+            .clicked()
+        {
+            state.three_d = true;
         }
         ui.checkbox(&mut state.rapids, "Eilgänge");
-        ui.add_enabled(state.projection == Projection::Top, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
+        ui.add_enabled(state.projection == Projection::Top && !state.three_d, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
             .on_hover_text("jeder Schnitt so breit wie sein Fräser: ungefähr, was die Bearbeitung wegnimmt");
         ui.checkbox(&mut state.show_model, "Modell").on_hover_text("den in SolidCraft ausgewählten Körper hinter den Bahnen zeigen");
         if ui
@@ -257,6 +273,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
             state.fit_again();
         }
     });
+    if state.three_d {
+        ui.horizontal_wrapped(|ui| {
+            ui.weak("Blick:");
+            for (name, orbit) in Orbit::PRESETS {
+                if ui.selectable_label(state.orbit == orbit, name).clicked() {
+                    state.orbit = orbit;
+                    state.fit_again();
+                }
+            }
+        });
+    }
     let mut hovered_op = None;
     ui.horizontal_wrapped(|ui| {
         for op in &paths.operations {
@@ -293,7 +320,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         state.fit_again();
     }
     if response.dragged() {
-        state.pan += response.drag_delta();
+        let move_it = ui.input(|i| i.modifiers.shift)
+            || response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle);
+        if state.three_d && !move_it {
+            state.orbit = state.orbit.turned(response.drag_delta());
+        } else {
+            state.pan += response.drag_delta();
+        }
     }
     if let Some(cursor) = response.hover_pos() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
@@ -303,6 +337,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
             state.pan = pan_for_zoom(state.pan, cursor, rect.center(), zoom / state.zoom);
             state.zoom = zoom;
         }
+    }
+    if state.three_d {
+        let stock_left = simulation.and_then(|s| s.mesh.as_ref()).map(|m| (m.positions.as_slice(), m.triangles.as_slice()));
+        let shown = view3d::Shown { hidden: &state.hidden, rapids: state.rapids, show_model: state.show_model, stock_left };
+        let fit = Fit::new(view3d::bounds(paths, state.orbit, &shown), rect, state.zoom, state.pan);
+        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        view3d::draw(&painter, &fit, state.orbit, paths, &shown, hovered_op, ui.visuals().text_color());
+        let hint = "3D · Ziehen: drehen · Umschalt+Ziehen: verschieben · Rad: zoomen · Doppelklick: einpassen";
+        painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, hint, FontId::monospace(12.0), ui.visuals().text_color());
+        return toggled;
     }
     let b = bounds_with_model(paths, state.projection, &state.hidden, state.rapids, state.show_model);
     let fit = Fit::new(b, rect, state.zoom, state.pan);

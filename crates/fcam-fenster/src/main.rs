@@ -14,6 +14,7 @@ mod control;
 mod model;
 mod program;
 mod view;
+mod view3d;
 mod worker;
 
 fn main() -> eframe::Result {
