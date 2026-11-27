@@ -40,7 +40,7 @@ pub fn line(installed: Option<&str>) -> String {
     let own = format!("FCam-Fenster {VERSION} · passt zu FCam-Plugin {VERSION}");
     match (installed, fit(installed)) {
         (None, _) | (_, Fit::Unknown) => own,
-        (Some(v), Fit::Fits) => format!("{own} · installiert: FCam {v} ✓"),
+        (Some(v), Fit::Fits) => format!("{own} · installiert: FCam {v} ✔"),
         (Some(v), Fit::PluginOlder) => {
             format!("{own} · ⚠ installiert ist FCam {v}: in SolidCraft fcam-{VERSION}.zip installieren")
         }
@@ -68,7 +68,7 @@ mod tests {
     #[test]
     fn the_line_names_both_versions_and_what_to_do() {
         assert_eq!(line(None), format!("FCam-Fenster {VERSION} · passt zu FCam-Plugin {VERSION}"));
-        assert!(line(Some(VERSION)).ends_with('✓'));
+        assert!(line(Some(VERSION)).ends_with('✔'));
         let old = line(Some("0.1.0"));
         assert!(old.contains("installiert ist FCam 0.1.0") && old.contains(&format!("fcam-{VERSION}.zip")), "{old}");
         assert!(line(Some("99.0.0")).contains("cargo build"));

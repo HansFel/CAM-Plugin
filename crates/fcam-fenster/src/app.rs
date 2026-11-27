@@ -7,6 +7,8 @@ use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
 use crate::worker::{self, PathsFor, Request, Update};
 use eframe::egui::{self, Color32, RichText};
+
+use crate::palette;
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -127,7 +129,7 @@ impl eframe::App for FcamWindow {
                 }
                 if let Some(form) = self.overview.as_ref().map(new_job_form)
                     && ui
-                        .add_enabled(self.connected && !self.busy, egui::Button::new("Neuer Job"))
+                        .add_enabled(self.connected && !self.busy, palette::button(ui, "Neuer Job", palette::JOB))
                         .on_hover_text("legt eine Konstruktion mit einer neuen, noch freien Jobbezeichnung in SolidCraft an")
                         .clicked()
                 {
@@ -207,52 +209,71 @@ impl FcamWindow {
     fn tree(&mut self, ui: &mut egui::Ui, overview: &Overview) {
         if overview.jobs.is_empty() {
             ui.weak("Diese Konstruktion hat noch keinen FCam-Job. Mit einem Klick beginnen; Nullpunkt und Rohteil folgen im SolidCraft-Formular.");
-            if ui.button("Ersten Job anlegen").clicked() {
+            if ui.add(palette::button(ui, "Ersten Job anlegen", palette::JOB)).clicked() {
                 self.send(Action::Edit { entry: "setup".into(), form: new_job_form(overview) });
             }
         }
         for job in &overview.jobs {
             self.job(ui, job);
         }
-        ui.separator();
+        ui.add_space(6.0);
         let jobs: Vec<String> = overview.jobs.iter().filter(|j| j.error.is_none()).map(|j| j.name.clone()).collect();
-        egui::CollapsingHeader::new(format!("Werkzeugbibliothek ({})", overview.library.tools.len())).id_salt("bibliothek").show(ui, |ui| {
-            if let Some(e) = &overview.library.error {
-                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("nicht lesbar: {e}"));
-                return;
-            }
-            if ui.small_button("Neues Werkzeug").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, Ziel Bibliothek").clicked() {
-                self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "library"}) });
-            }
-            for t in &overview.library.tools {
-                self.tool(ui, None, t, &jobs);
-            }
+        palette::section(ui, palette::LIBRARY, false, |ui| {
+            let title = palette::heading(format!("Werkzeugbibliothek ({})", overview.library.tools.len()), palette::LIBRARY);
+            egui::CollapsingHeader::new(title).id_salt("bibliothek").show(ui, |ui| {
+                if let Some(e) = &overview.library.error {
+                    ui.colored_label(palette::REMOVE, format!("nicht lesbar: {e}"));
+                    return;
+                }
+                if ui
+                    .add(palette::small_button(ui, "Neues Werkzeug", palette::LIBRARY))
+                    .on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, Ziel Bibliothek")
+                    .clicked()
+                {
+                    self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "library"}) });
+                }
+                for t in &overview.library.tools {
+                    self.tool(ui, None, t, &jobs, palette::LIBRARY);
+                }
+            });
         });
-        egui::CollapsingHeader::new(format!("Maschinen ({})", overview.machines.machines.len())).id_salt("maschinen").show(ui, |ui| {
-            if let Some(e) = &overview.machines.error {
-                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("nicht lesbar: {e}"));
-                return;
-            }
-            if ui.small_button("Neue Maschine").on_hover_text("öffnet das Maschinen-Formular in SolidCraft").clicked() {
-                self.send(Action::Edit { entry: "machine".into(), form: json!({}) });
-            }
-            if overview.machines.machines.is_empty() {
-                ui.weak("keine");
-            }
-            for m in &overview.machines.machines {
-                self.machine(ui, m);
-            }
+        palette::section(ui, palette::MACHINES, false, |ui| {
+            let title = palette::heading(format!("Maschinen ({})", overview.machines.machines.len()), palette::MACHINES);
+            egui::CollapsingHeader::new(title).id_salt("maschinen").show(ui, |ui| {
+                if let Some(e) = &overview.machines.error {
+                    ui.colored_label(palette::REMOVE, format!("nicht lesbar: {e}"));
+                    return;
+                }
+                if ui
+                    .add(palette::small_button(ui, "Neue Maschine", palette::MACHINES))
+                    .on_hover_text("öffnet das Maschinen-Formular in SolidCraft")
+                    .clicked()
+                {
+                    self.send(Action::Edit { entry: "machine".into(), form: json!({}) });
+                }
+                if overview.machines.machines.is_empty() {
+                    ui.weak("keine");
+                }
+                for m in &overview.machines.machines {
+                    self.machine(ui, m);
+                }
+            });
         });
     }
 
     /// One tool of job `job`, or of the library when `job` is `None` (then with "In den Job" for
-    /// each of `jobs`).
-    fn tool(&mut self, ui: &mut egui::Ui, job: Option<&str>, t: &ToolRow, jobs: &[String]) {
+    /// each of `jobs`); its number as a badge in `accent`.
+    fn tool(&mut self, ui: &mut egui::Ui, job: Option<&str>, t: &ToolRow, jobs: &[String], accent: egui::Color32) {
         ui.horizontal_wrapped(|ui| {
-            ui.label(&t.line);
+            palette::badge(ui, format!("T{}", t.number), accent);
+            ui.label(t.line.strip_prefix(&format!("T{} ", t.number)).unwrap_or(&t.line));
             match &t.form {
                 Some(form) => {
-                    if ui.small_button("Ändern").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft").clicked() {
+                    if ui
+                        .add(palette::small_button(ui, "Ändern", palette::CHANGE))
+                        .on_hover_text("öffnet das Werkzeug-Formular in SolidCraft")
+                        .clicked()
+                    {
                         self.send(Action::Edit { entry: "tool".into(), form: form.clone() });
                     }
                 }
@@ -261,7 +282,7 @@ impl FcamWindow {
                 }
             }
             if job.is_none() && !jobs.is_empty() {
-                ui.menu_button("In den Job …", |ui| {
+                ui.menu_button(RichText::new("In den Job …").color(palette::TOOLS), |ui| {
                     for name in jobs {
                         if ui.button(format!("„{name}“")).on_hover_text(format!("ersetzt ein T{} im Job", t.number)).clicked() {
                             self.send(Action::TakeTool { job: name.clone(), number: t.number });
@@ -281,7 +302,10 @@ impl FcamWindow {
         ui.horizontal_wrapped(|ui| {
             ui.label(&m.line);
             if let Some(form) = &m.form
-                && ui.small_button("Ändern").on_hover_text("öffnet das Maschinen-Formular in SolidCraft; ein neuer Name legt eine neue an").clicked()
+                && ui
+                    .add(palette::small_button(ui, "Ändern", palette::CHANGE))
+                    .on_hover_text("öffnet das Maschinen-Formular in SolidCraft; ein neuer Name legt eine neue an")
+                    .clicked()
             {
                 self.send(Action::Edit { entry: "machine".into(), form: form.clone() });
             }
@@ -292,99 +316,121 @@ impl FcamWindow {
     /// "Entfernen", and after a first click "Wirklich entfernen?", which sends `action`.
     fn remove_button(&mut self, ui: &mut egui::Ui, key: String, action: Action, hint: &str) {
         if self.confirm_remove.as_ref() == Some(&key) {
-            if ui.small_button(RichText::new("Wirklich entfernen?").color(Color32::from_rgb(200, 70, 50))).clicked() {
+            if ui.add(palette::small_button(ui, "Wirklich entfernen?", palette::REMOVE)).clicked() {
                 self.send(action);
             }
-        } else if ui.small_button("Entfernen").on_hover_text(hint).clicked() {
+        } else if ui.small_button(RichText::new("Entfernen").color(palette::REMOVE)).on_hover_text(hint).clicked() {
             self.confirm_remove = Some(key);
         }
     }
 
     fn job(&mut self, ui: &mut egui::Ui, job: &Job) {
-        egui::CollapsingHeader::new(RichText::new(format!("Job „{}“", job.name)).strong()).id_salt(("job", &job.name)).default_open(true).show(
-            ui,
-            |ui| {
+        palette::section(ui, palette::JOB, false, |ui| {
+            let title = palette::heading(format!("Job „{}“", job.name), palette::JOB).size(16.0);
+            egui::CollapsingHeader::new(title).id_salt(("job", &job.name)).default_open(true).show(ui, |ui| {
                 if let Some(e) = &job.error {
-                    ui.colored_label(Color32::from_rgb(200, 70, 50), e);
+                    ui.colored_label(palette::REMOVE, e);
                     return;
                 }
                 for setup in &job.setups {
                     self.setup(ui, job, setup);
                 }
-                if ui.small_button("Neue Aufspannung").on_hover_text("mit freiem Namen und der Steuerung der aktuellen Aufspannung").clicked() {
+                if ui
+                    .add(palette::small_button(ui, "+ Neue Aufspannung", palette::SETUP))
+                    .on_hover_text("mit freiem Namen und der Steuerung der aktuellen Aufspannung")
+                    .clicked()
+                {
                     self.send(Action::Edit { entry: "setup".into(), form: new_setup_form(job) });
                 }
-                egui::CollapsingHeader::new(format!("Werkzeuge des Jobs ({})", job.tools.len())).id_salt(("werkzeuge", &job.name)).show(ui, |ui| {
-                    if ui.small_button("Neues Werkzeug").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, für diesen Job").clicked() {
-                        self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
-                    }
-                    for t in &job.tools {
-                        self.tool(ui, Some(&job.name), t, &[]);
-                    }
+                palette::section(ui, palette::TOOLS, false, |ui| {
+                    let title = palette::heading(format!("Werkzeuge des Jobs ({})", job.tools.len()), palette::TOOLS);
+                    egui::CollapsingHeader::new(title).id_salt(("werkzeuge", &job.name)).show(ui, |ui| {
+                        if ui
+                            .add(palette::small_button(ui, "+ Neues Werkzeug", palette::TOOLS))
+                            .on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, für diesen Job")
+                            .clicked()
+                        {
+                            self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
+                        }
+                        for t in &job.tools {
+                            self.tool(ui, Some(&job.name), t, &[], palette::TOOLS);
+                        }
+                    });
                 });
-            },
-        );
-    }
-
-    fn setup(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup) {
-        let title = if setup.current { format!("{} (aktuell)", setup.name) } else { setup.name.clone() };
-        egui::CollapsingHeader::new(title).id_salt(("setup", &job.name, &setup.name)).default_open(true).show(ui, |ui| {
-            for line in &setup.about {
-                ui.weak(line);
-            }
-            ui.horizontal_wrapped(|ui| {
-                if setup.form.is_object()
-                    && ui
-                        .button("Aufspannung ändern")
-                        .on_hover_text("vollständig vorbefüllt in SolidCraft; Steuerung und Nullpunktspeicher bleiben erhalten")
-                        .clicked()
-                {
-                    self.send(Action::Edit { entry: "setup".into(), form: setup.form.clone() });
-                }
-                if !setup.current && ui.button("Aktuell machen").on_hover_text("neue Bearbeitungen kommen in diese Aufspannung").clicked() {
-                    self.send(Action::Current { job: job.name.clone(), setup: setup.name.clone() });
-                }
-                if setup.current {
-                    self.new_operation_menu(ui, job);
-                }
-                let can_post = setup.operations.iter().any(|o| !o.skip);
-                if ui
-                    .add_enabled(can_post, egui::Button::new("Programm schreiben"))
-                    .on_hover_text("in den Ordner `cam`, unter dem Namen des Jobs, mit dem Einrichteblatt (FCam 0.29) daneben")
-                    .clicked()
-                {
-                    self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });
-                }
-                if ui
-                    .add_enabled(can_post, egui::Button::new("Programm anzeigen"))
-                    .on_hover_text("den G-Code dieser Aufspannung unten im Fenster, ohne ihn zu schreiben; dort auch speichern")
-                    .clicked()
-                {
-                    self.send(Action::Show { job: job.name.clone(), setup: setup.name.clone() });
-                }
-                let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
-                if self.paths_for.as_ref() == Some(&this) {
-                    if ui.button("Bahnen ausblenden").clicked() {
-                        self.show_paths(None);
-                    }
-                } else if ui
-                    .add_enabled(can_post, egui::Button::new("Bahnen zeigen"))
-                    .on_hover_text("die geplanten Werkzeugbahnen dieser Aufspannung unten im Fenster")
-                    .clicked()
-                {
-                    self.show_paths(Some(this));
-                }
             });
-            if setup.operations.is_empty() {
-                ui.weak("keine Bearbeitungen");
-            }
-            let count = setup.operations.len();
-            for op in &setup.operations {
-                self.operation(ui, job, setup, op, count);
-            }
         });
     }
 
+    fn setup(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup) {
+        palette::section(ui, palette::SETUP, setup.current, |ui| {
+            let title = if setup.current { format!("{} (aktuell)", setup.name) } else { setup.name.clone() };
+            egui::CollapsingHeader::new(palette::heading(title, palette::SETUP)).id_salt(("setup", &job.name, &setup.name)).default_open(true).show(
+                ui,
+                |ui| {
+                    for line in &setup.about {
+                        ui.weak(line);
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if setup.form.is_object()
+                            && ui
+                                .add(palette::button(ui, "Aufspannung ändern", palette::CHANGE))
+                                .on_hover_text("vollständig vorbefüllt in SolidCraft; Steuerung und Nullpunktspeicher bleiben erhalten")
+                                .clicked()
+                        {
+                            self.send(Action::Edit { entry: "setup".into(), form: setup.form.clone() });
+                        }
+                        if !setup.current
+                            && ui
+                                .add(palette::button(ui, "Aktuell machen", palette::SETUP))
+                                .on_hover_text("neue Bearbeitungen kommen in diese Aufspannung")
+                                .clicked()
+                        {
+                            self.send(Action::Current { job: job.name.clone(), setup: setup.name.clone() });
+                        }
+                        if setup.current {
+                            self.new_operation_menu(ui, job);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let can_post = setup.operations.iter().any(|o| !o.skip);
+                        if ui
+                            .add_enabled(can_post, palette::button(ui, "Programm schreiben", palette::PROGRAM))
+                            .on_hover_text("in den Ordner `cam`, unter dem Namen des Jobs, mit dem Einrichteblatt (FCam 0.29) daneben")
+                            .clicked()
+                        {
+                            self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });
+                        }
+                        if ui
+                            .add_enabled(can_post, palette::button(ui, "Programm anzeigen", palette::PROGRAM))
+                            .on_hover_text("den G-Code dieser Aufspannung unten im Fenster, ohne ihn zu schreiben; dort auch speichern")
+                            .clicked()
+                        {
+                            self.send(Action::Show { job: job.name.clone(), setup: setup.name.clone() });
+                        }
+                        let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
+                        if self.paths_for.as_ref() == Some(&this) {
+                            if ui.add(palette::button(ui, "Bahnen ausblenden", palette::PROGRAM)).clicked() {
+                                self.show_paths(None);
+                            }
+                        } else if ui
+                            .add_enabled(can_post, palette::button(ui, "Bahnen zeigen", palette::PROGRAM))
+                            .on_hover_text("die geplanten Werkzeugbahnen dieser Aufspannung unten im Fenster")
+                            .clicked()
+                        {
+                            self.show_paths(Some(this));
+                        }
+                    });
+                    if setup.operations.is_empty() {
+                        ui.weak("keine Bearbeitungen");
+                    }
+                    let count = setup.operations.len();
+                    for op in &setup.operations {
+                        self.operation(ui, job, setup, op, count);
+                    }
+                },
+            );
+        });
+    }
     /// The operation entries as one guided menu. New operations go only to the setup marked current.
     fn new_operation_menu(&mut self, ui: &mut egui::Ui, job: &Job) {
         const ENTRIES: &[(&str, &str)] = &[
@@ -397,9 +443,10 @@ impl FcamWindow {
             ("sketch-slot", "Nut aus Skizzenkurven"),
             ("sketch-edge", "Fase oder Gravur"),
         ];
-        ui.menu_button("Neue Bearbeitung", |ui| {
+        ui.menu_button(RichText::new("+ Neue Bearbeitung").strong().color(palette::SETUP), |ui| {
             for (entry, label) in ENTRIES {
-                if ui.button(*label).clicked() {
+                let (colour, _) = palette::operation(entry);
+                if ui.button(RichText::new(format!("● {label}")).color(colour)).clicked() {
                     self.send(Action::Edit { entry: (*entry).into(), form: new_operation_form(job) });
                     ui.close();
                 }
@@ -411,19 +458,27 @@ impl FcamWindow {
 
     fn operation(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation, count: usize) {
         let (j, s, n) = (job.name.clone(), setup.name.clone(), op.number);
+        let (colour, kind) = palette::operation(&op.entry);
         ui.horizontal_wrapped(|ui| {
-            let mut text = RichText::new(format!("{} {} · T{}", op.number, op.name, op.tool));
+            palette::badge(ui, format!("{}", op.number), colour);
+            palette::badge(ui, kind, colour);
+            let mut text = RichText::new(&op.name).strong();
             if op.skip {
                 text = text.strikethrough().weak();
             }
             ui.label(text).on_hover_text(if op.detail.is_empty() { op.name.clone() } else { op.detail.clone() });
+            palette::badge(ui, format!("T{}", op.tool), palette::TOOLS).on_hover_text("das Werkzeug aus „Werkzeuge des Jobs“");
         });
         if !op.detail.is_empty() {
             ui.weak(format!("    {}", op.detail));
         }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
-            if ui.small_button("Ändern").on_hover_text("öffnet die Bearbeitung in SolidCraft und macht ihre Aufspannung zuerst aktuell").clicked() {
+            if ui
+                .add(palette::small_button(ui, "Ändern", palette::CHANGE))
+                .on_hover_text("öffnet die Bearbeitung in SolidCraft und macht ihre Aufspannung zuerst aktuell")
+                .clicked()
+            {
                 // Only the app opens forms (`job kind edit` over the channel is refused as
                 // interactive), so the window selects the owning setup and then opens the form;
                 // FCam refuses the apply if the current setup changed meanwhile.
@@ -434,13 +489,13 @@ impl FcamWindow {
             }
             let (label, hint) =
                 if op.skip { ("Einschließen", "wieder ins Programm") } else { ("Überspringen", "bleibt im Job, aber nicht im Programm") };
-            if ui.small_button(label).on_hover_text(hint).clicked() {
+            if ui.add(palette::small_button(ui, label, palette::ORDER)).on_hover_text(hint).clicked() {
                 self.send(Action::Skip { job: j.clone(), setup: s.clone(), number: n, skip: !op.skip });
             }
-            if ui.add_enabled(n > 1, egui::Button::new("früher").small()).on_hover_text("eine Stelle früher").clicked() {
+            if ui.add_enabled(n > 1, palette::small_button(ui, "früher", palette::ORDER)).on_hover_text("eine Stelle früher").clicked() {
                 self.send(Action::Move { job: j.clone(), setup: s.clone(), number: n, to: n - 1 });
             }
-            if ui.add_enabled(n < count, egui::Button::new("später").small()).on_hover_text("eine Stelle später").clicked() {
+            if ui.add_enabled(n < count, palette::small_button(ui, "später", palette::ORDER)).on_hover_text("eine Stelle später").clicked() {
                 self.send(Action::Move { job: j.clone(), setup: s.clone(), number: n, to: n + 1 });
             }
             let key = format!("bearbeitung/{j}/{s}/{n}");

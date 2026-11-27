@@ -12,6 +12,7 @@
 mod app;
 mod control;
 mod model;
+mod palette;
 mod program;
 mod version;
 mod view;
