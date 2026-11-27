@@ -14,8 +14,14 @@ in the Model tab's Plugins group opens:
 
 | Entry | What it does |
 |---|---|
-| `contour-from-face` | Pick a planar face that looks up (+Z) in the viewport; FCam cuts round it. Lines and arcs of upright cylinders are taken exactly; any other edge is refused as unsupported, not approximated. |
-| `contour` | The same cut from an outline given as numbers (`polygon` or `regions`), for scripts and agents. |
+| `contour-from-face` | Pick a planar face that looks up (+Z) in the viewport; FCam cuts round it. Lines and arcs of upright cylinders are taken exactly; any other edge is refused as unsupported, not approximated. With **Save as** it also saves the program, once it has read back, into the programs folder (below). |
+| `contour` | The same cut from an outline given as numbers (`polygon` or `regions`), for scripts and agents. Read-only: it returns the program and saves nothing. |
+
+**Programs folder.** FCam asks for one folder, `programs`, for writing only. Choose it in the
+install review (Preferences › Plugins); without it, Save as is refused with a permission error
+and nothing is written. A name without an extension gets the control's (`.ngc` for LinuxCNC,
+`.mpf` for Sinumerik, …), and a file of the same name is replaced. Because it may write a file,
+`contour-from-face` is an `edit` entry; it does not change the model.
 
 Build the package with `scripts\package.ps1`; test it on the real host with
 `solidcraft-cli plugin test target\package\fcam --require-cases`.

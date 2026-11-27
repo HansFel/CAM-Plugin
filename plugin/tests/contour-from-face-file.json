@@ -1,0 +1,18 @@
+{
+  "entry": "contour-from-face",
+  "design": "platte.design.json",
+  "params": {
+    "faces": [{"type": "face", "body": "Teil", "index": 3, "point": [20, 15, 10]}],
+    "tool": {"number": 1, "diameter": 6, "flute_length": 20},
+    "bottom": 0,
+    "stepdown": 2.5,
+    "feed": 600,
+    "spindle_rpm": 12000,
+    "file": "platte"
+  },
+  "expect": {
+    "reply": {"result": {"file": {"folder": "programs", "path": "platte.ngc"}, "readback": {"within": true}}},
+    "model": {"body_count": 1},
+    "files": ["programs/platte.ngc"]
+  }
+}

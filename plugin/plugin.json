@@ -85,7 +85,7 @@
       },
       {
         "name": "contour-from-face",
-        "effect": "read",
+        "effect": "edit",
         "input_schema": {
           "type": "object", "x-solidcraft-icon": "icons/contour-from-face.svg",
           "x-solidcraft-field-order": "declared", "x-solidcraft-sections": "collapsible",
@@ -106,7 +106,8 @@
             "coolant": {"$ref": "#/$defs/coolant"},
             "post": {"$ref": "#/$defs/post"},
             "work_offset": {"$ref": "#/$defs/work_offset"},
-            "name": {"$ref": "#/$defs/name"}
+            "name": {"$ref": "#/$defs/name"},
+            "file": {"type": "string", "title": "Save as", "description": "File name in the FCam programs folder you chose at install, such as platte.ngc; without an extension the control's is added. A file of that name is replaced. Empty: the program is only shown"}
           },
           "required": ["faces", "tool", "bottom", "stepdown", "feed", "spindle_rpm"]
         }
@@ -116,6 +117,7 @@
       {"label": "FCam", "icon": "icons/fcam.svg", "entries": ["contour", "contour-from-face"]}
     ],
     "commands": ["model.faces", "model.edges"],
+    "permissions": {"files": [{"name": "programs", "read": false, "write": true}]},
     "limits": {"fuel": 20000000000, "memory_mib": 128, "deadline_ms": 30000}
   }
 }

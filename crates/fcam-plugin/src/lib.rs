@@ -7,7 +7,9 @@
 //!
 //! `about` and `contour` read only their parameters. `contour-from-face` reads the face picked in
 //! the viewport (a selection field) through the host's read-only commands `model.faces` and
-//! `model.edges` ([`Host`]; the manifest lists them in `runtime.commands`), see [`face`].
+//! `model.edges` ([`Host`]; the manifest lists them in `runtime.commands`), see [`face`]. It is an
+//! `edit` entry because it may save the program (`file`) into the folder the user granted as
+//! [`PROGRAMS`]: the host refuses `files.write-file` to a `read` entry. It changes no model.
 
 pub mod face;
 
@@ -29,22 +31,36 @@ const MAX_REGIONS: usize = 1_000;
 /// Chord error allowed on spline boundaries (mm).
 const TOLERANCE: f64 = 0.01;
 
-/// A refused call: the input field at fault and why. The host gets it as `invalid-input`, or as
-/// `unsupported` when the input is sound but FCam does not machine it (a face that does not look
-/// up, an edge that is no line or arc).
+/// The folder FCam writes its programs to: the manifest asks for it in `runtime.permissions.files`
+/// (write only), and the user picks the folder when installing.
+pub const PROGRAMS: &str = "programs";
+
+/// A refused call: the input field at fault, why, and what kind of refusal it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryError {
     pub field: String,
     pub reason: String,
-    pub unsupported: bool,
+    pub kind: ErrorKind,
+}
+
+/// How the host is told about an [`EntryError`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// `invalid-input`: the input is broken.
+    Invalid,
+    /// `unsupported`: the input is sound but FCam does not machine it (a face that does not look
+    /// up, an edge that is no line or arc).
+    Unsupported,
+    /// `permission-denied`: the host refused a call, such as a write to a folder not granted.
+    Denied,
 }
 
 fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
-    EntryError { field: field.into(), reason: reason.into(), unsupported: false }
+    EntryError { field: field.into(), reason: reason.into(), kind: ErrorKind::Invalid }
 }
 
 fn unsupported(field: &str, reason: impl Into<String>) -> EntryError {
-    EntryError { unsupported: true, ..refuse(field, reason) }
+    EntryError { kind: ErrorKind::Unsupported, ..refuse(field, reason) }
 }
 
 /// How loud a [`Host::log`] line is.
@@ -66,6 +82,9 @@ impl From<CamError> for EntryError {
 pub trait Host {
     /// Runs the app command `command` with `args` and returns its reply.
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError>;
+    /// Writes `data` to `path` in the folder granted as `grant` (`files.write-file`). The host
+    /// stages it and replaces the file only when the run succeeds; only an `edit` entry may write.
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError>;
     /// A line for the app's Messages window (and the CLI's stderr).
     fn log(&mut self, _level: Level, _message: &str) {}
 }
@@ -235,6 +254,10 @@ fn picked_face(v: Option<Value>) -> Result<(String, u64), EntryError> {
 ///
 /// Takes `faces` (a selection field: the one face picked) and every `contour` parameter except
 /// `polygon` and `regions`. `top` defaults to the face's height. Work XY is world XY.
+///
+/// With `file`, the program is also saved under that name in the [`PROGRAMS`] folder, once it has
+/// read back within its tolerance; a name without an extension gets the control's (`.ngc` for
+/// LinuxCNC). A file of that name is replaced.
 fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryError> {
     let Value::Object(mut p) = params else { return Err(refuse("params", "the parameters are a JSON object")) };
     for taken in ["polygon", "regions"] {
@@ -242,6 +265,12 @@ fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryE
             return Err(refuse(taken, format!("contour-from-face reads the outline from the face; `{taken}` belongs to contour")));
         }
     }
+    let file = match p.remove("file") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(name)) => program_path(&name)?,
+        Some(other) => return Err(refuse("file", format!("the file name is text, not {other}"))),
+    };
+    let post_name = p.get("post").and_then(Value::as_str).unwrap_or("linuxcnc").to_owned();
     let (body, index) = picked_face(p.remove("faces"))?;
     let which = face::FaceRef::Index(index);
     let faces = host.run("model.faces", json!({"body": body}))?;
@@ -252,7 +281,66 @@ fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryE
     let input: ContourInput = serde_json::from_value(Value::Object(p)).map_err(|e| refuse("params", e.to_string()))?;
     let mut out = contour_entry(input)?;
     out["face"] = json!({"body": body, "index": f.index, "name": f.face, "z": f.z, "holes": f.region.holes.len()});
+    if let Some(path) = file {
+        // contour_entry has accepted the post by now.
+        let extension = Post::builtin(&post_name).map_or_else(|| "ngc".to_owned(), |post| post.extension);
+        let path = if has_extension(&path) { path } else { format!("{path}.{extension}") };
+        let gcode = out["gcode"].as_str().unwrap_or_default().as_bytes().to_vec();
+        host.write_file(PROGRAMS, &path, &gcode)?;
+        host.log(Level::Info, &format!("FCam: saved {PROGRAMS}/{path} ({} bytes)", gcode.len()));
+        out["file"] = json!({"folder": PROGRAMS, "path": path, "bytes": gcode.len()});
+    }
     Ok(out)
+}
+
+/// Most bytes of a file name the user types, and most folders in it.
+const MAX_FILE_NAME: usize = 200;
+const MAX_FOLDERS: usize = 8;
+
+/// The path a program is saved under, relative to the [`PROGRAMS`] folder: plain names joined by
+/// `/`, none hidden, none that Windows refuses. `None` for an empty name: show the program only.
+fn program_path(name: &str) -> Result<Option<String>, EntryError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let why = |what: &str| refuse("file", format!("`{name}` {what}; give a plain file name such as platte.ngc, folders joined with /"));
+    if name.len() > MAX_FILE_NAME {
+        return Err(why(&format!("is longer than {MAX_FILE_NAME} characters")));
+    }
+    if name.contains('\\') {
+        return Err(why("has a backslash"));
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() > MAX_FOLDERS + 1 {
+        return Err(why(&format!("has more than {MAX_FOLDERS} folders")));
+    }
+    for part in &parts {
+        if part.is_empty() || *part == "." || *part == ".." {
+            return Err(why("has an empty, `.` or `..` part"));
+        }
+        if part.starts_with('.') {
+            return Err(why("starts a part with a dot (a hidden file)"));
+        }
+        if part.ends_with(['.', ' ']) {
+            return Err(why("ends a part with a dot or a space"));
+        }
+        if part.chars().any(|c| c.is_control() || "<>:\"|?*".contains(c)) {
+            return Err(why("has a character file names may not have"));
+        }
+        let stem = part.split('.').next().unwrap_or_default().to_ascii_uppercase();
+        let reserved = ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str())
+            || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.ends_with(|c: char| c.is_ascii_digit()));
+        if reserved {
+            return Err(why("is a device name on Windows"));
+        }
+    }
+    Ok(Some(parts.join("/")))
+}
+
+/// Whether the last part of `path` has an extension of its own.
+fn has_extension(path: &str) -> bool {
+    path.rsplit('/').next().and_then(|last| last.rsplit_once('.')).is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty())
 }
 
 /// The generated `craft:plugin` bindings. Their glue needs `unsafe`; nothing else in FCam does.
@@ -269,18 +357,31 @@ mod guest {
     /// The host's `commands.run`.
     struct Commands;
 
+    /// A refused host call as FCam's error for `field`. A permission the host refused stays a
+    /// refused permission, so the app can say which grant is missing and how to approve it.
+    fn host_error(field: &str, call: &str, e: PluginError) -> super::EntryError {
+        let denied = matches!(e, PluginError::PermissionDenied(_));
+        let why = match e {
+            PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) | PluginError::Unsupported(s) => s,
+            PluginError::CommandFailed(f) => f.reason,
+            PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
+            PluginError::Cancelled => "cancelled".into(),
+        };
+        let mut err = super::refuse(field, format!("{call} failed: {why}"));
+        if denied {
+            err.kind = super::ErrorKind::Denied;
+        }
+        err
+    }
+
     impl super::Host for Commands {
         fn run(&mut self, command: &str, args: serde_json::Value) -> Result<serde_json::Value, super::EntryError> {
-            let reply = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| {
-                let why = match e {
-                    PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) | PluginError::Unsupported(s) => s,
-                    PluginError::CommandFailed(f) => f.reason,
-                    PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
-                    PluginError::Cancelled => "cancelled".into(),
-                };
-                super::refuse("faces", format!("{command} failed: {why}"))
-            })?;
+            let reply = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| host_error("faces", command, e))?;
             serde_json::from_str(&reply).map_err(|e| super::refuse("faces", format!("{command} replied with no JSON: {e}")))
+        }
+
+        fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), super::EntryError> {
+            craft::plugin::files::write_file(grant, path, data).map_err(|e| host_error("file", &format!("saving {grant}/{path}"), e))
         }
 
         fn log(&mut self, level: super::Level, message: &str) {
@@ -291,12 +392,10 @@ mod guest {
 
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
-            super::execute(&mut Commands, &entry, &params).map_err(|e| {
-                if e.unsupported {
-                    PluginError::Unsupported(e.reason)
-                } else {
-                    PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason })
-                }
+            super::execute(&mut Commands, &entry, &params).map_err(|e| match e.kind {
+                super::ErrorKind::Unsupported => PluginError::Unsupported(e.reason),
+                super::ErrorKind::Denied => PluginError::PermissionDenied(e.reason),
+                super::ErrorKind::Invalid => PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }),
             })
         }
     }
@@ -315,6 +414,10 @@ mod tests {
         fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
             panic!("this entry called the host command {command}")
         }
+
+        fn write_file(&mut self, grant: &str, path: &str, _: &[u8]) -> Result<(), EntryError> {
+            panic!("this entry wrote {grant}/{path}")
+        }
     }
 
     /// The host replies recorded from SolidCraft 0.50.0 for the body `Teil` (`fixtures/`), the
@@ -324,6 +427,10 @@ mod tests {
         edges: &'static str,
         calls: Vec<String>,
         logged: Vec<(Level, String)>,
+        /// Files written, as `<grant>/<path>` and their bytes.
+        written: Vec<(String, Vec<u8>)>,
+        /// Whether the `programs` folder is granted for writing.
+        granted: bool,
     }
 
     impl Recorded {
@@ -333,6 +440,8 @@ mod tests {
                 edges: include_str!("../fixtures/platte.edges.json"),
                 calls: vec![],
                 logged: vec![],
+                written: vec![],
+                granted: true,
             }
         }
     }
@@ -346,6 +455,18 @@ mod tests {
             }
             let text = if command == "model.faces" { self.faces } else { self.edges };
             Ok(serde_json::from_str(text).unwrap())
+        }
+
+        fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+            if !self.granted {
+                // As the host words it for a folder the user did not approve.
+                return Err(EntryError {
+                    kind: ErrorKind::Denied,
+                    ..refuse("file", format!("saving {grant}/{path} failed: plugin fcam needs files.write:{grant}"))
+                });
+            }
+            self.written.push((format!("{grant}/{path}"), data.to_vec()));
+            Ok(())
         }
 
         fn log(&mut self, level: Level, message: &str) {
@@ -376,6 +497,10 @@ mod tests {
         let entries: Vec<&str> = m["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(entries, ENTRIES);
         assert_eq!(m["runtime"]["commands"], json!(HOST_COMMANDS));
+        assert_eq!(m["runtime"]["permissions"]["files"], json!([{"name": PROGRAMS, "read": false, "write": true}]));
+        // Only an edit entry may write a file; contour stays read-only.
+        let effect = |name: &str| m["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == name).unwrap()["effect"].clone();
+        assert_eq!((effect("contour"), effect("contour-from-face")), (json!("read"), json!("edit")));
     }
 
     /// The rounded plate's top face (z 10) around the outside: arcs for the R5 corners, from the
@@ -429,9 +554,80 @@ mod tests {
     #[test]
     fn a_side_face_is_unsupported() {
         let e = with_face(0);
-        assert!(e.unsupported, "{e:?}");
+        assert_eq!(e.kind, ErrorKind::Unsupported, "{e:?}");
         assert!(e.reason.contains("+Z"), "{}", e.reason);
-        assert!(!with_face(99).unsupported, "a face the body does not have is a broken pick");
+        assert_eq!(with_face(99).kind, ErrorKind::Invalid, "a face the body does not have is a broken pick");
+    }
+
+    fn saved(file: Value, post: Option<&str>) -> (Result<Value, EntryError>, Recorded) {
+        let mut host = Recorded::platte();
+        let mut p = plate_cut();
+        p["file"] = file;
+        if let Some(post) = post {
+            p["post"] = json!(post);
+        }
+        let out = execute(&mut host, "contour-from-face", &p.to_string()).map(|text| serde_json::from_str(&text).unwrap());
+        (out, host)
+    }
+
+    /// The program is saved as it is returned, after it has read back, with the control's extension.
+    #[test]
+    fn the_program_is_saved_in_the_programs_folder() {
+        let (out, host) = saved(json!("platte"), None);
+        let out = out.unwrap();
+        assert_eq!(host.written.len(), 1);
+        let (path, bytes) = &host.written[0];
+        assert_eq!(path, "programs/platte.ngc");
+        assert_eq!(bytes.as_slice(), out["gcode"].as_str().unwrap().as_bytes());
+        assert_eq!(out["file"], json!({"folder": "programs", "path": "platte.ngc", "bytes": bytes.len()}));
+        assert!(host.logged.iter().any(|(_, line)| line == &format!("FCam: saved programs/platte.ngc ({} bytes)", bytes.len())), "{:?}", host.logged);
+
+        assert_eq!(saved(json!("platte"), Some("sinumerik")).1.written[0].0, "programs/platte.mpf");
+        assert_eq!(saved(json!("Fräsen/platte.nc"), None).1.written[0].0, "programs/Fräsen/platte.nc");
+        assert_eq!(saved(json!(" platte.tap "), None).1.written[0].0, "programs/platte.tap");
+    }
+
+    #[test]
+    fn without_a_file_name_nothing_is_saved() {
+        for none in [json!(""), json!("   "), Value::Null] {
+            let (out, host) = saved(none, None);
+            assert!(out.unwrap().get("file").is_none());
+            assert!(host.written.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_bad_file_name_is_refused_before_anything_is_read() {
+        for bad in ["../platte", "a//b", "./p", ".versteckt", "C:/x.ngc", "a\\b.ngc", "p?.ngc", "punkt.", "nul.ngc", "COM1", "a/b/c/d/e/f/g/h/i/j"] {
+            let (out, host) = saved(json!(bad), None);
+            let e = out.unwrap_err();
+            assert_eq!((e.field.as_str(), e.kind), ("file", ErrorKind::Invalid), "{bad}: {e:?}");
+            assert!(host.calls.is_empty() && host.written.is_empty(), "{bad}");
+        }
+        assert_eq!(saved(json!(7), None).0.unwrap_err().field, "file");
+        assert_eq!(saved(json!("x".repeat(201)), None).0.unwrap_err().field, "file");
+    }
+
+    /// A folder the user did not approve: the host's refusal stays a refused permission.
+    #[test]
+    fn an_ungranted_folder_is_a_refused_permission() {
+        let mut host = Recorded { granted: false, ..Recorded::platte() };
+        let mut p = plate_cut();
+        p["file"] = json!("platte");
+        let e = execute(&mut host, "contour-from-face", &p.to_string()).unwrap_err();
+        assert_eq!((e.field.as_str(), e.kind), ("file", ErrorKind::Denied), "{e:?}");
+        assert!(e.reason.contains("files.write:programs"), "{}", e.reason);
+    }
+
+    /// A program that is refused is never saved.
+    #[test]
+    fn a_refused_program_is_not_saved() {
+        let mut host = Recorded::platte();
+        let mut p = plate_cut();
+        p["file"] = json!("platte");
+        p["post"] = json!("nope");
+        assert_eq!(execute(&mut host, "contour-from-face", &p.to_string()).unwrap_err().field, "post");
+        assert!(host.written.is_empty());
     }
 
     fn with_face(index: u64) -> EntryError {

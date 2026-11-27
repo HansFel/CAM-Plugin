@@ -1,0 +1,17 @@
+{
+  "entry": "contour-from-face",
+  "design": "platte.design.json",
+  "params": {
+    "faces": [{"type": "face", "body": "Teil", "index": 3}],
+    "tool": {"number": 1, "diameter": 6, "flute_length": 20},
+    "bottom": 0,
+    "stepdown": 2.5,
+    "feed": 600,
+    "spindle_rpm": 12000,
+    "file": "../platte"
+  },
+  "expect": {
+    "error": "invalid_input",
+    "message": "has an empty, `.` or `..` part"
+  }
+}
