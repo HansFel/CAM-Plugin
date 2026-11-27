@@ -2,8 +2,7 @@
   "entry": "contour-from-face",
   "design": "platte.design.json",
   "params": {
-    "body": "Teil",
-    "face": "F1:+y",
+    "faces": [{"type": "face", "body": "Teil", "index": 0}],
     "tool": {"number": 1, "diameter": 6, "flute_length": 20},
     "bottom": 0,
     "stepdown": 2.5,
@@ -11,7 +10,7 @@
     "spindle_rpm": 12000
   },
   "expect": {
-    "error": "invalid_input",
+    "error": "unsupported",
     "message": "FCam machines faces that look up, along +Z"
   }
 }

@@ -20,7 +20,7 @@ use std::f64::consts::TAU;
 use serde_json::Value;
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
-use crate::{EntryError, refuse};
+use crate::{EntryError, refuse, unsupported};
 
 /// Distance (mm) within which two points are the same and a point lies on a line, plane or
 /// cylinder. The host writes coordinates to full double precision; this only absorbs rounding.
@@ -28,7 +28,7 @@ const EPS: f64 = 1e-6;
 /// How far from +Z a face normal may turn (as 1 − cos of the angle).
 const NORMAL_EPS: f64 = 1e-9;
 
-/// What a call names the face by.
+/// Which face of the body to read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FaceRef {
     /// `model.faces`' `index`.
@@ -37,17 +37,6 @@ pub enum FaceRef {
     Name(String),
     /// None: the one highest face that looks up.
     Top,
-}
-
-impl FaceRef {
-    pub fn from_json(v: Option<&Value>) -> Result<FaceRef, EntryError> {
-        match v {
-            None | Some(Value::Null) => Ok(FaceRef::Top),
-            Some(Value::Number(n)) => n.as_u64().map(FaceRef::Index).ok_or_else(|| refuse("face", "a face index is a whole number from 0")),
-            Some(Value::String(s)) if !s.is_empty() => Ok(FaceRef::Name(s.clone())),
-            Some(_) => Err(refuse("face", "name the face by its index (a number) or its name (text) from model.faces")),
-        }
-    }
 }
 
 /// One face from `model.faces`, as much of it as FCam reads.
@@ -80,10 +69,10 @@ pub struct FaceRegion {
 pub fn face_region(faces: &Value, edges: &Value, which: &FaceRef) -> Result<FaceRegion, EntryError> {
     let faces = read_faces(faces)?;
     let face = pick(&faces, which)?;
-    let n = face.normal.ok_or_else(|| refuse("face", format!("face {} ({}) is not planar", face.index, face.name)))?;
+    let n = face.normal.ok_or_else(|| unsupported("faces", format!("face {} ({}) is not planar", face.index, face.name)))?;
     if !(n[2] >= 1.0 - NORMAL_EPS) {
-        return Err(refuse(
-            "face",
+        return Err(unsupported(
+            "faces",
             format!(
                 "face {} ({}) looks along [{:.3}, {:.3}, {:.3}]; FCam machines faces that look up, along +Z",
                 face.index, face.name, n[0], n[1], n[2]
@@ -107,10 +96,10 @@ fn num3(v: &Value) -> Option<[f64; 3]> {
 }
 
 fn read_faces(reply: &Value) -> Result<Vec<Face>, EntryError> {
-    let list = reply.get("faces").and_then(Value::as_array).ok_or_else(|| refuse("body", "model.faces gave no `faces` list"))?;
+    let list = reply.get("faces").and_then(Value::as_array).ok_or_else(|| refuse("faces", "model.faces gave no `faces` list"))?;
     list.iter()
         .map(|f| {
-            let bad = || refuse("body", format!("model.faces gave a face FCam cannot read: {f}"));
+            let bad = || refuse("faces", format!("model.faces gave a face FCam cannot read: {f}"));
             let normal = f.get("plane_normal").and_then(num3);
             let cylinder = match f.get("cylinder") {
                 Some(c) if !c.is_null() => Some(Cylinder {
@@ -134,18 +123,18 @@ fn read_faces(reply: &Value) -> Result<Vec<Face>, EntryError> {
 fn pick<'a>(faces: &'a [Face], which: &FaceRef) -> Result<&'a Face, EntryError> {
     match which {
         FaceRef::Index(i) => {
-            faces.iter().find(|f| f.index == *i).ok_or_else(|| refuse("face", format!("the body has no face {i}; it has {}", faces.len())))
+            faces.iter().find(|f| f.index == *i).ok_or_else(|| refuse("faces", format!("the body has no face {i}; it has {}", faces.len())))
         }
-        FaceRef::Name(n) => faces.iter().find(|f| &f.name == n).ok_or_else(|| refuse("face", format!("the body has no face named `{n}`"))),
+        FaceRef::Name(n) => faces.iter().find(|f| &f.name == n).ok_or_else(|| refuse("faces", format!("the body has no face named `{n}`"))),
         FaceRef::Top => {
             let up: Vec<&Face> = faces.iter().filter(|f| f.normal.is_some_and(|n| n[2] >= 1.0 - NORMAL_EPS)).collect();
             let top = up.iter().map(|f| f.point[2]).fold(f64::NEG_INFINITY, f64::max);
             let highest: Vec<&&Face> = up.iter().filter(|f| (f.point[2] - top).abs() <= EPS).collect();
             match highest.as_slice() {
-                [] => Err(refuse("face", "the body has no planar face that looks up along +Z")),
+                [] => Err(refuse("faces", "the body has no planar face that looks up along +Z")),
                 [one] => Ok(one),
                 more => Err(refuse(
-                    "face",
+                    "faces",
                     format!(
                         "{} faces look up at the top height {top}: name one ({})",
                         more.len(),
@@ -186,7 +175,7 @@ fn dist(a: Vec2, b: Vec2) -> f64 {
 }
 
 fn face_segments(face: &Face, faces: &[Face], edges: &Value, z: f64) -> Result<Vec<Seg2>, EntryError> {
-    let list = edges.get("edges").and_then(Value::as_array).ok_or_else(|| refuse("body", "model.edges gave no `edges` list"))?;
+    let list = edges.get("edges").and_then(Value::as_array).ok_or_else(|| refuse("faces", "model.edges gave no `edges` list"))?;
     let mut segs = Vec::new();
     for e in list {
         let Some(name) = e.get("name").and_then(Value::as_str) else { continue };
@@ -197,18 +186,18 @@ fn face_segments(face: &Face, faces: &[Face], edges: &Value, z: f64) -> Result<V
         let index = e.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX);
         let what = || format!("edge {index} ({name})");
         let (Some(s), Some(m), Some(t)) = (e.get("start").and_then(num3), e.get("mid").and_then(num3), e.get("end").and_then(num3)) else {
-            return Err(refuse("face", format!("{} has no points", what())));
+            return Err(refuse("faces", format!("{} has no points", what())));
         };
         if [s, m, t].iter().any(|p| (p[2] - z).abs() > EPS) {
-            return Err(refuse("face", format!("{} leaves the plane of face `{}` at Z {z}", what(), face.name)));
+            return Err(unsupported("faces", format!("{} leaves the plane of face `{}` at Z {z}", what(), face.name)));
         }
         let other = parts.iter().find(|p| **p != face.name).and_then(|p| faces.iter().find(|f| f.name == *p));
         segs.push(segment(xy(s), xy(m), xy(t), other.and_then(|f| f.cylinder)).ok_or_else(|| {
-            refuse("face", format!("{} is neither a line nor an arc of a cylinder upright on the face; FCam takes only those exactly", what()))
+            unsupported("faces", format!("{} is neither a line nor an arc of a cylinder upright on the face; FCam takes only those exactly", what()))
         })?);
     }
     if segs.is_empty() {
-        return Err(refuse("face", format!("model.edges names no edge of face `{}`", face.name)));
+        return Err(refuse("faces", format!("model.edges names no edge of face `{}`", face.name)));
     }
     Ok(segs)
 }
@@ -281,7 +270,7 @@ fn chain(mut segs: Vec<Seg2>, face: &str) -> Result<Vec<Loop2>, EntryError> {
                 dist(a, end) <= EPS || dist(b, end) <= EPS
             });
             let Some(i) = next else {
-                return Err(refuse("face", format!("the edges of face `{face}` do not close: nothing goes on from ({:.4}, {:.4})", end.x, end.y)));
+                return Err(refuse("faces", format!("the edges of face `{face}` do not close: nothing goes on from ({:.4}, {:.4})", end.x, end.y)));
             };
             let s = segs.swap_remove(i);
             let s = if dist(ends(&s).0, end) <= EPS { s } else { reversed(s) };
@@ -316,7 +305,7 @@ fn reverse_loop(lp: Loop2) -> Loop2 {
 fn into_region(mut loops: Vec<Loop2>, face: &str) -> Result<Region2, EntryError> {
     loops.sort_by(|a, b| signed_area(b).abs().total_cmp(&signed_area(a).abs()));
     let mut it = loops.into_iter();
-    let outer = it.next().ok_or_else(|| refuse("face", format!("face `{face}` has no boundary")))?;
+    let outer = it.next().ok_or_else(|| refuse("faces", format!("face `{face}` has no boundary")))?;
     let outer = if signed_area(&outer) < 0.0 { reverse_loop(outer) } else { outer };
     let holes = it.map(|h| if signed_area(&h) > 0.0 { reverse_loop(h) } else { h }).collect();
     Ok(Region2 { outer, holes })
@@ -378,7 +367,7 @@ mod tests {
     #[test]
     fn a_face_that_does_not_look_up_is_refused() {
         let e = platte(FaceRef::Name("F1:+y".into())).unwrap_err();
-        assert_eq!(e.field, "face");
+        assert_eq!(e.field, "faces");
         assert!(e.reason.contains("+Z"), "{}", e.reason);
         assert!(platte(FaceRef::Name("F3:bore:side:0".into())).unwrap_err().reason.contains("not planar"));
         assert!(platte(FaceRef::Index(99)).unwrap_err().reason.contains("no face 99"));

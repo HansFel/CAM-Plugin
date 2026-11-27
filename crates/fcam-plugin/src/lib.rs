@@ -1,12 +1,13 @@
 //! FCam as a SolidCraft command plugin.
 //!
 //! The entries are plain functions from JSON to JSON ([`execute`]), so they are tested natively.
-//! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
-//! (`wit/plugin.wit`, taken unchanged from SolidCraft), for the app's plugin host to call.
+//! On `wasm32` the same functions are exported through the `craft:plugin@0.2.0` world
+//! `command-plugin` (`wit/plugin.wit`, taken unchanged from SolidCraft 0.50.0), for the app's
+//! plugin host to call.
 //!
-//! `about` and `contour` read only their parameters. `contour-from-face` reads a face of the open
-//! design through the host's read-only commands `model.faces` and `model.edges` ([`Host`]; the
-//! manifest lists them in `runtime.commands`), see [`face`].
+//! `about` and `contour` read only their parameters. `contour-from-face` reads the face picked in
+//! the viewport (a selection field) through the host's read-only commands `model.faces` and
+//! `model.edges` ([`Host`]; the manifest lists them in `runtime.commands`), see [`face`].
 
 pub mod face;
 
@@ -28,15 +29,29 @@ const MAX_REGIONS: usize = 1_000;
 /// Chord error allowed on spline boundaries (mm).
 const TOLERANCE: f64 = 0.01;
 
-/// A refused call: the input field at fault and why. The host gets it as `invalid-input`.
+/// A refused call: the input field at fault and why. The host gets it as `invalid-input`, or as
+/// `unsupported` when the input is sound but FCam does not machine it (a face that does not look
+/// up, an edge that is no line or arc).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryError {
     pub field: String,
     pub reason: String,
+    pub unsupported: bool,
 }
 
 fn refuse(field: &str, reason: impl Into<String>) -> EntryError {
-    EntryError { field: field.into(), reason: reason.into() }
+    EntryError { field: field.into(), reason: reason.into(), unsupported: false }
+}
+
+fn unsupported(field: &str, reason: impl Into<String>) -> EntryError {
+    EntryError { unsupported: true, ..refuse(field, reason) }
+}
+
+/// How loud a [`Host::log`] line is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warn,
 }
 
 impl From<CamError> for EntryError {
@@ -51,6 +66,8 @@ impl From<CamError> for EntryError {
 pub trait Host {
     /// Runs the app command `command` with `args` and returns its reply.
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError>;
+    /// A line for the app's Messages window (and the CLI's stderr).
+    fn log(&mut self, _level: Level, _message: &str) {}
 }
 
 /// Runs `entry` with `params` (a JSON object) and returns its JSON result.
@@ -58,8 +75,16 @@ pub fn execute(host: &mut dyn Host, entry: &str, params: &str) -> Result<String,
     let params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let result = match entry {
         "about" => about(),
-        "contour" => contour_entry(serde_json::from_value(params).map_err(|e| refuse("params", e.to_string()))?)?,
-        "contour-from-face" => contour_from_face(host, params)?,
+        "contour" => {
+            let out = contour_entry(serde_json::from_value(params).map_err(|e| refuse("params", e.to_string()))?)?;
+            host.log(Level::Info, &summary("contour", &out));
+            out
+        }
+        "contour-from-face" => {
+            let out = contour_from_face(host, params)?;
+            host.log(Level::Info, &summary(&format!("contour of face {}", out["face"]["name"].as_str().unwrap_or("?")), &out));
+            out
+        }
         other => return Err(refuse("entry", format!("FCam has no entry `{other}`; it has {}", ENTRIES.join(", ")))),
     };
     serde_json::to_string(&result).map_err(|e| refuse("result", e.to_string()))
@@ -183,11 +208,33 @@ fn contour_entry(input: ContourInput) -> Result<Value, EntryError> {
     }))
 }
 
+/// One line on what an entry made, for the Messages window.
+fn summary(what: &str, out: &Value) -> String {
+    format!(
+        "FCam: {what}: {} lines, about {:.0} s, read back within {:.5} mm",
+        out["lines"],
+        out["seconds"].as_f64().unwrap_or(0.0),
+        out["readback"]["max_deviation"].as_f64().unwrap_or(f64::NAN)
+    )
+}
+
+/// The face in a selection field's reply: `[{"type": "face", "body": "Body1", "index": 3, ...}]`,
+/// exactly one, as the dialog sends it from the viewport pick (and scripts pass it).
+fn picked_face(v: Option<Value>) -> Result<(String, u64), EntryError> {
+    let why = "pick one planar face that looks up (+Z), as [{\"type\": \"face\", \"body\": <name>, \"index\": <face index>}]";
+    let Some(Value::Array(picks)) = v else { return Err(refuse("faces", why)) };
+    let [pick] = picks.as_slice() else { return Err(refuse("faces", format!("{} faces are picked; {why}", picks.len()))) };
+    match (pick.get("type").and_then(Value::as_str), pick.get("body").and_then(Value::as_str), pick.get("index").and_then(Value::as_u64)) {
+        (Some("face"), Some(body), Some(index)) if !body.is_empty() => Ok((body.to_owned(), index)),
+        (Some(other), _, _) if other != "face" => Err(refuse("faces", format!("the pick is of type `{other}`, not a face; {why}"))),
+        _ => Err(refuse("faces", why)),
+    }
+}
+
 /// `contour`, with the outline read from a planar face of a body in the open design.
 ///
-/// Takes `body` (its name), `face` (index or name from `model.faces`; default the one highest face
-/// that looks up) and every `contour` parameter except `polygon` and `regions`. `top` defaults to
-/// the face's height. Work XY is world XY.
+/// Takes `faces` (a selection field: the one face picked) and every `contour` parameter except
+/// `polygon` and `regions`. `top` defaults to the face's height. Work XY is world XY.
 fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryError> {
     let Value::Object(mut p) = params else { return Err(refuse("params", "the parameters are a JSON object")) };
     for taken in ["polygon", "regions"] {
@@ -195,11 +242,8 @@ fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryE
             return Err(refuse(taken, format!("contour-from-face reads the outline from the face; `{taken}` belongs to contour")));
         }
     }
-    let body = match p.remove("body") {
-        Some(Value::String(b)) if !b.is_empty() => b,
-        _ => return Err(refuse("body", "name the body whose face is cut, as model.faces knows it")),
-    };
-    let which = face::FaceRef::from_json(p.remove("face").as_ref())?;
+    let (body, index) = picked_face(p.remove("faces"))?;
+    let which = face::FaceRef::Index(index);
     let faces = host.run("model.faces", json!({"body": body}))?;
     let edges = host.run("model.edges", json!({"body": body}))?;
     let f = face::face_region(&faces, &edges, &which)?;
@@ -229,20 +273,31 @@ mod guest {
         fn run(&mut self, command: &str, args: serde_json::Value) -> Result<serde_json::Value, super::EntryError> {
             let reply = craft::plugin::commands::run(command, &args.to_string()).map_err(|e| {
                 let why = match e {
-                    PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) => s,
+                    PluginError::PermissionDenied(s) | PluginError::LimitExceeded(s) | PluginError::Trap(s) | PluginError::Unsupported(s) => s,
                     PluginError::CommandFailed(f) => f.reason,
                     PluginError::InvalidManifest(f) | PluginError::InvalidInput(f) => format!("{}: {}", f.field, f.reason),
                     PluginError::Cancelled => "cancelled".into(),
                 };
-                super::refuse("body", format!("{command} failed: {why}"))
+                super::refuse("faces", format!("{command} failed: {why}"))
             })?;
-            serde_json::from_str(&reply).map_err(|e| super::refuse("body", format!("{command} replied with no JSON: {e}")))
+            serde_json::from_str(&reply).map_err(|e| super::refuse("faces", format!("{command} replied with no JSON: {e}")))
+        }
+
+        fn log(&mut self, level: super::Level, message: &str) {
+            use craft::plugin::log::{Level, log};
+            log(if level == super::Level::Warn { Level::Warn } else { Level::Info }, message);
         }
     }
 
     impl Guest for Fcam {
         fn execute(entry: String, params: String) -> Result<String, PluginError> {
-            super::execute(&mut Commands, &entry, &params).map_err(|e| PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason }))
+            super::execute(&mut Commands, &entry, &params).map_err(|e| {
+                if e.unsupported {
+                    PluginError::Unsupported(e.reason)
+                } else {
+                    PluginError::InvalidInput(FieldFailure { field: e.field, reason: e.reason })
+                }
+            })
         }
     }
 
@@ -262,17 +317,23 @@ mod tests {
         }
     }
 
-    /// The host replies recorded from SolidCraft 0.50.0 for the body `Teil` (`fixtures/`), and the
-    /// commands it was asked for.
+    /// The host replies recorded from SolidCraft 0.50.0 for the body `Teil` (`fixtures/`), the
+    /// commands it was asked for and the lines logged.
     struct Recorded {
         faces: &'static str,
         edges: &'static str,
         calls: Vec<String>,
+        logged: Vec<(Level, String)>,
     }
 
     impl Recorded {
         fn platte() -> Recorded {
-            Recorded { faces: include_str!("../fixtures/platte.faces.json"), edges: include_str!("../fixtures/platte.edges.json"), calls: vec![] }
+            Recorded {
+                faces: include_str!("../fixtures/platte.faces.json"),
+                edges: include_str!("../fixtures/platte.edges.json"),
+                calls: vec![],
+                logged: vec![],
+            }
         }
     }
 
@@ -281,11 +342,20 @@ mod tests {
             self.calls.push(command.into());
             assert!(HOST_COMMANDS.contains(&command), "{command} is not in the manifest's runtime.commands");
             if args["body"] != "Teil" {
-                return Err(refuse("body", format!("{command} failed: no body named {}", args["body"])));
+                return Err(refuse("faces", format!("{command} failed: no body named {}", args["body"])));
             }
             let text = if command == "model.faces" { self.faces } else { self.edges };
             Ok(serde_json::from_str(text).unwrap())
         }
+
+        fn log(&mut self, level: Level, message: &str) {
+            self.logged.push((level, message.into()));
+        }
+    }
+
+    /// The top face of the plate (index 3 in `platte.faces.json`), as a viewport pick sends it.
+    fn top_pick() -> Value {
+        json!([{"type": "face", "body": "Teil", "index": 3, "point": [20, 15, 10]}])
     }
 
     fn run(entry: &str, params: Value) -> Result<Value, EntryError> {
@@ -297,7 +367,7 @@ mod tests {
     }
 
     fn plate_cut() -> Value {
-        json!({"body": "Teil", "tool": {"number": 1, "diameter": 6, "flute_length": 20}, "bottom": 0, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000})
+        json!({"faces": top_pick(), "tool": {"number": 1, "diameter": 6, "flute_length": 20}, "bottom": 0, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000})
     }
 
     #[test]
@@ -315,6 +385,8 @@ mod tests {
         let mut host = Recorded::platte();
         let out: Value = serde_json::from_str(&execute(&mut host, "contour-from-face", &plate_cut().to_string()).unwrap()).unwrap();
         assert_eq!(host.calls, ["model.faces", "model.edges"]);
+        assert_eq!(host.logged.len(), 1);
+        assert!(host.logged[0].1.starts_with("FCam: contour of face F1:+z: "), "{:?}", host.logged);
         assert_eq!(out["face"]["name"], "F1:+z");
         assert_eq!(out["face"]["z"], 10.0);
         assert_eq!(out["face"]["holes"], 1);
@@ -335,22 +407,37 @@ mod tests {
     }
 
     #[test]
-    fn contour_from_face_takes_no_outline_of_its_own_and_needs_a_body() {
+    fn contour_from_face_takes_no_outline_of_its_own_and_needs_one_face() {
+        let with = |key: &str, v: Value| {
+            let mut p = plate_cut();
+            p[key] = v;
+            from_face(p).unwrap_err()
+        };
+        assert_eq!(with("polygon", json!([[0, 0], [1, 0], [1, 1]])).field, "polygon");
         let mut p = plate_cut();
-        p["polygon"] = json!([[0, 0], [1, 0], [1, 1]]);
-        assert_eq!(from_face(p).unwrap_err().field, "polygon");
+        p.as_object_mut().unwrap().remove("faces");
+        assert_eq!(from_face(p).unwrap_err().field, "faces");
+        assert!(with("faces", json!([])).reason.contains("0 faces are picked"));
+        let two = json!([top_pick()[0], {"type": "face", "body": "Teil", "index": 1}]);
+        assert!(with("faces", two).reason.contains("2 faces are picked"));
+        assert!(with("faces", json!([{"type": "edge", "body": "Teil", "index": 1}])).reason.contains("type `edge`, not a face"));
+        assert!(with("faces", json!([{"type": "face", "body": "Anderes", "index": 3}])).reason.contains("no body named"));
+        assert_eq!(with("spare", json!(1)).field, "params");
+    }
+
+    /// A side face is a sound pick FCam does not machine: `unsupported`, not `invalid-input`.
+    #[test]
+    fn a_side_face_is_unsupported() {
+        let e = with_face(0);
+        assert!(e.unsupported, "{e:?}");
+        assert!(e.reason.contains("+Z"), "{}", e.reason);
+        assert!(!with_face(99).unsupported, "a face the body does not have is a broken pick");
+    }
+
+    fn with_face(index: u64) -> EntryError {
         let mut p = plate_cut();
-        p.as_object_mut().unwrap().remove("body");
-        assert_eq!(from_face(p).unwrap_err().field, "body");
-        let mut p = plate_cut();
-        p["body"] = json!("Anderes");
-        assert!(from_face(p).unwrap_err().reason.contains("no body named"));
-        let mut p = plate_cut();
-        p["face"] = json!("F1:+y");
-        assert_eq!(from_face(p).unwrap_err().field, "face");
-        let mut p = plate_cut();
-        p["spare"] = json!(1);
-        assert_eq!(from_face(p).unwrap_err().field, "params");
+        p["faces"] = json!([{"type": "face", "body": "Teil", "index": index}]);
+        from_face(p).unwrap_err()
     }
 
     fn square() -> Value {

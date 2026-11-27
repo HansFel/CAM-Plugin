@@ -3,7 +3,53 @@
   "name": "FCam",
   "version": "0.1.0",
   "description": "2.5D CAM: contours posted for LinuxCNC and other controls, read back against their toolpaths. Independent, not affiliated with SolidCraft.",
-  "capabilities": ["commands@0.1"],
+  "min_host_version": "0.50.0",
+  "capabilities": ["commands@0.2"],
+  "$defs": {
+    "tool": {
+      "type": "object", "title": "End mill", "x-solidcraft-section": "Tool",
+      "properties": {
+        "number": {"type": "integer", "title": "Tool number", "minimum": 1, "default": 1},
+        "diameter": {"type": "number", "title": "Diameter", "unit": "mm", "exclusiveMinimum": 0, "default": 6},
+        "flute_length": {"type": "number", "title": "Flute length", "unit": "mm", "exclusiveMinimum": 0, "default": 20}
+      },
+      "required": ["number", "diameter", "flute_length"]
+    },
+    "side": {
+      "type": "string", "title": "Side", "default": "outside",
+      "oneOf": [
+        {"const": "outside", "title": "Outside the outline"},
+        {"const": "inside", "title": "Inside the outline"},
+        {"const": "on", "title": "On the outline"}
+      ]
+    },
+    "climb": {"type": "boolean", "title": "Climb milling", "default": true},
+    "stock_to_leave": {"type": "number", "title": "Stock to leave", "unit": "mm", "default": 0},
+    "bottom": {"type": "number", "title": "Bottom", "unit": "mm", "description": "Lowest Z the tool cuts to"},
+    "stepdown": {"type": "number", "title": "Step down", "unit": "mm", "exclusiveMinimum": 0, "default": 2},
+    "clearance": {"type": "number", "title": "Clearance height", "unit": "mm", "description": "Default: top + 10"},
+    "retract": {"type": "number", "title": "Retract height", "unit": "mm", "description": "Default: top + 2"},
+    "feed": {"type": "number", "title": "Feed", "unit": "mm/min", "exclusiveMinimum": 0, "default": 600, "x-solidcraft-section": "Feeds and speeds"},
+    "plunge": {"type": "number", "title": "Plunge feed", "unit": "mm/min", "description": "Default: a third of the feed"},
+    "spindle_rpm": {"type": "number", "title": "Spindle speed", "unit": "rpm", "exclusiveMinimum": 0, "default": 12000},
+    "coolant": {"type": "boolean", "title": "Coolant", "default": false},
+    "post": {
+      "type": "string", "title": "Control", "default": "linuxcnc", "x-solidcraft-section": "Program",
+      "oneOf": [
+        {"const": "linuxcnc", "title": "LinuxCNC"},
+        {"const": "rs274", "title": "RS-274 (generic)"},
+        {"const": "fanuc", "title": "Fanuc"},
+        {"const": "sinumerik", "title": "Siemens Sinumerik"},
+        {"const": "heidenhain", "title": "Heidenhain"},
+        {"const": "centroid", "title": "Centroid"},
+        {"const": "mach3", "title": "Mach3"},
+        {"const": "grbl", "title": "Grbl"},
+        {"const": "plasma", "title": "Plasma"}
+      ]
+    },
+    "work_offset": {"type": "integer", "title": "Work offset (G54 = 1)", "minimum": 1, "maximum": 6, "default": 1},
+    "name": {"type": "string", "title": "Program name"}
+  },
   "runtime": {
     "module": "fcam.wasm",
     "entries": [
@@ -12,26 +58,27 @@
         "name": "contour",
         "effect": "read",
         "input_schema": {
-          "type": "object",
+          "type": "object", "x-solidcraft-icon": "icons/contour.svg",
+          "x-solidcraft-field-order": "declared", "x-solidcraft-sections": "collapsible",
           "properties": {
-            "polygon": {"type": "array", "description": "The outline in work XY (mm), three or more [x, y] points", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
-            "regions": {"type": "array", "description": "The outline as solidcore Region2 records, instead of polygon"},
-            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}}, "required": ["number", "diameter", "flute_length"]},
-            "side": {"type": "string", "enum": ["outside", "inside", "on"]},
-            "climb": {"type": "boolean"},
-            "stock_to_leave": {"type": "number"},
-            "top": {"type": "number"},
-            "bottom": {"type": "number"},
-            "stepdown": {"type": "number"},
-            "clearance": {"type": "number"},
-            "retract": {"type": "number"},
-            "feed": {"type": "number", "description": "mm/min"},
-            "plunge": {"type": "number", "description": "mm/min"},
-            "spindle_rpm": {"type": "number"},
-            "coolant": {"type": "boolean"},
-            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
-            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
-            "name": {"type": "string"}
+            "polygon": {"type": "array", "title": "Outline", "description": "The outline in work XY (mm), three or more [x, y] points", "x-solidcraft-section": "Geometry", "items": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2}},
+            "regions": {"type": "array", "title": "Regions", "description": "The outline as solidcore Region2 records, instead of polygon"},
+            "side": {"$ref": "#/$defs/side"},
+            "climb": {"$ref": "#/$defs/climb"},
+            "stock_to_leave": {"$ref": "#/$defs/stock_to_leave"},
+            "tool": {"$ref": "#/$defs/tool"},
+            "top": {"type": "number", "title": "Top", "unit": "mm", "description": "Z where the cut starts", "default": 0, "x-solidcraft-section": "Depths"},
+            "bottom": {"$ref": "#/$defs/bottom"},
+            "stepdown": {"$ref": "#/$defs/stepdown"},
+            "clearance": {"$ref": "#/$defs/clearance"},
+            "retract": {"$ref": "#/$defs/retract"},
+            "feed": {"$ref": "#/$defs/feed"},
+            "plunge": {"$ref": "#/$defs/plunge"},
+            "spindle_rpm": {"$ref": "#/$defs/spindle_rpm"},
+            "coolant": {"$ref": "#/$defs/coolant"},
+            "post": {"$ref": "#/$defs/post"},
+            "work_offset": {"$ref": "#/$defs/work_offset"},
+            "name": {"$ref": "#/$defs/name"}
           },
           "required": ["tool", "bottom", "stepdown", "feed", "spindle_rpm"]
         }
@@ -40,30 +87,33 @@
         "name": "contour-from-face",
         "effect": "read",
         "input_schema": {
-          "type": "object",
+          "type": "object", "x-solidcraft-icon": "icons/contour-from-face.svg",
+          "x-solidcraft-field-order": "declared", "x-solidcraft-sections": "collapsible",
           "properties": {
-            "body": {"type": "string", "description": "The body whose face is cut, by name"},
-            "face": {"type": ["integer", "string"], "description": "The face, by index or name from model.faces; default the one highest face that looks up (+Z). Its edges must be lines or arcs of upright cylinders"},
-            "tool": {"type": "object", "properties": {"number": {"type": "integer"}, "diameter": {"type": "number"}, "flute_length": {"type": "number"}}, "required": ["number", "diameter", "flute_length"]},
-            "side": {"type": "string", "enum": ["outside", "inside", "on"]},
-            "climb": {"type": "boolean"},
-            "stock_to_leave": {"type": "number"},
-            "top": {"type": "number", "description": "Default: the face's height (world Z)"},
-            "bottom": {"type": "number"},
-            "stepdown": {"type": "number"},
-            "clearance": {"type": "number"},
-            "retract": {"type": "number"},
-            "feed": {"type": "number", "description": "mm/min"},
-            "plunge": {"type": "number", "description": "mm/min"},
-            "spindle_rpm": {"type": "number"},
-            "coolant": {"type": "boolean"},
-            "post": {"type": "string", "description": "centroid, fanuc, grbl, heidenhain, linuxcnc, mach3, plasma, rs274 or sinumerik"},
-            "work_offset": {"type": "integer", "minimum": 1, "maximum": 6},
-            "name": {"type": "string"}
+            "faces": {"type": "array", "title": "Face", "description": "One planar face that looks up (+Z). Its edges must be lines, or arcs of cylinders standing upright on it", "minItems": 1, "maxItems": 1, "x-solidcraft-section": "Geometry", "x-solidcraft-selection": {"version": 1, "accept": ["face"]}},
+            "side": {"$ref": "#/$defs/side"},
+            "climb": {"$ref": "#/$defs/climb"},
+            "stock_to_leave": {"$ref": "#/$defs/stock_to_leave"},
+            "tool": {"$ref": "#/$defs/tool"},
+            "top": {"type": "number", "title": "Top", "unit": "mm", "description": "Default: the face's height (world Z)", "x-solidcraft-section": "Depths"},
+            "bottom": {"$ref": "#/$defs/bottom"},
+            "stepdown": {"$ref": "#/$defs/stepdown"},
+            "clearance": {"$ref": "#/$defs/clearance"},
+            "retract": {"$ref": "#/$defs/retract"},
+            "feed": {"$ref": "#/$defs/feed"},
+            "plunge": {"$ref": "#/$defs/plunge"},
+            "spindle_rpm": {"$ref": "#/$defs/spindle_rpm"},
+            "coolant": {"$ref": "#/$defs/coolant"},
+            "post": {"$ref": "#/$defs/post"},
+            "work_offset": {"$ref": "#/$defs/work_offset"},
+            "name": {"$ref": "#/$defs/name"}
           },
-          "required": ["body", "tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+          "required": ["faces", "tool", "bottom", "stepdown", "feed", "spindle_rpm"]
         }
       }
+    ],
+    "ribbon_groups": [
+      {"label": "FCam", "icon": "icons/fcam.svg", "entries": ["contour", "contour-from-face"]}
     ],
     "commands": ["model.faces", "model.edges"],
     "limits": {"fuel": 20000000000, "memory_mib": 128, "deadline_ms": 30000}

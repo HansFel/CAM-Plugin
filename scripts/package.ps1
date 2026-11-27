@@ -10,6 +10,8 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 & $wt component new target\wasm32-unknown-unknown\release\fcam_plugin.wasm -o "$dir\fcam.wasm"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item plugin\plugin.json "$dir\plugin.json"
+if (Test-Path "$dir\icons") { Remove-Item -Recurse -Force "$dir\icons" }
+Copy-Item -Recurse plugin\icons "$dir\icons"
 if (Test-Path "$dir\tests") { Remove-Item -Recurse -Force "$dir\tests" }
 $version = (Get-Content plugin\plugin.json -Raw | ConvertFrom-Json).version
 $zip = "target\package\fcam-$version.zip"
