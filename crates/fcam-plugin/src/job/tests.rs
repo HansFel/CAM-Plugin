@@ -1,0 +1,1251 @@
+use crate::testhost::Storage;
+use crate::{EntryError, Host, execute_with};
+use fcam_core::{Tool, ToolKind};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+/// The design's FCam data and a granted folder in memory. Reading a file that isn't there fails,
+/// as in the app.
+#[derive(Default)]
+struct Folder {
+    storage: Storage,
+    files: BTreeMap<(String, String), Vec<u8>>,
+    /// The parts read through `get-document`, once the host has it (SolidCraft 0.46.1 on); `None`
+    /// for a host without it.
+    parts: Option<usize>,
+    /// What a long run reported, and after how many reports the user cancels it.
+    progress: Vec<(f32, String)>,
+    cancel_after: Option<usize>,
+}
+
+impl Host for Folder {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.storage.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no design in this test")))
+    }
+
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        self.files.insert((grant.into(), path.into()), data.to_vec());
+        Ok(())
+    }
+
+    fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.files
+            .get(&(grant.into(), path.into()))
+            .cloned()
+            .ok_or_else(|| EntryError::host(super::READ_FILE, format!("files.read:{grant}: {path}: no such file")))
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        let Some(parts) = self.parts.as_mut() else { return Ok(None) };
+        *parts += 1;
+        Ok(Some(self.storage.part(offset, len)))
+    }
+
+    fn progress(&mut self, fraction: f32, message: &str) {
+        self.progress.push((fraction, message.to_owned()));
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.cancel_after.is_some_and(|n| self.progress.len() >= n)
+    }
+}
+
+impl Folder {
+    fn job(&self, name: &str) -> Value {
+        let job = self.storage.job(name);
+        assert!(job.is_object(), "no job {name} in the design: {}", self.storage.document);
+        job
+    }
+}
+
+fn run(folder: &mut Folder, entry: &str, params: Value) -> Result<Value, EntryError> {
+    execute_with(folder, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+}
+
+/// A new job "Platte" with T1 a Ø6 end mill and T2 a Ø5 drill.
+fn platte() -> Folder {
+    let mut folder = Folder::default();
+    run(&mut folder, "setup", json!({"job": "Platte", "new": true, "post": "linuxcnc"})).unwrap();
+    run(
+        &mut folder,
+        "tool",
+        json!({"job": "Platte", "number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}),
+    )
+    .unwrap();
+    run(
+        &mut folder,
+        "tool",
+        json!({"job": "Platte", "number": 2, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000}),
+    )
+    .unwrap();
+    folder
+}
+
+const RECT: &str = r#"{"kind": "contour", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "tool_number": 1}"#;
+
+fn rect() -> Value {
+    serde_json::from_str(RECT).unwrap()
+}
+
+fn with(mut params: Value, extra: Value) -> Value {
+    for (k, v) in extra.as_object().unwrap() {
+        params[k] = v.clone();
+    }
+    params
+}
+
+#[test]
+fn a_new_setup_writes_a_versioned_job_into_the_design() {
+    let mut folder = Folder::default();
+    let shown = run(
+        &mut folder,
+        "setup",
+        json!({"job": "Platte", "new": true, "zero_x": -20, "zero_y": 5.5, "zero_z": 12, "post": "fanuc", "work_offset": 2}),
+    )
+    .unwrap();
+    assert_eq!(shown["job"], "Platte");
+    assert!(folder.files.is_empty(), "no job file in the folder: {:?}", folder.files.keys());
+    assert_eq!(
+        folder.storage.document,
+        json!({"jobs": {"Platte": {"format": "fcam-job", "version": 5, "name": "Platte", "tools": [], "current": "Aufspannung 1", "setups": [{"name": "Aufspannung 1", "zero": {"mode": "axes", "at": [-20.0, 5.5, 12.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false}, "post": "fanuc", "work_offset": 2, "coolant": false, "operations": []}]}}})
+    );
+}
+
+#[test]
+fn several_jobs_share_the_design_and_a_saved_job_keeps_no_old_field() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Deckel", "new": true, "post": "fanuc"})).unwrap();
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 2, "a second job leaves the first one");
+    assert_eq!(folder.job("Deckel")["setups"][0]["post"], "fanuc");
+    // A field the saved job has but FCam does not write is gone after the next change.
+    let mut job = folder.job("Platte");
+    job["setups"][0]["work_offset"] = json!(4);
+    folder.storage.put_job("Platte", job);
+    run(&mut folder, "setup", json!({"job": "Platte", "work_offset": 0})).unwrap();
+    assert!(folder.job("Platte")["setups"][0].get("work_offset").is_none(), "{}", folder.job("Platte"));
+}
+
+#[test]
+fn changing_a_setup_keeps_its_post_and_work_offset_by_default() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc", "work_offset": 2})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    let setup = folder.job("Platte")["setups"][0].clone();
+    assert_eq!((setup["post"].as_str(), setup["work_offset"].as_u64()), (Some("fanuc"), Some(2)), "{setup}");
+
+    // Explicit values still work: zero removes the offset, and a named post replaces the old one.
+    run(&mut folder, "setup", json!({"job": "Platte", "work_offset": 0})).unwrap();
+    let setup = folder.job("Platte")["setups"][0].clone();
+    assert_eq!(setup["post"], "fanuc");
+    assert!(setup.get("work_offset").is_none(), "{setup}");
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "linuxcnc"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["post"], "linuxcnc");
+}
+
+#[test]
+fn the_overview_setup_form_round_trips_without_resetting_the_setup() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc", "work_offset": 2, "zero_x": 1, "zero_y": 2, "zero_z": 3, "stock_margin": 1}))
+        .unwrap();
+    let before = folder.job("Platte");
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let form = shown["data"]["jobs"][0]["setups"][0]["form"].clone();
+    assert_eq!((form["post"].as_str(), form["work_offset"].as_u64()), (Some("fanuc"), Some(2)), "{form}");
+    assert_eq!(form["zero"], "axes");
+    assert_eq!((form["zero_x"].as_f64(), form["zero_y"].as_f64(), form["zero_z"].as_f64()), (Some(1.0), Some(2.0), Some(3.0)));
+    assert_eq!(form["stock_kind"], "model_box");
+    assert!(form.as_object().unwrap().values().all(|v| !v.is_null()), "the app's form takes no null: {form}");
+    // Applying the fully populated dialog is a no-op in the stored setup, including its defaults.
+    run(&mut folder, "setup", form).unwrap();
+    assert_eq!(folder.job("Platte"), before);
+}
+
+#[test]
+fn an_edit_form_cannot_replace_an_operation_after_the_setup_changed() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let form = shown["data"]["jobs"][0]["setups"][1]["operations"][0]["form"].clone();
+    assert_eq!(form["setup"], "B", "the form keeps its owning setup");
+
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "current", "setup": "Aufspannung 1"})).unwrap();
+    let before = folder.job("Platte");
+    let e = run(&mut folder, "rect", form.clone()).unwrap_err();
+    assert_eq!(e.field, "replace", "{e:?}");
+    assert!(e.reason.contains("gehört zu Aufspannung `B`"), "{e:?}");
+    assert_eq!(folder.job("Platte"), before, "a refused apply changes nothing");
+
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "current", "setup": "B"})).unwrap();
+    run(&mut folder, "rect", form).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][1]["operations"][0]["params"]["setup"], "B");
+}
+
+#[test]
+fn the_design_document_is_read_in_parts_and_without_them_in_one_reply() {
+    // SolidCraft 0.46.1 gives a plugin's main document in parts of 1 MiB (`get-document`): 1.6 MB
+    // of a job-free key beside the job come in two parts and an empty one.
+    let mut folder = platte();
+    folder.parts = Some(0);
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(folder.parts, Some(3));
+    // A design without FCam data is an empty part: no job, and the hint how to start one.
+    let mut empty = Folder { parts: Some(0), ..Folder::default() };
+    let e = run(&mut empty, "setup", json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("files.read-file"));
+    // Past the host's 16 MiB FCam says so on `job`.
+    folder.storage.document["padding"] = json!("x".repeat(17_000_000));
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.contains("größer als 16 MiB"), "{e:?}");
+    // A host without parts gives the document in one `storage.get` reply, of at most 1 MiB.
+    folder.parts = None;
+    folder.storage.document["padding"] = json!("x".repeat(900_000));
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    folder.storage.document["padding"] = json!("x".repeat(1_600_000));
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert!(e.reason.contains("größer als 1 MiB"), "{e:?}");
+}
+
+#[test]
+fn a_job_file_of_fcam_0_13_is_read_and_moved_into_the_design_by_the_next_change() {
+    let mut folder = platte();
+    let job = folder.job("Platte");
+    folder.storage = Storage::default();
+    folder.files.insert(("cam".into(), "Platte.fcam.json".into()), serde_json::to_vec_pretty(&job).unwrap());
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 2, "read from the file");
+    assert_eq!(folder.storage.writes, 0, "listing changes nothing");
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().len(), 1);
+    // Once the design has the job, the file is no longer read.
+    folder.files.clear();
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+}
+
+#[test]
+fn a_setup_without_new_needs_the_job_and_keeps_its_tools() {
+    let mut folder = Folder::default();
+    let e = run(&mut folder, "setup", json!({"job": "Platte"})).unwrap_err();
+    assert_eq!(e.command.as_deref(), Some("files.read-file"));
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    let job = folder.job("Platte");
+    assert_eq!(job["setups"][0]["coolant"], true);
+    assert_eq!(job["tools"].as_array().unwrap().len(), 2, "changing the setup keeps the tools");
+}
+
+#[test]
+fn an_operation_in_a_job_cuts_with_the_jobs_tool_and_post_and_is_added() {
+    let mut folder = platte();
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    // The same rectangle with the tool and post written out, as before jobs.
+    let alone = run(
+        &mut folder,
+        "rect",
+        with(rect(), json!({"tool_diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000, "post": "linuxcnc"})),
+    )
+    .unwrap();
+    assert_eq!(shown["gcode"], alone["gcode"]);
+    assert_eq!(shown["job"], json!({"name": "Platte", "setup": "Aufspannung 1", "number": 1}));
+    let job = folder.job("Platte");
+    assert_eq!(
+        job["setups"][0]["operations"],
+        json!([{"name": "Rectangle contour", "entry": "rect", "skip": false, "params": rect()}]),
+        "only the dialog's own fields are kept"
+    );
+}
+
+#[test]
+fn without_add_an_operation_is_only_shown() {
+    let mut folder = platte();
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "add": false}))).unwrap();
+    assert!(shown["gcode"].as_array().unwrap().len() > 10);
+    assert_eq!(folder.job("Platte")["setups"][0]["operations"], json!([]));
+}
+
+#[test]
+fn the_job_owns_the_setup_and_tool_fields() {
+    let mut folder = platte();
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "post": "fanuc"}))).unwrap_err();
+    assert_eq!(e.field, "post");
+    assert!(e.reason.contains("Aufspannung"), "{}", e.reason);
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_diameter": 8}))).unwrap_err();
+    assert_eq!(e.field, "tool_diameter");
+    assert!(e.reason.contains("Werkzeug"), "{}", e.reason);
+}
+
+#[test]
+fn a_tool_the_job_lacks_or_of_the_wrong_kind_is_refused() {
+    let mut folder = platte();
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3}))).unwrap_err();
+    assert_eq!(e.field, "tool_number");
+    assert!(e.reason.contains("T3 ist weder im Job `Platte` noch in der Werkzeugliste"), "{}", e.reason);
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 2}))).unwrap_err();
+    assert_eq!(e.field, "tool_number");
+    assert!(e.reason.contains("drill") && e.reason.contains("flat_endmill"), "{}", e.reason);
+}
+
+#[test]
+fn posting_the_job_changes_tools_between_operations_and_lists_them() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let holes = json!({"job": "Platte", "x": 10, "y": 10, "columns": 2, "spacing_x": 20, "depth": 8, "tool_number": 2});
+    run(&mut folder, "hole-pattern", holes).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "platte"})).unwrap();
+    let lines: Vec<&str> = posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    let t1 = lines.iter().position(|l| *l == "T1 M6").unwrap();
+    let t2 = lines.iter().position(|l| *l == "T2 M6").unwrap();
+    assert!(t1 < t2, "the contour first, then the holes");
+    assert_eq!(lines.iter().filter(|l| l.ends_with(" M6")).count(), 2, "one change per tool");
+    assert_eq!(posted["readback"]["within"], true);
+    let listed = posted["operations"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!((listed[0]["tools"].clone(), listed[1]["tools"].clone()), (json!([1]), json!([2])));
+    let total: f64 = listed.iter().map(|o| o["seconds"].as_f64().unwrap()).sum();
+    assert!((posted["seconds"].as_f64().unwrap() - total).abs() < 30.0, "the total is the operations plus the moves between them");
+    assert_eq!(posted["file"], "platte.ngc");
+    assert!(folder.files.contains_key(&("cam".to_owned(), "platte.ngc".to_owned())));
+}
+
+#[test]
+fn a_posted_job_without_a_file_name_is_written_under_its_own_name() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["file"], "Platte.ngc");
+    let written = String::from_utf8(folder.files[&("cam".to_owned(), "Platte.ngc".to_owned())].clone()).unwrap();
+    assert!(written.contains("T1 M6"), "{written}");
+
+    // With several setups the file names the setup, with the ending of its control.
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Rückseite (2)", "post": "heidenhain"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["file"], "Platte Rückseite _2_.h");
+    assert!(folder.files.contains_key(&("cam".to_owned(), "Platte Rückseite _2_.h".to_owned())));
+
+    // `save: false` only shows the program and writes nothing, a given name too.
+    folder.files.clear();
+    let shown = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    assert!(shown.get("file").is_none() && folder.files.is_empty(), "{shown}");
+    let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "rueck.h", "save": false})).unwrap();
+    assert!(named.get("file").is_none() && named.get("sheet").is_none() && folder.files.is_empty(), "{named}");
+    // Listing a job writes nothing.
+    folder.files.clear();
+    run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert!(folder.files.is_empty());
+}
+
+#[test]
+fn a_written_program_gets_its_setup_sheet_beside_it() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let holes = json!({"job": "Platte", "x": 10, "y": 10, "columns": 2, "spacing_x": 20, "depth": 8, "tool_number": 2});
+    run(&mut folder, "hole-pattern", holes).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 3})).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!(posted["sheet"], "Platte.einrichteblatt.html");
+    assert!(posted.get("sheet_html").is_none(), "the page is written, not shown");
+    let page = String::from_utf8(folder.files[&("cam".to_owned(), "Platte.einrichteblatt.html".to_owned())].clone()).unwrap();
+    // Both tools in the order the program changes to them, with their kinds and cutting data.
+    let t1 = page.find("<td>T1</td><td>Schaftfräser</td>").unwrap();
+    let t2 = page.find("<td>T2</td><td>Bohrer</td>").unwrap();
+    assert!(t1 < t2, "{page}");
+    assert!(page.contains("12000") && page.contains("3000"), "{page}");
+    // The contour 5 deep from the model origin's top: its lowest point is Z -5.
+    assert!(page.contains("Z −5<"), "{page}");
+    // The skipped third operation is listed, crossed out; no model, so no stock sizes.
+    assert!(page.contains("<tr class=\"skip\"><td class=\"n\">3</td>"), "{page}");
+    assert!(page.contains("ohne Modell nicht bestimmt"), "{page}");
+    assert!(page.contains("zurückgelesen und mit den Bahnen verglichen"), "{page}");
+
+    // `save: false` shows the program and writes neither file; a given file name gets its sheet too.
+    folder.files.retain(|(grant, _), _| grant != "cam");
+    let shown = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    assert!(shown.get("sheet").is_none() && shown.get("sheet_html").is_none() && folder.files.is_empty(), "{shown}");
+    let named = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "file": "teil.ngc"})).unwrap();
+    assert_eq!(named["sheet"], "teil.einrichteblatt.html");
+    assert!(folder.files.contains_key(&("cam".to_owned(), "teil.einrichteblatt.html".to_owned())));
+}
+
+#[test]
+fn writing_a_program_reports_each_operation_and_stops_when_cancelled() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let holes = json!({"job": "Platte", "x": 10, "y": 10, "columns": 2, "spacing_x": 20, "depth": 8, "tool_number": 2});
+    run(&mut folder, "hole-pattern", holes).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let steps: Vec<(f32, &str)> = folder.progress.iter().map(|(f, m)| (*f, m.as_str())).collect();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert_eq!(steps[0].0, 0.0);
+    assert_eq!(steps[1].0, 0.5);
+    assert!(steps[0].1.starts_with("Bearbeitung 1 von 2: ") && steps[1].1.starts_with("Bearbeitung 2 von 2: "), "{steps:?}");
+
+    // Cancelled after the first report: refused before the second, and no file is written.
+    folder.files.retain(|(grant, _), _| grant != "cam");
+    folder.progress.clear();
+    folder.cancel_after = Some(1);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.starts_with("abgebrochen vor Bearbeitung 2 von 2"), "{}", e.reason);
+    assert!(!folder.files.keys().any(|(grant, _)| grant == "cam"), "nothing written");
+}
+
+#[test]
+fn without_the_folder_a_posted_job_is_shown_and_says_why_it_was_not_written() {
+    // The dialog's preview runs without folders: the post still succeeds.
+    struct Bare(crate::testhost::Storage);
+    impl Host for Bare {
+        fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+            self.0.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no design in this test")))
+        }
+    }
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let mut bare = Bare(std::mem::take(&mut folder.storage));
+    let posted: Value =
+        serde_json::from_str(&execute_with(&mut bare, "job", &json!({"job": "Platte", "kind": "post"}).to_string()).unwrap()).unwrap();
+    assert!(posted.get("file").is_none());
+    assert!(posted["file_note"].as_str().unwrap().starts_with("nicht gespeichert (Platte.ngc)"), "{posted}");
+    assert!(posted["gcode"].as_array().is_some_and(|l| !l.is_empty()));
+}
+
+#[test]
+fn a_skipped_operation_is_left_out_and_an_empty_job_is_refused() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "unskip", "number": 1})).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+}
+
+#[test]
+fn the_list_can_be_reordered_renamed_and_shortened() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "hole-pattern", json!({"job": "Platte", "depth": 8, "tool_number": 2})).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "move", "number": 2, "to": 1})).unwrap();
+    let listed = run(&mut folder, "job", json!({"job": "Platte", "kind": "rename", "number": 2, "name": "Außenkontur"})).unwrap();
+    let names: Vec<&str> = listed["operations"].as_array().unwrap().iter().map(|o| o["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Hole pattern", "Außenkontur"]);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "remove", "number": 3})).unwrap_err();
+    assert_eq!(e.field, "number");
+    let listed = run(&mut folder, "job", json!({"job": "Platte", "kind": "remove", "number": 1})).unwrap();
+    assert_eq!(listed["operations"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_tool_an_operation_uses_cannot_be_removed() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let e = run(&mut folder, "tool", json!({"job": "Platte", "number": 1, "remove": true})).unwrap_err();
+    assert_eq!(e.field, "remove");
+    let listed = run(&mut folder, "tool", json!({"job": "Platte", "number": 2, "remove": true})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn changing_a_tool_changes_the_jobs_program() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let before = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    // A Ø10 cutter runs 2 mm further out on an outside contour: from X-3 to X-5.
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 1, "diameter": 10, "feed": 600, "spindle_rpm": 12000})).unwrap();
+    let after = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let has = |v: &Value, word: &str| v["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains(word));
+    assert!(has(&before, "X-3") && !has(&before, "X-5"));
+    assert!(has(&after, "X-5") && !has(&after, "X-3"));
+}
+
+#[test]
+fn the_setups_work_offset_reaches_the_program() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "work_offset": 2})).unwrap();
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert!(shown["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("G55")));
+}
+
+#[test]
+fn a_saved_job_from_a_newer_fcam_or_with_unknown_fields_is_refused() {
+    let mut folder = platte();
+    let mut job = folder.job("Platte");
+    job["version"] = json!(6);
+    folder.storage.put_job("Platte", job.clone());
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert!(e.reason.contains("neueren FCam"), "{}", e.reason);
+    job["version"] = json!(5);
+    job["stock"] = json!({});
+    folder.storage.put_job("Platte", job);
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert!(e.reason.contains("stock"), "{}", e.reason);
+    folder.storage.put_job("Platte", json!({"format": "other"}));
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert!(e.reason.contains("keine FCam-Jobdatei"), "{}", e.reason);
+}
+
+#[test]
+fn a_job_name_is_one_plain_name() {
+    let mut folder = Folder::default();
+    for bad in ["", "../x", "a/b", "nul", "x.y"] {
+        let e = run(&mut folder, "setup", json!({"job": bad, "new": true})).unwrap_err();
+        assert_eq!(e.field, "job", "{bad}");
+    }
+}
+
+#[test]
+fn a_material_fills_only_the_empty_cutting_data() {
+    let mut folder = platte();
+    // Ø6 two-flute end mill in aluminium: vc 250 m/min, fz 0.06 mm (cutting.rs tests):
+    // rpm = 250 000 / (π · 6) = 13 262.9, feed = 13 262.9 · 2 · 0.06 = 1 591.5.
+    let tool = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "material": "aluminium"});
+    run(&mut folder, "tool", tool.clone()).unwrap();
+    let t3 = &folder.job("Platte")["tools"][2];
+    assert_eq!((t3["feed"].as_f64(), t3["spindle_rpm"].as_f64()), (Some(1592.0), Some(13263.0)), "{t3}");
+    // A feed given by hand stays; only the speed is filled.
+    run(&mut folder, "tool", with(tool.clone(), json!({"feed": 500}))).unwrap();
+    let t3 = &folder.job("Platte")["tools"][2];
+    assert_eq!((t3["feed"].as_f64(), t3["spindle_rpm"].as_f64()), (Some(500.0), Some(13263.0)), "{t3}");
+    let e = run(&mut folder, "tool", with(tool, json!({"material": "titanium"}))).unwrap_err();
+    assert_eq!(e.field, "material");
+}
+
+/// A job as FCam 0.11 wrote it: one setup, the operations beside it.
+fn version_1_job() -> Value {
+    json!({
+        "format": "fcam-job", "version": 1, "name": "Alt",
+        "setup": {"zero": [1.0, 2.0, 3.0], "post": "fanuc", "work_offset": 3, "coolant": true},
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6.0, "flute_length": 20.0, "feed": 600.0, "spindle_rpm": 12000.0}],
+        "operations": [{"name": "Rectangle contour", "entry": "rect", "skip": false, "params": rect()}]
+    })
+}
+
+#[test]
+fn a_version_1_job_is_read_as_its_first_setup_and_written_back_as_the_current_version() {
+    let mut folder = Folder::default();
+    folder.files.insert(("cam".into(), "Alt.fcam.json".into()), version_1_job().to_string().into_bytes());
+    let listed = run(&mut folder, "job", json!({"job": "Alt"})).unwrap();
+    assert_eq!(listed["current"], "Aufspannung 1");
+    assert_eq!(listed["setup"]["zero"]["at"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(listed["setup"]["zero"]["mode"], "axes");
+    assert_eq!(listed["operations"].as_array().unwrap().len(), 1);
+    let posted = run(&mut folder, "job", json!({"job": "Alt", "kind": "post"})).unwrap();
+    assert!(posted["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("G56")), "its work offset is kept");
+    // The first change writes the new layout.
+    run(&mut folder, "job", json!({"job": "Alt", "kind": "rename", "number": 1, "name": "Kontur"})).unwrap();
+    let job = folder.job("Alt");
+    assert_eq!(job["version"], 5);
+    assert_eq!(job["setups"][0]["name"], "Aufspannung 1");
+    assert_eq!(job["setups"][0]["coolant"], true);
+    assert_eq!(job["setups"][0]["operations"][0]["name"], "Kontur");
+    assert!(job.get("operations").is_none() && job.get("setup").is_none());
+}
+
+#[test]
+fn a_named_setup_is_added_made_current_and_takes_the_new_operations() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let shown = run(&mut folder, "setup", json!({"job": "Platte", "name": "Rückseite", "zero_z": -10, "work_offset": 2})).unwrap();
+    assert_eq!(shown["current"], "Rückseite");
+    let added = run(&mut folder, "hole-pattern", json!({"job": "Platte", "depth": 8, "tool_number": 2})).unwrap();
+    assert_eq!(added["job"], json!({"name": "Platte", "setup": "Rückseite", "number": 1}));
+    let job = folder.job("Platte");
+    assert_eq!(job["setups"][0]["operations"].as_array().unwrap().len(), 1, "the first setup keeps its contour");
+    assert_eq!(job["setups"][1]["operations"][0]["entry"], "hole-pattern");
+    // Each setup posts its own program with its own work offset.
+    let front = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "setup": "Aufspannung 1"})).unwrap();
+    let back = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let has = |v: &Value, word: &str| v["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains(word));
+    assert_eq!(back["setup"], "Rückseite");
+    assert!(has(&back, "G55") && has(&back, "T2 M6") && !has(&back, "T1 M6"));
+    assert!(!has(&front, "G55") && has(&front, "T1 M6") && !has(&front, "T2 M6"));
+    // Back to the first setup: new operations go there again.
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "current", "setup": "Aufspannung 1"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn changing_a_setup_keeps_its_operations_and_list_actions_act_on_the_named_setup() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "coolant": true})).unwrap();
+    let job = folder.job("Platte");
+    assert_eq!(job["setups"][0]["operations"].as_array().unwrap().len(), 1, "changing a setup keeps its operations");
+    assert_eq!(job["current"], "Aufspannung 1");
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "setup": "B", "number": 1})).unwrap();
+    let job = folder.job("Platte");
+    assert_eq!((job["setups"][0]["operations"][0]["skip"].clone(), job["setups"][1]["operations"][0]["skip"].clone()), (json!(false), json!(true)));
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "setup": "C", "number": 1})).unwrap_err();
+    assert_eq!(e.field, "setup");
+    assert!(e.reason.contains("Aufspannung 1, B"), "{}", e.reason);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "remove", "setup": "B", "number": 2})).unwrap_err();
+    assert_eq!(e.field, "number");
+}
+
+#[test]
+fn only_an_empty_setup_that_is_not_the_last_can_be_removed() {
+    let mut folder = platte();
+    let e = run(&mut folder, "setup", json!({"job": "Platte", "remove": true})).unwrap_err();
+    assert_eq!(e.field, "remove", "the only setup stays");
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let e = run(&mut folder, "setup", json!({"job": "Platte", "name": "B", "remove": true})).unwrap_err();
+    assert_eq!(e.field, "remove", "B has an operation");
+    let e = run(&mut folder, "setup", json!({"job": "Platte", "name": "C", "remove": true})).unwrap_err();
+    assert_eq!(e.field, "name");
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "remove", "number": 1})).unwrap();
+    let shown = run(&mut folder, "setup", json!({"job": "Platte", "name": "B", "remove": true})).unwrap();
+    assert_eq!(shown["current"], "Aufspannung 1", "the current setup was removed: the first one is current");
+    assert_eq!(shown["setups"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_tool_used_in_any_setup_cannot_be_removed() {
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    run(&mut folder, "hole-pattern", json!({"job": "Platte", "depth": 8, "tool_number": 2})).unwrap();
+    let e = run(&mut folder, "tool", json!({"job": "Platte", "number": 2, "remove": true})).unwrap_err();
+    assert_eq!(e.field, "remove");
+    assert!(e.reason.contains("B 1"), "names the setup and the operation: {}", e.reason);
+}
+
+#[test]
+fn the_list_shows_the_job_as_a_tree() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Rückseite", "zero_x": 2.5, "zero_z": -10, "work_offset": 2, "post": "fanuc"}))
+        .unwrap();
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    let tree: Vec<&str> = listed["tree"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert_eq!(
+        tree,
+        [
+            "Job „Platte“",
+            "├─ Aufspannung 1 · LinuxCNC · Nullpunktspeicher der Steuerung",
+            "│  ├─ Nullpunkt X0 Y0 Z0",
+            "│  ├─ Werkzeuge: T1",
+            "│  └─ Bearbeitungen",
+            "│     └─ 1 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5 (übersprungen)",
+            "├─ Rückseite (aktuell) · Fanuc · G55",
+            "│  ├─ Nullpunkt X2,5 Y0 Z-10",
+            "│  ├─ Werkzeuge: keine",
+            "│  └─ Bearbeitungen: keine",
+            "└─ Werkzeuge des Jobs",
+            "   ├─ T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000",
+            "   └─ T2 drill Ø5 · Schneide 30 · F150 · S3000",
+        ]
+    );
+}
+
+#[test]
+fn setup_names_are_one_line_and_a_job_has_at_most_20_setups() {
+    let mut folder = platte();
+    for bad in ["x\ny", &"a".repeat(65)] {
+        let e = run(&mut folder, "setup", json!({"job": "Platte", "name": bad})).unwrap_err();
+        assert_eq!(e.field, "name", "{bad}");
+    }
+    for i in 2..=20 {
+        run(&mut folder, "setup", json!({"job": "Platte", "name": format!("S{i}")})).unwrap();
+    }
+    let e = run(&mut folder, "setup", json!({"job": "Platte", "name": "S21"})).unwrap_err();
+    assert_eq!(e.field, "name");
+    // Saved data with two setups of one name is refused.
+    let mut job = folder.job("Platte");
+    job["setups"][1]["name"] = json!("Aufspannung 1");
+    folder.storage.put_job("Platte", job);
+    let e = run(&mut folder, "job", json!({"job": "Platte"})).unwrap_err();
+    assert!(e.reason.contains("zweimal"), "{}", e.reason);
+}
+
+#[test]
+fn coolant_is_asked_per_operation_and_a_setup_coolant_only_fills_operations_that_do_not_say() {
+    let mut folder = platte();
+    let m8 = |out: &Value| out["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("M8"));
+    let wet = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": true}))).unwrap();
+    let dry = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": false}))).unwrap();
+    assert!(m8(&wet) && !m8(&dry), "each operation's own coolant");
+    let job = folder.job("Platte");
+    assert_eq!(job["setups"][0]["operations"][0]["params"]["coolant"], true, "the job records it with the operation");
+    let tree = run(&mut folder, "job", json!({"job": "Platte"})).unwrap()["tree"].clone();
+    let lines: Vec<&str> = tree.as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(lines.iter().any(|l| l.contains("1 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5 · Kühlmittel")), "{lines:?}");
+    assert!(lines.iter().any(|l| l.ends_with("2 Rectangle contour · T1 · Tiefe 5 · Zustellung 2,5")), "{lines:?}");
+
+    // A setup's coolant (jobs up to 0.12, or a script) fills an operation that does not say, and
+    // a setup changed without naming coolant keeps it.
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 1})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["coolant"], true);
+    let filled = run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert!(m8(&filled));
+    let own = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "coolant": false}))).unwrap();
+    assert!(!m8(&own), "the operation's own coolant wins");
+}
+
+/// A block 100 × 140 × 40 (X −50..50, Y −70..70, Z 0..40) with a Ø10 bore along X on Y0 Z20,
+/// through from the face X50 to the face X−50, and the job's design data.
+#[derive(Default)]
+struct CrossBore {
+    folder: Folder,
+}
+
+impl Host for CrossBore {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        match command {
+            "document.inspect" => Ok(json!({"bodies": [{"name": "B", "bbox": {"min": [-50.0, -70.0, 0.0], "max": [50.0, 70.0, 40.0]}}]})),
+            "model.faces" => Ok(json!({"body": "B", "faces": [
+                {"index": 0, "name": "H:bore:side:0", "plane_normal": null, "point": [0.0, 5.0, 20.0],
+                 "cylinder": {"origin": [0.0, 0.0, 20.0], "axis": [1.0, 0.0, 0.0], "radius": 5.0}},
+                {"index": 1, "name": "B:+x", "plane_normal": [1.0, 0.0, 0.0], "point": [50.0, 30.0, 10.0]},
+                {"index": 2, "name": "B:-x", "plane_normal": [-1.0, 0.0, 0.0], "point": [-50.0, 30.0, 10.0]},
+                {"index": 3, "name": "B:+z", "plane_normal": [0.0, 0.0, 1.0], "point": [0.0, 30.0, 40.0]}]})),
+            "model.edges" => Ok(json!({"body": "B", "edges": [
+                {"index": 0, "name": "H:bore:side:0|B:+x", "mid": [50.0, 5.0, 20.0], "length": 31.4159, "start": [50.0, 5.0, 20.0], "end": [50.0, 5.0, 20.0]},
+                {"index": 1, "name": "H:bore:side:0|B:-x", "mid": [-50.0, 5.0, 20.0], "length": 31.4159, "start": [-50.0, 5.0, 20.0], "end": [-50.0, 5.0, 20.0]}]})),
+            _ => self.folder.run(command, args),
+        }
+    }
+}
+
+/// The posted program's lines.
+fn lines(posted: &Value) -> Vec<String> {
+    posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect()
+}
+
+/// Every value of `letter` in the program's lines.
+fn words(lines: &[String], letter: char) -> Vec<f64> {
+    lines
+        .iter()
+        .filter(|l| !l.trim_start().starts_with('('))
+        .flat_map(|l| l.split_whitespace().filter_map(|w| w.strip_prefix(letter)?.parse::<f64>().ok()).collect::<Vec<_>>())
+        .collect()
+}
+
+#[test]
+fn a_setup_from_plus_x_drills_a_cross_bore_along_the_tool_axis() {
+    let mut model = CrossBore::default();
+    // A setup from +X with its zero on the face X50, on the bore's axis.
+    run_with(
+        &mut model,
+        "setup",
+        json!({"job": "Backe", "new": true, "post": "linuxcnc", "orientation": "+x", "zero_x": 50, "zero_y": 0, "zero_z": 20}),
+    );
+    run_with(
+        &mut model,
+        "tool",
+        json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+    );
+    let job = model.folder.job("Backe");
+    assert_eq!(job["setups"][0]["orientation"], "+x");
+    assert_eq!(job["setups"][0]["zero"]["at"], json!([50.0, 0.0, 20.0]), "the zero is kept in model coordinates");
+
+    let shown = run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+    assert_eq!(shown["job"]["number"], 1, "{shown}");
+    let posted = run_with(&mut model, "job", json!({"job": "Backe", "kind": "post"}));
+    let program = lines(&posted);
+    // Setup (x, y, z) = model (y, z, x) less the turned zero (0, 20, 50): the bore is at X0 Y0,
+    // opens at Z0 (model X50) and comes out at Z−100 (model X−50).
+    let (xs, ys, zs) = (words(&program, 'X'), words(&program, 'Y'), words(&program, 'Z'));
+    assert!(xs.iter().all(|x| x.abs() < 1e-9) && ys.iter().all(|y| y.abs() < 1e-9), "only X0 Y0: {program:?}");
+    let deepest = zs.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(deepest < -100.0 && deepest > -110.0, "drills through to below Z−100: {deepest} in {program:?}");
+    assert!(zs.iter().copied().fold(f64::NEG_INFINITY, f64::max) > 0.0, "starts above the face");
+    assert!(program.iter().any(|l| l.contains("Werkzeug von +X")), "the program says how the part lies: {program:?}");
+    let tree = posted.get("tree").cloned().unwrap_or_else(|| run_with(&mut model, "job", json!({"job": "Backe"}))["tree"].clone());
+    assert!(tree.to_string().contains("Werkzeug von +X"), "{tree}");
+}
+
+#[test]
+fn a_setup_with_operations_keeps_its_orientation() {
+    let mut model = CrossBore::default();
+    run_with(&mut model, "setup", json!({"job": "Backe", "new": true, "orientation": "+x", "zero_x": 50, "zero_z": 20}));
+    run_with(
+        &mut model,
+        "tool",
+        json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+    );
+    run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+    let e = execute_with(&mut model, "setup", &json!({"job": "Backe", "orientation": "+z", "zero_x": 50, "zero_z": 20}).to_string()).unwrap_err();
+    assert_eq!(e.field, "orientation", "{e:?}");
+    // Unchanged or not given, it stays.
+    run_with(&mut model, "setup", json!({"job": "Backe", "zero_x": 50, "zero_z": 20, "work_offset": 2}));
+    assert_eq!(model.folder.job("Backe")["setups"][0]["orientation"], "+x");
+    // From above, the same bore is refused by name.
+    run_with(&mut model, "setup", json!({"job": "Backe", "name": "Oben"}));
+    let e = execute_with(&mut model, "model-holes", &json!({"job": "Backe", "body": "B", "tool_number": 1}).to_string()).unwrap_err();
+    assert!(e.reason.contains("not along Z"), "{}", e.reason);
+}
+
+fn run_with(host: &mut dyn Host, entry: &str, params: Value) -> Value {
+    match execute_with(host, entry, &params.to_string()) {
+        Ok(text) => serde_json::from_str(&text).unwrap(),
+        Err(e) => panic!("{entry} {params}: {e:?}"),
+    }
+}
+
+#[test]
+fn the_overview_lists_every_job_of_the_design_and_only_that() {
+    let mut folder = Folder::default();
+    let empty = run(&mut folder, "overview", json!({})).unwrap();
+    assert!(empty["Übersicht"][0].as_str().unwrap().contains("noch keinen FCam-Job"), "{empty}");
+    let mut folder = platte();
+    run(&mut folder, "setup", json!({"job": "Deckel", "new": true, "post": "fanuc", "orientation": "-z"})).unwrap();
+    let writes = folder.storage.writes;
+    let shown = run(&mut folder, "overview", json!({})).unwrap();
+    assert_eq!(folder.storage.writes, writes, "the overview writes nothing");
+    assert_eq!(shown.as_object().unwrap().len(), 1, "only the list: {shown}");
+    let lines: Vec<&str> = shown["Übersicht"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    // Jobs in name order, a blank line between them.
+    assert_eq!(lines[0], "Job „Deckel“");
+    assert!(lines.iter().any(|l| l.ends_with("├─ Werkzeug von −Z (Teil gewendet)")), "{lines:?}");
+    let platte = lines.iter().position(|l| *l == "Job „Platte“").unwrap();
+    assert_eq!(lines[platte - 1], "");
+    assert!(lines.contains(&"   ├─ T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000"), "{lines:?}");
+    assert!(run(&mut folder, "overview", json!({"job": "Platte"})).is_err(), "it takes no fields");
+}
+
+/// One body "Platte" whose box a test can move between calls, and how often it was read.
+struct Plate {
+    folder: Folder,
+    min: [f64; 3],
+    max: [f64; 3],
+    inspects: usize,
+}
+
+impl Default for Plate {
+    fn default() -> Plate {
+        Plate { folder: Folder::default(), min: [-60.0, -40.0, 0.0], max: [60.0, 40.0, 25.0], inspects: 0 }
+    }
+}
+
+impl Host for Plate {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if command == "document.inspect" {
+            self.inspects += 1;
+            return Ok(json!({"bodies": [{"name": "Platte", "bbox": {"min": self.min, "max": self.max}}]}));
+        }
+        self.folder.run(command, args)
+    }
+}
+
+fn run_plate(plate: &mut Plate, entry: &str, params: Value) -> Result<Value, EntryError> {
+    execute_with(plate, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
+}
+
+/// A job "Platte" on the plate with T1 a Ø5 drill and one hole at model X30 Y10.
+fn plate_job(setup: Value) -> Plate {
+    let mut plate = Plate::default();
+    run_plate(&mut plate, "setup", with(json!({"job": "Platte", "new": true}), setup)).unwrap();
+    let tool = json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000});
+    run_plate(&mut plate, "tool", tool).unwrap();
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "30, 10", "depth": 8, "tool_number": 1})).unwrap();
+    plate
+}
+
+#[test]
+fn a_box_zero_takes_the_models_corner_and_one_that_follows_moves_with_it() {
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max", "follows": true}));
+    let zero = plate.folder.job("Platte")["setups"][0]["zero"].clone();
+    assert_eq!(zero, json!({"mode": "model_box", "at": [-60.0, -40.0, 25.0], "box": {"x": "min", "y": "min", "z": "max"}, "follows": true}));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][2], "│  ├─ Nullpunkt X-60 Y-40 Z25 (Modellkasten X min Y min Z max, folgt dem Modell)");
+
+    // The hole at model X30 is at work X90 from the zero X-60.
+    let before = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(before, [90.0]);
+    // The part grows by 10 mm towards X−: the following zero moves with its lowest X.
+    plate.min[0] = -70.0;
+    let inspects = plate.inspects;
+    let after = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(plate.inspects, inspects + 2, "per program, not per operation: one box read for the zero, one for the setup sheet's stock");
+    assert_eq!(after, before.iter().map(|x| x + 10.0).collect::<Vec<_>>());
+
+    // Without `follows` the zero keeps the corner it was set to.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "follows": false})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["at"], json!([-70.0, -40.0, 25.0]), "set again from the box as it is now");
+    plate.min[0] = -80.0;
+    let fixed = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(fixed, after);
+}
+
+#[test]
+fn a_zero_mode_refuses_what_does_not_belong_to_it() {
+    let mut plate = Plate::default();
+    let mut refused = |setup: Value| run_plate(&mut plate, "setup", with(json!({"job": "Platte", "new": true}), setup)).unwrap_err();
+    assert_eq!(refused(json!({"zero": "model_box", "zero_y": 5})).field, "zero_y");
+    assert_eq!(refused(json!({"zero": "axes", "zero_x": 5, "follows": true})).field, "follows");
+    assert_eq!(refused(json!({"zero": "model_origin", "zero_z": 3})).field, "zero");
+    assert_eq!(refused(json!({"zero": "stock_box", "zero_x": 1})).field, "zero_x");
+    assert_eq!(refused(json!({"zero": "somewhere"})).field, "params");
+    // The model origin with zeros typed in is still the origin.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "new": true, "zero": "model_origin", "zero_x": 0})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["mode"], "model_origin");
+}
+
+#[test]
+fn a_version_2_zero_is_read_as_its_axes_and_a_setup_change_without_one_keeps_it() {
+    let mut folder = platte();
+    let mut job = folder.job("Platte");
+    job["version"] = json!(2);
+    job["setups"][0]["zero"] = json!([1.0, 2.0, 3.0]);
+    folder.storage.put_job("Platte", job);
+    let listed = run(&mut folder, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(
+        listed["setup"]["zero"],
+        json!({"mode": "axes", "at": [1.0, 2.0, 3.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": false})
+    );
+    // A change that names no zero keeps it; one coordinate changes only its axis.
+    run(&mut folder, "setup", json!({"job": "Platte", "post": "fanuc"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 3.0]));
+    assert_eq!(folder.job("Platte")["version"], 5);
+    run(&mut folder, "setup", json!({"job": "Platte", "zero_z": 7.5})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["zero"]["at"], json!([1.0, 2.0, 7.5]));
+}
+
+#[test]
+fn a_setup_stock_is_checked_against_the_part_and_shown_in_the_tree() {
+    // The plate is X−60…60, Y−40…40, Z0…25; a box 5 mm round it in XY and up to Z30 holds it.
+    let mut plate = plate_job(json!({"stock_kind": "box", "stock_min_x": -65, "stock_min_y": -45, "stock_min_z": 0,
+        "stock_max_x": 65, "stock_max_y": 45, "stock_max_z": 30, "stock_material": "aluminium"}));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][3], "│  ├─ Rohteil: Kasten X-65…65 Y-45…45 Z0…30 · aluminium", "{}", listed["tree"]);
+    assert_eq!(listed["setup"]["stock"]["kind"], "box");
+    // A change that leaves the box 1 mm short in X is refused, and the setup stays as it was.
+    let e = run_plate(&mut plate, "setup", json!({"job": "Platte", "stock_max_x": 59})).unwrap_err();
+    assert_eq!(e.field, "stock_kind");
+    assert!(e.reason.starts_with("Rohteil: ") && e.reason.contains("X"), "{}", e.reason);
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["stock"]["max"], json!([65.0, 45.0, 30.0]));
+    // The part grows past the stock: the program is refused until the stock is changed.
+    plate.max[0] = 70.0;
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Rohteil"), "{}", e.reason);
+}
+
+#[test]
+fn a_zero_on_the_stock_box_takes_the_stocks_corner_and_can_follow_it() {
+    // The box round the model grows 5 mm on every side: X−65, Y−45, Z−5 … X65, Y45, Z30.
+    let mut plate = plate_job(json!({"stock_margin": 5, "zero": "stock_box", "box_z": "max", "follows": true}));
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["at"], json!([-65.0, -45.0, 30.0]));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][2], "│  ├─ Nullpunkt X-65 Y-45 Z30 (Rohteilkasten X min Y min Z max, folgt dem Rohteil)");
+    // The hole at model X30 is at work X95; the part grows 10 mm towards X−, the zero moves with it.
+    let before = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(before, [95.0]);
+    plate.min[0] = -70.0;
+    let after = words(&lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap()), 'X');
+    assert_eq!(after, [105.0]);
+}
+
+#[test]
+fn the_stock_of_the_preceding_setup_needs_one() {
+    let mut plate = plate_job(json!({"stock_kind": "round", "stock_center_x": 0, "stock_center_y": 0, "stock_diameter": 160,
+        "stock_base": 0, "stock_height": 25}));
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "name": "Rückseite", "orientation": "-z", "stock_kind": "from_preceding"})).unwrap();
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    let tree: Vec<&str> = listed["tree"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+    assert!(tree.contains(&"│  ├─ Rohteil: Rundstab Ø160 · Z0…25"), "{tree:?}");
+    assert!(tree.contains(&"│  ├─ Rohteil: wie in der Aufspannung davor"), "{tree:?}");
+    // The first setup has nothing before it.
+    let mut first = Plate::default();
+    let e = run_plate(&mut first, "setup", json!({"job": "Platte", "new": true, "stock_kind": "from_preceding"})).unwrap_err();
+    assert_eq!(e.field, "stock_kind");
+}
+
+fn speeds(tool: &Tool, material: &str, max_rpm: Option<f64>) -> (Option<f64>, Option<f64>) {
+    super::speeds_for(tool, material, max_rpm).unwrap()
+}
+
+#[test]
+fn a_tool_without_speeds_runs_with_its_cutting_data_for_the_stock_material() {
+    let mut t = Tool::new(1, ToolKind::FlatEndmill, 6.0, 20.0);
+    t.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.03, ap: 0.5, ae: 0.4 });
+    // The library's own data: n = 200000 / (π · 6) = 10610.3, F = n · 2 flutes · 0.03 = 636.6.
+    assert_eq!(speeds(&t, "aluminium", None), (Some(637.0), Some(10610.0)));
+    // No own data for steel: the starting table (vc 100, fz 0.005 · D = 0.03) gives 5305 and 318.
+    assert_eq!(speeds(&t, "steel", None), (Some(318.0), Some(5305.0)));
+    // No material, or one without any data: nothing, the entry's fallback applies.
+    assert_eq!(speeds(&t, "", None), (None, None));
+    assert_eq!(speeds(&t, "titan", None), (None, None));
+    // Held to the machine: Ø2 with vc 200 would turn 31831; at 24000 the feed follows, 24000 · 2 · 0.02 = 960.
+    let mut small = Tool::new(9, ToolKind::FlatEndmill, 2.0, 8.0);
+    small.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 0.02, ap: 0.5, ae: 0.4 });
+    assert_eq!(speeds(&small, "aluminium", None), (Some(1273.0), Some(31831.0)));
+    assert_eq!(speeds(&small, "aluminium", Some(24000.0)), (Some(960.0), Some(24000.0)));
+    // An explicit 8000 rpm with no own feed needs F = 8000 · 2 · 0.03 = 480, not 637 from 10610 rpm.
+    let mut fixed_rpm = t.clone();
+    fixed_rpm.spindle_rpm = Some(8000.0);
+    assert_eq!(speeds(&fixed_rpm, "aluminium", None), (Some(480.0), Some(8000.0)));
+    // A valid explicit rpm must not depend on whether the unused vc-derived rpm overflows.
+    let mut extreme = Tool::new(10, ToolKind::FlatEndmill, 1.0, 5.0);
+    extreme.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 10000.0, fz: 0.002, ap: 0.5, ae: 0.4 });
+    extreme.spindle_rpm = Some(1000.0);
+    assert_eq!(speeds(&extreme, "aluminium", None), (Some(4.0), Some(1000.0)));
+    // Downward tools use feed per revolution; a tap uses its pitch per revolution.
+    let mut drill = Tool::new(11, ToolKind::Drill, 5.0, 30.0);
+    drill.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 80.0, fz: 0.1, ap: 1.0, ae: 1.0 });
+    drill.spindle_rpm = Some(1000.0);
+    assert_eq!(speeds(&drill, "aluminium", None), (Some(100.0), Some(1000.0)));
+    let mut tap = Tool::new(12, ToolKind::Tap, 8.0, 20.0);
+    tap.pitch = Some(1.25);
+    tap.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 20.0, fz: 0.1, ap: 1.0, ae: 1.0 });
+    tap.spindle_rpm = Some(800.0);
+    assert_eq!(speeds(&tap, "aluminium", None), (Some(1000.0), Some(800.0)));
+    // At 1e6 rpm, two flutes and fz 1.0 the tool would need 2e6 mm/min, above the 1e6 limit.
+    // That is an error, never a feed belonging to the unused vc-derived rpm.
+    let mut too_fast = t.clone();
+    too_fast.cutting.insert("aluminium".into(), fcam_core::CuttingData { vc: 200.0, fz: 1.0, ap: 0.5, ae: 0.4 });
+    too_fast.spindle_rpm = Some(1.0e6);
+    assert_eq!(super::speeds_for(&too_fast, "aluminium", None).unwrap_err().field, "feed");
+    // The tool's own values win; a missing one is filled.
+    t.feed = Some(500.0);
+    assert_eq!(speeds(&t, "aluminium", None), (Some(500.0), Some(10610.0)));
+    t.spindle_rpm = Some(8000.0);
+    assert_eq!(speeds(&t, "aluminium", None), (Some(500.0), Some(8000.0)));
+
+    // In a job: a library tool with only aluminium data, the stock aluminium.
+    let mut folder = platte();
+    let library = json!({"format": "fcam-tools", "version": 1, "tools": [{"number": 7, "kind": "flat_endmill", "diameter": 6.0,
+        "flute_length": 20.0, "cutting": {"aluminium": {"vc": 200.0, "fz": 0.03, "ap": 0.5, "ae": 0.4}}}]});
+    folder.files.insert(("cam".into(), "werkzeuge.fcam-tools.json".into()), serde_json::to_vec_pretty(&library).unwrap());
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 7, "take": true})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 7}))).unwrap();
+    let gcode = |folder: &mut Folder| {
+        let posted = run(folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+        posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>().join(
+            "
+",
+        )
+    };
+    let without = gcode(&mut folder);
+    assert!(
+        without.contains("S12000") && without.contains("F600"),
+        "no material yet: the fallback
+{without}"
+    );
+    run(&mut folder, "setup", json!({"job": "Platte", "stock_material": "aluminium"})).unwrap();
+    let with_material = gcode(&mut folder);
+    assert!(with_material.contains("S10610") && with_material.contains("F637"), "{with_material}");
+    assert!(!with_material.contains("S12000"), "{with_material}");
+    // A machine list whose spindle reaches 9000 at most: S9000, F = 9000 · 2 · 0.03 = 540.
+    let machines = json!({"format": "fcam-machines", "version": 1, "machines": [{"machine": {"name": "Klein", "x": [0.0, 300.0],
+        "y": [0.0, 200.0], "z": [-100.0, 0.0], "spindle_min": 1000.0, "spindle_max": 9000.0, "max_feed": 7000.0, "spindle_power": 1.0,
+        "post": "linuxcnc"}}]});
+    folder.files.insert(("cam".into(), "maschinen.fcam-machines.json".into()), serde_json::to_vec_pretty(&machines).unwrap());
+    let held = gcode(&mut folder);
+    assert!(held.contains("S9000") && held.contains("F540"), "{held}");
+}
+
+#[test]
+fn a_tool_is_kept_in_the_library_and_taken_into_a_job() {
+    let mut folder = platte();
+    let t5 = json!({"ziel": "library", "number": 5, "kind": "flat_endmill", "diameter": 10, "flute_length": 25, "feed": 900, "spindle_rpm": 9000});
+    let shown = run(&mut folder, "tool", t5).unwrap();
+    assert_eq!((shown["library"].as_str(), shown["count"].as_u64()), (Some("werkzeuge.fcam-tools.json"), Some(1)), "{shown}");
+    assert!(folder.files.contains_key(&("cam".into(), "werkzeuge.fcam-tools.json".into())));
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 2, "the job is not touched");
+    // Taken into the job as it is in the library.
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 5, "take": true})).unwrap();
+    let t = folder.job("Platte")["tools"][2].clone();
+    assert_eq!((t["number"].as_u64(), t["diameter"].as_f64(), t["feed"].as_f64()), (Some(5), Some(10.0), Some(900.0)), "{t}");
+    // A number the library lacks, taking into the library, and taking with remove are refused.
+    assert_eq!(run(&mut folder, "tool", json!({"job": "Platte", "number": 7, "take": true})).unwrap_err().field, "number");
+    assert_eq!(run(&mut folder, "tool", json!({"ziel": "library", "number": 5, "take": true})).unwrap_err().field, "take");
+    assert_eq!(run(&mut folder, "tool", json!({"job": "Platte", "number": 5, "take": true, "remove": true})).unwrap_err().field, "take");
+    // Removed from the library; the job keeps its copy.
+    let shown = run(&mut folder, "tool", json!({"ziel": "library", "number": 5, "remove": true})).unwrap();
+    assert_eq!(shown["count"], 0);
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_corner_radius_end_mill_mills_contours_and_pockets_and_its_flat_limits_the_stepover() {
+    let mut folder = platte();
+    // T3: Ø10 with corner radius 2, so its face is flat over 10 - 2·2 = 6 mm.
+    let t3 = json!({"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 2, "feed": 800, "spindle_rpm": 9000});
+    run(&mut folder, "tool", t3.clone()).unwrap();
+    assert_eq!(folder.job("Platte")["tools"][2]["corner_radius"], 2.0);
+    // No radius, one above half the diameter, or one on another kind: refused on the radius.
+    for bad in [json!({"corner_radius": null}), json!({"corner_radius": 5.5}), json!({"kind": "flat_endmill"}), json!({"kind": "drill"})] {
+        let e = run(&mut folder, "tool", with(with(t3.clone(), json!({"number": 9})), bad.clone())).unwrap_err();
+        assert_eq!(e.field, "corner_radius", "{bad}: {}", e.reason);
+    }
+    // A contour with T3 is the same program as the one with the tool written out.
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3, "add": false}))).unwrap();
+    let alone = run(
+        &mut folder,
+        "rect",
+        with(
+            rect(),
+            json!({"tool_number": 3, "tool_diameter": 10, "corner_radius": 2, "flute_length": 20, "feed": 800, "spindle_rpm": 9000, "post": "linuxcnc"}),
+        ),
+    )
+    .unwrap();
+    assert_eq!(shown["gcode"], alone["gcode"]);
+    // In a job the radius comes from the tool.
+    let e = run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3, "corner_radius": 1}))).unwrap_err();
+    assert_eq!(e.field, "corner_radius");
+    // A pocket's stepover is at most the flat face; the default (40 % of 10 = 4) stays below it.
+    let pocket = with(rect(), json!({"kind": "pocket", "job": "Platte", "tool_number": 3, "add": false}));
+    run(&mut folder, "rect", pocket.clone()).unwrap();
+    run(&mut folder, "rect", with(pocket.clone(), json!({"stepover": 6}))).unwrap();
+    let e = run(&mut folder, "rect", with(pocket.clone(), json!({"stepover": 7}))).unwrap_err();
+    assert_eq!(e.field, "stepover");
+    assert!(e.reason.contains("höchstens 6 mm") && e.reason.contains("Grate"), "{}", e.reason);
+    // A flat end mill keeps its stepover up to the diameter.
+    run(&mut folder, "rect", with(rect(), json!({"kind": "pocket", "job": "Platte", "tool_number": 1, "stepover": 5, "add": false}))).unwrap();
+    // R5 on Ø10 has no flat face: it may contour, not pocket.
+    run(&mut folder, "tool", with(t3, json!({"number": 4, "corner_radius": 5}))).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 4, "add": false}))).unwrap();
+    let e = run(&mut folder, "rect", with(pocket, json!({"tool_number": 4}))).unwrap_err();
+    assert_eq!(e.field, "corner_radius", "{}", e.reason);
+    // A drilling entry still wants a drill.
+    let e = run(&mut folder, "hole-pattern", json!({"job": "Platte", "tool_number": 3, "depth": 4})).unwrap_err();
+    assert_eq!(e.field, "tool_number");
+}
+
+#[test]
+fn a_job_roughs_a_pocket_with_stock_and_finishes_it_with_another_tool() {
+    let mut folder = platte();
+    run(&mut folder, "tool", json!({"job": "Platte", "number": 3, "diameter": 4, "flute_length": 20, "feed": 500, "spindle_rpm": 15000})).unwrap();
+    let pocket = json!({"kind": "pocket", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "job": "Platte"});
+    run(&mut folder, "rect", with(pocket.clone(), json!({"tool_number": 1, "stock_to_leave": 0.3, "floor_stock": 0.2}))).unwrap();
+    run(&mut folder, "rect", with(pocket.clone(), json!({"tool_number": 3, "finish": true}))).unwrap();
+    let ops = folder.job("Platte")["setups"][0]["operations"].clone();
+    assert_eq!(ops[1]["name"], "Rectangle pocket finish");
+    assert_eq!(ops[1]["params"]["finish"], true);
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    let g = lines(&posted).join("\n");
+    assert!(g.contains("T1 M6") && g.contains("T3 M6") && g.contains("Z-4.8") && g.contains("Z-5"), "{g}");
+    let e = run(&mut folder, "rect", with(pocket, json!({"tool_number": 1, "stock_to_leave": -1}))).unwrap_err();
+    assert_eq!(e.field, "stock_to_leave");
+}
+
+#[test]
+fn the_overview_shows_the_operations_details_the_tool_library_and_the_machines() {
+    let mut folder = platte();
+    let pocket = json!({"kind": "pocket", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "job": "Platte", "tool_number": 1});
+    run(&mut folder, "rect", with(pocket.clone(), json!({"stock_to_leave": 0.3, "floor_stock": 0.2}))).unwrap();
+    run(&mut folder, "rect", with(pocket, json!({"finish": true}))).unwrap();
+    let lines = |folder: &mut Folder| -> Vec<String> {
+        let shown = run(folder, "overview", json!({})).unwrap();
+        shown["Übersicht"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect()
+    };
+    let shown = lines(&mut folder);
+    assert!(shown.contains(&"│     ├─ 1 Rectangle pocket · T1 · Tiefe 5 · Zustellung 2,5 · Aufmaß Wand 0,3 Boden 0,2".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"│     └─ 2 Rectangle pocket finish · T1 · Tiefe 5 · Zustellung 2,5 · Schlichtgang".to_owned()), "{shown:?}");
+    // Nothing in the folder yet: both lists say so.
+    let tail: Vec<&str> = shown.iter().rev().take(5).rev().map(String::as_str).collect();
+    assert_eq!(
+        tail,
+        [
+            "Werkzeugbibliothek (`cam/werkzeuge.fcam-tools.json`)",
+            "└─ keine Werkzeuge",
+            "",
+            "Maschinen (`cam/maschinen.fcam-machines.json`)",
+            "└─ keine Maschinen"
+        ]
+    );
+    run(&mut folder, "tool", json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10, "corner_radius": 1})).unwrap();
+    run(
+        &mut folder,
+        "machine",
+        json!({"name": "Fräse", "x_min": 0, "x_max": 600, "y_min": 0, "y_max": 400, "z_min": -100, "z_max": 0, "spindle_min": 1000, "spindle_max": 24000, "max_feed": 5000, "post": "linuxcnc"}),
+    )
+    .unwrap();
+    let writes = folder.storage.writes;
+    let shown = lines(&mut folder);
+    assert_eq!(folder.storage.writes, writes, "the overview writes nothing");
+    assert!(shown.contains(&"└─ T7 bull_nose Ø10 R1 · Schneide 20".to_owned()), "{shown:?}");
+    assert!(shown.contains(&"└─ Fräse · Fräse · X 0…600 Y 0…400 Z -100…0 · S1000–24000 · F max 5000 · LinuxCNC".to_owned()), "{shown:?}");
+    // Without a design job the folder lists are still shown.
+    let mut empty = Folder::default();
+    let shown = lines(&mut empty);
+    assert!(shown[0].contains("noch keinen FCam-Job") && shown.iter().any(|l| l == "└─ keine Maschinen"), "{shown:?}");
+}
+
+#[test]
+fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    // The dialog's call is the list alone.
+    assert_eq!(run(&mut folder, "overview", json!({})).unwrap().as_object().unwrap().len(), 1);
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let data = &shown["data"];
+    assert_eq!((data["format"].as_str(), data["version"].as_u64()), (Some("fcam-overview"), Some(1)));
+    assert_eq!(data["design"], Value::Null, "this host has no design token");
+    let op = &data["jobs"][0]["setups"][0]["operations"][0];
+    assert_eq!(
+        (op["number"].as_u64(), op["entry"].as_str(), op["skip"].as_bool(), op["tool"].as_u64()),
+        (Some(1), Some("rect"), Some(true), Some(1))
+    );
+    assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
+    // The form opens with the operation's fields and setup identity, and replaces it in place.
+    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1})));
+    assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
+    assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
+    assert_eq!(data["library"], json!({"tools": []}));
+    assert_eq!(data["machines"], json!({"machines": []}));
+    assert!(run(&mut folder, "overview", json!({"data": 1})).is_err());
+}
+
+#[test]
+fn each_tool_of_the_tree_opens_in_its_form_and_comes_back_unchanged() {
+    let mut folder = platte();
+    let lib = json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10, "flute_length": 25, "corner_radius": 1, "feed": 900});
+    run(&mut folder, "tool", lib).unwrap();
+    let data = run(&mut folder, "overview", json!({"data": true})).unwrap()["data"].clone();
+    let t2 = &data["jobs"][0]["tools"][1]["form"];
+    assert_eq!(
+        *t2,
+        json!({"job": "Platte", "ziel": "job", "number": 2, "kind": "drill", "diameter": 5.0, "flute_length": 30.0, "flutes": 2, "feed": 150.0, "spindle_rpm": 3000.0})
+    );
+    let t7 = &data["library"]["tools"][0]["form"];
+    assert_eq!(
+        *t7,
+        json!({"ziel": "library", "number": 7, "kind": "bull_nose", "diameter": 10.0, "flute_length": 25.0, "flutes": 2, "corner_radius": 1.0, "feed": 900.0})
+    );
+    // Apply without a change: the same tree again.
+    run(&mut folder, "tool", t2.clone()).unwrap();
+    run(&mut folder, "tool", t7.clone()).unwrap();
+    let again = run(&mut folder, "overview", json!({"data": true})).unwrap()["data"].clone();
+    assert_eq!(again, data);
+}
+
+#[test]
+fn a_changed_tool_keeps_what_its_form_does_not_show_while_it_stays_that_cutter() {
+    let mut old = Tool::new(3, ToolKind::FlatEndmill, 8.0, 25.0);
+    old.description = "VHM 3 Schneiden".into();
+    old.stick_out = Some(40.0);
+    old.stepover = Some(3.0);
+    old.plunge_feed = Some(200.0);
+    let mut fresh = Tool::new(3, ToolKind::FlatEndmill, 8.0, 25.0);
+    fresh.feed = Some(1200.0);
+    let kept = super::keep_unshown(fresh.clone(), Some(&old));
+    assert_eq!((kept.description.as_str(), kept.stick_out, kept.stepover, kept.plunge_feed), ("VHM 3 Schneiden", Some(40.0), Some(3.0), Some(200.0)));
+    assert_eq!(kept.feed, Some(1200.0), "the form's own fields win");
+    // Another diameter is another cutter: its stepover and plunge feed are not carried over.
+    fresh.diameter = 4.0;
+    let other = super::keep_unshown(fresh.clone(), Some(&old));
+    assert_eq!((other.description.as_str(), other.stepover, other.plunge_feed), ("VHM 3 Schneiden", None, None));
+    assert_eq!(super::keep_unshown(fresh.clone(), None), fresh);
+}
+
+#[test]
+fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
+    let manifest: Value = serde_json::from_str(include_str!("../../../../plugin/plugin.json")).unwrap();
+    let entry = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "tool").unwrap();
+    let kinds: Vec<&str> = entry["input_schema"]["properties"]["kind"]["enum"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    assert_eq!(kinds, super::TOOL_FORM_KINDS);
+    // A kind the form does not offer is not opened in it.
+    assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), None), Value::Null);
+}

@@ -13,6 +13,9 @@ pub const MAX_TOOL_NUMBER: u32 = 9999;
 pub const MAX_TOOL_DIAMETER: f64 = 1000.0;
 /// Largest tool or holder length (mm).
 pub const MAX_TOOL_LENGTH: f64 = 10_000.0;
+/// Tangent of the half angle of a 118 degree drill point (59 degrees): the default point length
+/// is `radius / DRILL_TIP_TAN`.
+pub(crate) const DRILL_TIP_TAN: f64 = 1.664_279_482_350_9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -261,6 +264,25 @@ impl Tool {
     }
     pub fn radius(&self) -> f64 {
         self.diameter * 0.5
+    }
+    /// How far the point reaches below the cutting diameter (mm): a drill's or centre drill's
+    /// cone as `radius / tan(half angle)`, with the 118 degree point for a drill that says
+    /// nothing. Every other kind has no point; a 180 degree tip has none either, and a
+    /// non-finite result counts as 0.
+    pub fn point_length(&self) -> f64 {
+        if !matches!(self.kind, ToolKind::Drill | ToolKind::CentreDrill) || self.tip_angle.is_some_and(|a| a >= 180.0) {
+            return 0.0;
+        }
+        let tan = if self.kind == ToolKind::Drill && self.tip_angle.is_none() {
+            DRILL_TIP_TAN
+        } else {
+            match self.half_angle().map(f64::tan) {
+                Some(t) if t.is_finite() && t > 1e-9 => t,
+                _ => return 0.0,
+            }
+        };
+        let length = self.radius() / tan;
+        if length.is_finite() && length > 0.0 { length } else { 0.0 }
     }
     pub fn validate(&self) -> Result<()> {
         if self.number > MAX_TOOL_NUMBER {

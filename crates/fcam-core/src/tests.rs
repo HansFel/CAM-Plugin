@@ -196,6 +196,29 @@ fn drilling_rejects_invalid_tools_depths_and_unbounded_work() {
 }
 
 #[test]
+fn a_drill_point_is_as_long_as_its_cone() {
+    let drill = Tool::new(1, ToolKind::Drill, 8.0, 30.0);
+    // 118 degrees: r / tan(59) = 4 / 1.664279 = 2.4034.
+    close(drill.point_length(), 2.4034, 1e-3);
+    let mut steep = drill.clone();
+    steep.tip_angle = Some(140.0);
+    close(steep.point_length(), 4.0 / 70f64.to_radians().tan(), 1e-9);
+    let mut flat = drill.clone();
+    flat.tip_angle = Some(180.0);
+    assert_eq!(flat.point_length(), 0.0);
+    // A flat end mill, a reamer and a tap have no point at all.
+    assert_eq!(tool(8.0).point_length(), 0.0);
+    assert_eq!(Tool::new(1, ToolKind::Reamer, 8.0, 30.0).point_length(), 0.0);
+    assert_eq!(Tool::new(1, ToolKind::Tap, 8.0, 30.0).point_length(), 0.0);
+    // A centre drill's own default is 90 degrees included, so its point is its radius; a
+    // non-finite angle gives no point.
+    close(Tool::new(1, ToolKind::CentreDrill, 10.0, 10.0).point_length(), 5.0, 1e-9);
+    let mut nan = drill;
+    nan.tip_angle = Some(f64::NAN);
+    assert_eq!(nan.point_length(), 0.0);
+}
+
+#[test]
 fn arc_preview_is_bounded_before_allocation() {
     let path = Toolpath::new(vec![
         Move::Rapid { to: Vec3::new(100.0, 0.0, 0.0) },
@@ -757,6 +780,71 @@ fn ramps_replace_plunges_into_material() {
     assert_eq!(tight.stats().lowest_z, Some(-5.0));
     assert!(steepest(&tight, 0.0).1);
     assert!(pocket(&regions, &tool(6.0), &PocketParams { ramp_angle: 2.0, ..params }, &c).is_err());
+}
+
+#[test]
+fn a_contour_ramp_respects_its_leads_and_never_plunges_for_tabs() {
+    let ramp = 3.0f64.to_radians();
+    let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+    let c = cut(0.0, -6.0, 3.0);
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
+    let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
+    let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
+    let path = contour_with(&regions, &tool(6.0), &params, &leads, &c, None).unwrap();
+    verify(&path, &c.heights).unwrap();
+    // By hand: the first approach reaches the top Z0; the second reaches only the already
+    // cleared first level Z-3. Neither pass may plunge to its new bottom (-3, then -6).
+    let pts = path.points(0.002);
+    let mut angle = 0.0f64;
+    let mut vertical_bottoms = Vec::new();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0].0, w[1].0);
+        if !w[1].1 || b.z >= a.z - 1e-9 {
+            continue;
+        }
+        let run = (b.x - a.x).hypot(b.y - a.y);
+        if run < 1e-9 {
+            vertical_bottoms.push(b.z);
+        } else {
+            angle = angle.max((a.z - b.z).atan2(run));
+        }
+    }
+    assert_eq!(vertical_bottoms, vec![0.0, -3.0], "{vertical_bottoms:?}");
+    assert!(angle <= ramp + 1e-6 && angle > 0.01, "{angle}");
+    assert!(path.moves.iter().any(|m| matches!(m, Move::Arc { .. })), "the lead arcs stay arcs");
+
+    // Until ramping can preserve tab windows, the combination must refuse rather than plunge.
+    let tabs = Tabs { count: 4, spacing: 0.0, width: 2.0, height: 2.0 };
+    let e = contour_with_tabs(&regions, &tool(6.0), &params, &leads, &tabs, &c, None).unwrap_err();
+    assert!(format!("{e}").contains("ramping with holding tabs"), "{e}");
+}
+
+#[test]
+fn a_zero_height_ramp_still_follows_the_lead() {
+    let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+    let c = cut(0.0, 0.0, 3.0);
+    let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
+    let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
+    let ramped = contour_with(
+        &regions,
+        &tool(6.0),
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians() },
+        &leads,
+        &c,
+        None,
+    )
+    .unwrap();
+    let direct = contour_with(
+        &regions,
+        &tool(6.0),
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 },
+        &leads,
+        &c,
+        None,
+    )
+    .unwrap();
+    // With no Z travel the requested ramp changes nothing; the checked lead geometry is identical.
+    assert_eq!(ramped.moves, direct.moves);
 }
 
 #[test]

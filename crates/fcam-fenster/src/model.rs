@@ -1,0 +1,509 @@
+//! The overview's data as FCam 0.26 gives it (`overview` with `data: true`, format
+//! `fcam-overview` version 1; FCam 0.28 adds one setup's toolpaths with `paths`), and the FCam
+//! calls the window's buttons make.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub const FORMAT: &str = "fcam-overview";
+pub const VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Overview {
+    pub format: String,
+    pub version: u32,
+    /// The design's identity and revision the data belongs to; sent back as `expected_design`.
+    #[serde(default)]
+    pub design: Option<Value>,
+    #[serde(default)]
+    pub jobs: Vec<Job>,
+    #[serde(default)]
+    pub library: ToolList,
+    #[serde(default)]
+    pub machines: MachineList,
+    /// The toolpaths of the setup the window asked for (FCam 0.28 on).
+    #[serde(default)]
+    pub paths: Option<Paths>,
+}
+
+/// Exact model-to-setup transform: work = axes · (model point − zero).
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+pub struct WorkFrame {
+    pub zero: [f64; 3],
+    pub axes: [[f64; 3]; 3],
+}
+
+impl WorkFrame {
+    pub fn to_work(self, model: [f64; 3]) -> [f64; 3] {
+        let p = [model[0] - self.zero[0], model[1] - self.zero[1], model[2] - self.zero[2]];
+        self.axes.map(|row| row[0] * p[0] + row[1] * p[1] + row[2] * p[2])
+    }
+}
+
+/// One setup's planned toolpaths in work coordinates (mm, the setup's zero at 0), as FCam plans
+/// them for its program. They are not read back from a written program.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Paths {
+    pub job: String,
+    #[serde(default)]
+    pub setup: Option<String>,
+    /// Set when the job or the setup is not there; then nothing else is.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub orientation: String,
+    /// Exact model-to-setup transform supplied by the same planning path as the toolpaths.
+    #[serde(default)]
+    pub work_frame: Option<WorkFrame>,
+    #[serde(default)]
+    pub stock: Option<Stock>,
+    #[serde(default)]
+    pub operations: Vec<PathOperation>,
+    /// How many points all runs have together.
+    #[serde(default)]
+    pub points: usize,
+    /// The body selected in SolidCraft, as component-local display triangles, if any.
+    #[serde(default)]
+    pub model: Option<BodyMesh>,
+    /// A selection or mesh read failure; the toolpaths still show on their own.
+    #[serde(default)]
+    pub model_error: Option<String>,
+    /// The opt-in height-field material-removal simulation of the same planned operations.
+    #[serde(default)]
+    pub simulation: Option<Simulation>,
+}
+
+/// What the planned operations removed from the stock, and the stock left as display triangles.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Simulation {
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub cell: f64,
+    #[serde(default)]
+    pub removed: f64,
+    #[serde(default)]
+    pub complete: bool,
+    #[serde(default)]
+    pub operations: Vec<SimulationOperation>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub mesh: Option<StockMesh>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SimulationOperation {
+    pub number: usize,
+    pub name: String,
+    #[serde(default)]
+    pub removed: f64,
+    #[serde(default)]
+    pub rapid_hits: Vec<usize>,
+    #[serde(default)]
+    pub too_deep: Vec<usize>,
+}
+
+/// The remaining stock in work millimetres. This is display geometry, not a collision body.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct StockMesh {
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl StockMesh {
+    /// Bounds and validates host-provided display geometry before fitting or drawing it.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.positions.is_empty() || self.positions.len() > 8192 || self.triangles.len() > 4096 {
+            return Err("Simulationsnetz ist leer oder überträgt das zulässige Maß".to_owned());
+        }
+        if self.positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Simulationsnetz enthält einen nicht endlichen Punkt".to_owned());
+        }
+        if self.triangles.iter().flatten().any(|i| (*i as usize) >= self.positions.len()) {
+            return Err("Simulationsnetz verweist auf einen fehlenden Punkt".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// An evaluated body's display mesh in its owning component's local millimetres.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct BodyMesh {
+    pub body: String,
+    pub component: u64,
+    pub frame: String,
+    pub positions: Vec<[f64; 3]>,
+    pub triangles: Vec<[u32; 3]>,
+}
+
+impl BodyMesh {
+    /// Validates the bounded `model.mesh` reply instead of trusting host-provided indices.
+    pub fn from_reply(reply: &Value) -> Result<BodyMesh, String> {
+        let mesh: BodyMesh = serde_json::from_value(reply.clone()).map_err(|e| format!("Modellnetz unlesbar: {e}"))?;
+        if mesh.frame != "component-local-mm" {
+            return Err(format!("unbekanntes Koordinatensystem `{}`", mesh.frame));
+        }
+        if mesh.positions.is_empty() || mesh.positions.len() > 8192 || mesh.triangles.len() > 16384 {
+            return Err("Modellnetz ist leer oder überträgt das zulässige Maß".to_owned());
+        }
+        if mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
+            return Err("Modellnetz enthält einen nicht endlichen Punkt".to_owned());
+        }
+        if mesh.triangles.iter().flatten().any(|i| (*i as usize) >= mesh.positions.len()) {
+            return Err("Modellnetz verweist auf einen fehlenden Punkt".to_owned());
+        }
+        Ok(mesh)
+    }
+
+    /// The same display triangles in the setup's work frame, exactly where its toolpaths are.
+    pub fn to_work(&self, frame: WorkFrame) -> BodyMesh {
+        BodyMesh {
+            body: self.body.clone(),
+            component: self.component,
+            frame: "work-mm".to_owned(),
+            positions: self.positions.iter().map(|p| frame.to_work(*p)).collect(),
+            triangles: self.triangles.clone(),
+        }
+    }
+}
+
+/// The first selected body name: a face/edge owns `body`, a body pick uses `name` instead.
+pub fn selected_body(selection: &Value) -> Option<String> {
+    selection.get("items")?.as_array()?.iter().find_map(|item| {
+        if let Some(body) = item.get("body").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(body.to_owned());
+        }
+        let is_body = [item.get("kind"), item.get("type")].into_iter().filter_map(|value| value.and_then(Value::as_str)).any(|kind| kind == "body");
+        is_body.then(|| item.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).flatten()
+    })
+}
+
+/// Whether a selection is assembly-specific. Such items are refused until occurrence placement is
+/// available; drawing their local body at the component origin would be misleading.
+pub fn assembly_selection(selection: &Value) -> bool {
+    selection.get("items").and_then(Value::as_array).is_some_and(|items| {
+        items.iter().any(|item| {
+            item.get("source_body").is_some()
+                || item.get("component").is_some_and(|v| !v.is_null())
+                || item.get("occurrence_path").and_then(Value::as_array).is_some_and(|path| !path.is_empty())
+        })
+    })
+}
+
+/// The stock in work coordinates.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Stock {
+    Box {
+        min: [f64; 3],
+        max: [f64; 3],
+    },
+    /// A bar or a tube along the tool's axis.
+    Round {
+        center: [f64; 2],
+        radius: f64,
+        #[serde(default)]
+        inner: f64,
+        z: [f64; 2],
+    },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathOperation {
+    pub number: usize,
+    pub name: String,
+    #[serde(default)]
+    pub skip: bool,
+    /// Why the operation does not plan, or shows no path; then it has no runs.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<PathTool>,
+    #[serde(default)]
+    pub runs: Vec<Run>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathTool {
+    pub number: u32,
+    pub diameter: f64,
+}
+
+/// Moves one after the other, all at feed or all rapid.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Run {
+    pub rapid: bool,
+    pub points: Vec<[f64; 3]>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Job {
+    pub name: String,
+    /// Set when FCam could not read the job; then it has nothing else.
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub setups: Vec<Setup>,
+    #[serde(default)]
+    pub tools: Vec<ToolRow>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Setup {
+    pub name: String,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub about: Vec<String>,
+    /// The fully prefilled `setup` form for editing this setup without resetting its fields.
+    #[serde(default)]
+    pub form: Value,
+    #[serde(default)]
+    pub operations: Vec<Operation>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Operation {
+    pub number: usize,
+    pub name: String,
+    pub entry: String,
+    pub tool: u64,
+    #[serde(default)]
+    pub skip: bool,
+    #[serde(default)]
+    pub detail: String,
+    /// The fields the entry's form opens with to change it in place.
+    #[serde(default)]
+    pub form: Value,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ToolRow {
+    pub number: u32,
+    #[serde(default)]
+    pub kind: String,
+    pub line: String,
+    /// The fields the `tool` form opens with to change it (FCam 0.27 on); none for a kind the
+    /// form does not offer.
+    #[serde(default)]
+    pub form: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ToolList {
+    #[serde(default)]
+    pub tools: Vec<ToolRow>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct MachineList {
+    #[serde(default)]
+    pub machines: Vec<MachineRow>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct MachineRow {
+    pub name: String,
+    pub line: String,
+    /// The fields the `machine` form opens with to change it (FCam 0.27 on).
+    #[serde(default)]
+    pub form: Option<Value>,
+}
+
+/// The overview from an `overview` result; an older FCam (no `data`) or another format is said.
+pub fn parse(result: &Value) -> Result<Overview, String> {
+    let Some(data) = result.get("data") else {
+        return Err("dieses FCam liefert keine Baumdaten: FCam 0.26 oder neuer installieren".to_owned());
+    };
+    let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| format!("Baumdaten unlesbar: {e}"))?;
+    if overview.format != FORMAT {
+        return Err(format!("Baumdaten im falschen Format `{}`", overview.format));
+    }
+    if overview.version > VERSION {
+        return Err(format!("Baumdaten von einem neueren FCam (Version {}): FCam-Fenster erneuern", overview.version));
+    }
+    // A simulated stock that fails its bounds is dropped and said so; the tree, the toolpaths and
+    // the simulation's numbers still show. Nothing draws host indices it has not checked.
+    if let Some(sim) = overview.paths.as_mut().and_then(|p| p.simulation.as_mut())
+        && let Some(Err(e)) = sim.mesh.as_ref().map(StockMesh::validate)
+    {
+        sim.mesh = None;
+        sim.warnings.push(e);
+    }
+    Ok(overview)
+}
+
+/// A new-job form with a name no job in this design uses, so `new` cannot replace one by default.
+pub fn new_job_form(overview: &Overview) -> Value {
+    let mut name = "job".to_owned();
+    let mut n = 2u32;
+    while overview.jobs.iter().any(|j| j.name == name) {
+        name = format!("job-{n}");
+        n = n.saturating_add(1);
+    }
+    json!({"job": name, "new": true})
+}
+
+/// A new setup in `job`, with the first free `Aufspannung N` name and the current setup's post.
+pub fn new_setup_form(job: &Job) -> Value {
+    let mut n = 1usize;
+    let name = loop {
+        let candidate = format!("Aufspannung {n}");
+        if !job.setups.iter().any(|s| s.name == candidate) {
+            break candidate;
+        }
+        n = n.saturating_add(1);
+    };
+    let mut form = json!({"job": job.name, "name": name});
+    let current = job.setups.iter().find(|s| s.current).or_else(|| job.setups.first());
+    if let Some(current) = current
+        && let Some(post) = current.form.get("post").cloned()
+    {
+        form["post"] = post;
+    }
+    form
+}
+
+/// A new operation's form for the job's current setup; the caller chooses the plugin entry.
+pub fn new_operation_form(job: &Job) -> Value {
+    json!({"job": job.name, "add": true})
+}
+
+/// What a click asks FCam to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Action {
+    /// Open entry `entry`'s form in the app with `form`: an operation, a tool or a machine to
+    /// change, or a new one.
+    Edit {
+        entry: String,
+        form: Value,
+    },
+    /// Remove tool `number` from job `job`, or from the library when `job` is `None`.
+    RemoveTool {
+        job: Option<String>,
+        number: u32,
+    },
+    /// Copy library tool `number` into job `job` (replacing the job's tool of that number).
+    TakeTool {
+        job: String,
+        number: u32,
+    },
+    RemoveMachine {
+        name: String,
+    },
+    Skip {
+        job: String,
+        setup: String,
+        number: usize,
+        skip: bool,
+    },
+    Move {
+        job: String,
+        setup: String,
+        number: usize,
+        to: usize,
+    },
+    Remove {
+        job: String,
+        setup: String,
+        number: usize,
+    },
+    Current {
+        job: String,
+        setup: String,
+    },
+    /// Write the setup's program into the `cam` folder.
+    Post {
+        job: String,
+        setup: String,
+    },
+    /// Make the setup's program to look at, without writing it.
+    Show {
+        job: String,
+        setup: String,
+    },
+}
+
+impl Action {
+    /// The FCam entry and its fields for an action that runs one; `None` for [`Action::Edit`],
+    /// which opens a form instead.
+    pub fn call(&self) -> Option<(&'static str, Value)> {
+        Some(match self {
+            Action::Edit { .. } => return None,
+            Action::Skip { job, setup, number, skip } => {
+                ("job", json!({"job": job, "setup": setup, "kind": if *skip { "skip" } else { "unskip" }, "number": number}))
+            }
+            Action::Move { job, setup, number, to } => ("job", json!({"job": job, "setup": setup, "kind": "move", "number": number, "to": to})),
+            Action::Remove { job, setup, number } => ("job", json!({"job": job, "setup": setup, "kind": "remove", "number": number})),
+            Action::Current { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "current"})),
+            Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
+            Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
+            Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
+            Action::RemoveTool { job: None, number } => ("tool", json!({"ziel": "library", "number": number, "remove": true})),
+            Action::TakeTool { job, number } => ("tool", json!({"job": job, "number": number, "take": true})),
+            Action::RemoveMachine { name } => ("machine", json!({"name": name, "remove": true})),
+        })
+    }
+
+    /// Whether the action changes the design (and so is sent with the revision it was made on).
+    /// The library and the machine list are files in the `cam` folder, not the design.
+    pub fn edits(&self) -> bool {
+        !matches!(
+            self,
+            Action::Edit { .. } | Action::Post { .. } | Action::Show { .. } | Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. }
+        )
+    }
+
+    /// Whether the action may change the `cam` folder's lists, which send no design event: the
+    /// window then looks again for a while (a form applied later in the app).
+    pub fn touches_files(&self) -> bool {
+        match self {
+            Action::Edit { entry, .. } => entry == "tool" || entry == "machine",
+            Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// What the status line says once it is done.
+    pub fn done(&self, result: &Value) -> String {
+        match self {
+            Action::Edit { .. } => "Formular in SolidCraft geöffnet".to_owned(),
+            Action::Skip { number, skip: true, .. } => format!("Bearbeitung {number} übersprungen"),
+            Action::Skip { number, skip: false, .. } => format!("Bearbeitung {number} wieder dabei"),
+            Action::Move { number, to, .. } => format!("Bearbeitung {number} an Stelle {to}"),
+            Action::Remove { number, .. } => format!("Bearbeitung {number} entfernt"),
+            Action::RemoveTool { job: Some(job), number } => format!("T{number} aus dem Job „{job}“ entfernt"),
+            Action::RemoveTool { job: None, number } => format!("T{number} aus der Werkzeugbibliothek entfernt"),
+            Action::TakeTool { job, number } => format!("T{number} in den Job „{job}“ übernommen"),
+            Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
+            Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
+            Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
+                Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
+                None => "Programm erzeugt, nicht gespeichert".to_owned(),
+            },
+            Action::Post { .. } => match result.get("file").and_then(Value::as_str) {
+                Some(file) => {
+                    // FCam 0.29 on writes the setup sheet beside it.
+                    let sheet = match (result.get("sheet").and_then(Value::as_str), result.get("sheet_note").and_then(Value::as_str)) {
+                        (Some(sheet), _) => format!(", Einrichteblatt cam/{sheet}"),
+                        (None, Some(note)) => format!("; {note}"),
+                        (None, None) => String::new(),
+                    };
+                    format!("Programm geschrieben: cam/{file}{sheet}")
+                }
+                None => {
+                    let note = result.get("file_note").and_then(Value::as_str).unwrap_or("nicht in den Ordner geschrieben");
+                    format!("Programm erzeugt, aber {note}")
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,437 @@
+//! The window: connection line, the tree of jobs (setups, operations, tools), the tool library
+//! and the machines, a status line for the last action, and below the tree the toolpaths of the
+//! setup whose "Bahnen zeigen" was clicked.
+
+use crate::model::{Action, Job, MachineRow, Operation, Overview, Setup, ToolRow, new_job_form, new_operation_form, new_setup_form};
+use crate::program::{self, Click, Program};
+use crate::view::{self, ViewState};
+use crate::worker::{self, PathsFor, Request, Update};
+use eframe::egui::{self, Color32, RichText};
+use serde_json::json;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+pub struct FcamWindow {
+    requests: Sender<Request>,
+    updates: Receiver<Update>,
+    overview: Option<Overview>,
+    connection: String,
+    connected: bool,
+    message: Option<(bool, String)>,
+    busy: bool,
+    /// The row whose "Entfernen" was clicked once (an operation, a tool or a machine): the second
+    /// click removes it.
+    confirm_remove: Option<String>,
+    on_top: bool,
+    /// The setup whose toolpaths are shown below the tree.
+    paths_for: Option<PathsFor>,
+    view: ViewState,
+    /// The program shown below the tree, made with "Programm anzeigen" or written.
+    program: Option<Program>,
+    /// Case-insensitive search in the shown program; original line numbers stay visible.
+    program_query: String,
+}
+
+impl FcamWindow {
+    /// `program`: the setup whose program is made and shown once connected.
+    pub fn new(ctx: &egui::Context, port: Option<u16>, paths: Option<PathsFor>, program: Option<PathsFor>) -> FcamWindow {
+        let (requests, requests_rx) = channel();
+        let (updates_tx, updates) = channel();
+        let again = requests.clone();
+        let ctx = ctx.clone();
+        if let Some(p) = &paths {
+            let _ = requests.send(Request::ShowPaths(Some(p.clone())));
+        }
+        if let Some(p) = program {
+            let _ = requests.send(Request::Act(Action::Show { job: p.job, setup: p.setup }));
+        }
+        std::thread::spawn(move || worker::run(port, requests_rx, again, updates_tx, move || ctx.request_repaint()));
+        FcamWindow {
+            requests,
+            updates,
+            overview: None,
+            connection: "suche SolidCraft …".to_owned(),
+            connected: false,
+            message: None,
+            busy: false,
+            confirm_remove: None,
+            on_top: false,
+            paths_for: paths,
+            view: ViewState::default(),
+            program: None,
+            program_query: String::new(),
+        }
+    }
+
+    fn take_updates(&mut self) {
+        while let Ok(u) = self.updates.try_recv() {
+            match u {
+                Update::Connected(port) => {
+                    self.connected = true;
+                    self.connection = format!("verbunden mit SolidCraft (Port {port})");
+                }
+                Update::Disconnected(why) => {
+                    self.connected = false;
+                    self.connection = why;
+                    self.overview = None;
+                }
+                Update::Data(o) => self.overview = Some(*o),
+                Update::Message { ok, text } => self.message = Some((ok, text)),
+                Update::Busy(b) => self.busy = b,
+                Update::PathsOff => self.paths_for = None,
+                Update::Simulation(enabled) => self.view.simulate = enabled,
+                Update::Program(p) => {
+                    self.program = Some(*p);
+                    self.program_query.clear();
+                }
+            }
+        }
+    }
+
+    fn send(&mut self, action: Action) {
+        self.confirm_remove = None;
+        let _ = self.requests.send(Request::Act(action));
+    }
+
+    /// Shows the toolpaths of `paths` below the tree from now on, or none.
+    fn show_paths(&mut self, paths: Option<PathsFor>) {
+        self.paths_for = paths.clone();
+        let _ = self.requests.send(Request::ShowPaths(paths));
+    }
+}
+
+impl eframe::App for FcamWindow {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.take_updates();
+        egui::Panel::top("verbindung").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let colour = if self.connected { Color32::from_rgb(60, 150, 80) } else { Color32::from_rgb(200, 70, 50) };
+                ui.label(RichText::new(&self.connection).color(colour));
+            });
+            ui.horizontal(|ui| {
+                if ui.add_enabled(self.connected, egui::Button::new("Neu laden")).clicked() {
+                    let _ = self.requests.send(Request::Refresh);
+                }
+                if let Some(form) = self.overview.as_ref().map(new_job_form)
+                    && ui
+                        .add_enabled(self.connected && !self.busy, egui::Button::new("Neuer Job"))
+                        .on_hover_text("legt eine Konstruktion mit einer neuen, noch freien Jobbezeichnung in SolidCraft an")
+                        .clicked()
+                {
+                    self.send(Action::Edit { entry: "setup".into(), form });
+                }
+                if ui.checkbox(&mut self.on_top, "Immer im Vordergrund").changed() {
+                    let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+                }
+                if self.busy {
+                    ui.spinner();
+                }
+            });
+        });
+        egui::Panel::bottom("meldung").show(ui, |ui| match &self.message {
+            Some((true, text)) => {
+                ui.label(RichText::new(text).color(Color32::from_rgb(60, 150, 80)));
+            }
+            Some((false, text)) => {
+                ui.label(RichText::new(text).color(Color32::from_rgb(200, 70, 50)));
+            }
+            None => {
+                ui.weak("Ändern öffnet das FCam-Formular in SolidCraft; Änderungen am Job sind ein Schritt im Verlauf (Rückgängig).");
+            }
+        });
+        if let Some(shown) = self.program.clone() {
+            let mut click = None;
+            egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
+                click = program::show(ui, &shown, self.busy, &mut self.program_query);
+            });
+            let (job, setup) = (shown.job.clone(), shown.setup.clone());
+            match click {
+                Some(Click::Again) => self.send(Action::Show { job, setup }),
+                Some(Click::Write) => self.send(Action::Post { job, setup }),
+                Some(Click::SaveAs) => match program::save_as(&shown) {
+                    Ok(Some(path)) => self.message = Some((true, format!("Programm gespeichert: {}", path.display()))),
+                    Ok(None) => {}
+                    Err(e) => self.message = Some((false, e)),
+                },
+                Some(Click::Close) => {
+                    self.program = None;
+                    self.program_query.clear();
+                }
+                None => {}
+            }
+        }
+        if self.paths_for.is_some() {
+            let paths = self.overview.as_ref().and_then(|o| o.paths.clone());
+            let mut close = false;
+            egui::Panel::bottom("bahnen").resizable(true).default_size(520.0).min_size(200.0).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("Bahnen schließen").clicked() {
+                        close = true;
+                    }
+                });
+                if let Some(enabled) = view::show(ui, &mut self.view, paths.as_ref()) {
+                    let _ = self.requests.send(Request::Simulate(enabled));
+                }
+            });
+            if close {
+                self.show_paths(None);
+            }
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let Some(overview) = self.overview.clone() else {
+                    ui.weak(if self.connected { "lade …" } else { "Starte SolidCraft mit FCam 0.26 oder neuer." });
+                    return;
+                };
+                ui.add_enabled_ui(!self.busy, |ui| self.tree(ui, &overview));
+            });
+        });
+    }
+}
+
+impl FcamWindow {
+    fn tree(&mut self, ui: &mut egui::Ui, overview: &Overview) {
+        if overview.jobs.is_empty() {
+            ui.weak("Diese Konstruktion hat noch keinen FCam-Job. Mit einem Klick beginnen; Nullpunkt und Rohteil folgen im SolidCraft-Formular.");
+            if ui.button("Ersten Job anlegen").clicked() {
+                self.send(Action::Edit { entry: "setup".into(), form: new_job_form(overview) });
+            }
+        }
+        for job in &overview.jobs {
+            self.job(ui, job);
+        }
+        ui.separator();
+        let jobs: Vec<String> = overview.jobs.iter().filter(|j| j.error.is_none()).map(|j| j.name.clone()).collect();
+        egui::CollapsingHeader::new(format!("Werkzeugbibliothek ({})", overview.library.tools.len())).id_salt("bibliothek").show(ui, |ui| {
+            if let Some(e) = &overview.library.error {
+                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("nicht lesbar: {e}"));
+                return;
+            }
+            if ui.small_button("Neues Werkzeug").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, Ziel Bibliothek").clicked() {
+                self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "library"}) });
+            }
+            for t in &overview.library.tools {
+                self.tool(ui, None, t, &jobs);
+            }
+        });
+        egui::CollapsingHeader::new(format!("Maschinen ({})", overview.machines.machines.len())).id_salt("maschinen").show(ui, |ui| {
+            if let Some(e) = &overview.machines.error {
+                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("nicht lesbar: {e}"));
+                return;
+            }
+            if ui.small_button("Neue Maschine").on_hover_text("öffnet das Maschinen-Formular in SolidCraft").clicked() {
+                self.send(Action::Edit { entry: "machine".into(), form: json!({}) });
+            }
+            if overview.machines.machines.is_empty() {
+                ui.weak("keine");
+            }
+            for m in &overview.machines.machines {
+                self.machine(ui, m);
+            }
+        });
+    }
+
+    /// One tool of job `job`, or of the library when `job` is `None` (then with "In den Job" for
+    /// each of `jobs`).
+    fn tool(&mut self, ui: &mut egui::Ui, job: Option<&str>, t: &ToolRow, jobs: &[String]) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&t.line);
+            match &t.form {
+                Some(form) => {
+                    if ui.small_button("Ändern").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft").clicked() {
+                        self.send(Action::Edit { entry: "tool".into(), form: form.clone() });
+                    }
+                }
+                None => {
+                    ui.weak("(Art nicht im Formular)").on_hover_text("diese Werkzeugart bietet das Formular nicht an");
+                }
+            }
+            if job.is_none() && !jobs.is_empty() {
+                ui.menu_button("In den Job …", |ui| {
+                    for name in jobs {
+                        if ui.button(format!("„{name}“")).on_hover_text(format!("ersetzt ein T{} im Job", t.number)).clicked() {
+                            self.send(Action::TakeTool { job: name.clone(), number: t.number });
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            let key = format!("werkzeug/{}/{}", job.unwrap_or("Bibliothek"), t.number);
+            let action = Action::RemoveTool { job: job.map(str::to_owned), number: t.number };
+            let hint = if job.is_some() { "FCam lehnt ab, solange eine Bearbeitung es braucht" } else { "aus der persönlichen Werkzeugliste" };
+            self.remove_button(ui, key, action, hint);
+        });
+    }
+
+    fn machine(&mut self, ui: &mut egui::Ui, m: &MachineRow) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(&m.line);
+            if let Some(form) = &m.form
+                && ui.small_button("Ändern").on_hover_text("öffnet das Maschinen-Formular in SolidCraft; ein neuer Name legt eine neue an").clicked()
+            {
+                self.send(Action::Edit { entry: "machine".into(), form: form.clone() });
+            }
+            self.remove_button(ui, format!("maschine/{}", m.name), Action::RemoveMachine { name: m.name.clone() }, "aus der Maschinenliste");
+        });
+    }
+
+    /// "Entfernen", and after a first click "Wirklich entfernen?", which sends `action`.
+    fn remove_button(&mut self, ui: &mut egui::Ui, key: String, action: Action, hint: &str) {
+        if self.confirm_remove.as_ref() == Some(&key) {
+            if ui.small_button(RichText::new("Wirklich entfernen?").color(Color32::from_rgb(200, 70, 50))).clicked() {
+                self.send(action);
+            }
+        } else if ui.small_button("Entfernen").on_hover_text(hint).clicked() {
+            self.confirm_remove = Some(key);
+        }
+    }
+
+    fn job(&mut self, ui: &mut egui::Ui, job: &Job) {
+        egui::CollapsingHeader::new(RichText::new(format!("Job „{}“", job.name)).strong()).id_salt(("job", &job.name)).default_open(true).show(
+            ui,
+            |ui| {
+                if let Some(e) = &job.error {
+                    ui.colored_label(Color32::from_rgb(200, 70, 50), e);
+                    return;
+                }
+                for setup in &job.setups {
+                    self.setup(ui, job, setup);
+                }
+                if ui.small_button("Neue Aufspannung").on_hover_text("mit freiem Namen und der Steuerung der aktuellen Aufspannung").clicked() {
+                    self.send(Action::Edit { entry: "setup".into(), form: new_setup_form(job) });
+                }
+                egui::CollapsingHeader::new(format!("Werkzeuge des Jobs ({})", job.tools.len())).id_salt(("werkzeuge", &job.name)).show(ui, |ui| {
+                    if ui.small_button("Neues Werkzeug").on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, für diesen Job").clicked() {
+                        self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
+                    }
+                    for t in &job.tools {
+                        self.tool(ui, Some(&job.name), t, &[]);
+                    }
+                });
+            },
+        );
+    }
+
+    fn setup(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup) {
+        let title = if setup.current { format!("{} (aktuell)", setup.name) } else { setup.name.clone() };
+        egui::CollapsingHeader::new(title).id_salt(("setup", &job.name, &setup.name)).default_open(true).show(ui, |ui| {
+            for line in &setup.about {
+                ui.weak(line);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if setup.form.is_object()
+                    && ui
+                        .button("Aufspannung ändern")
+                        .on_hover_text("vollständig vorbefüllt in SolidCraft; Steuerung und Nullpunktspeicher bleiben erhalten")
+                        .clicked()
+                {
+                    self.send(Action::Edit { entry: "setup".into(), form: setup.form.clone() });
+                }
+                if !setup.current && ui.button("Aktuell machen").on_hover_text("neue Bearbeitungen kommen in diese Aufspannung").clicked() {
+                    self.send(Action::Current { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                if setup.current {
+                    self.new_operation_menu(ui, job);
+                }
+                let can_post = setup.operations.iter().any(|o| !o.skip);
+                if ui
+                    .add_enabled(can_post, egui::Button::new("Programm schreiben"))
+                    .on_hover_text("in den Ordner `cam`, unter dem Namen des Jobs, mit dem Einrichteblatt (FCam 0.29) daneben")
+                    .clicked()
+                {
+                    self.send(Action::Post { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                if ui
+                    .add_enabled(can_post, egui::Button::new("Programm anzeigen"))
+                    .on_hover_text("den G-Code dieser Aufspannung unten im Fenster, ohne ihn zu schreiben; dort auch speichern")
+                    .clicked()
+                {
+                    self.send(Action::Show { job: job.name.clone(), setup: setup.name.clone() });
+                }
+                let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
+                if self.paths_for.as_ref() == Some(&this) {
+                    if ui.button("Bahnen ausblenden").clicked() {
+                        self.show_paths(None);
+                    }
+                } else if ui
+                    .add_enabled(can_post, egui::Button::new("Bahnen zeigen"))
+                    .on_hover_text("die geplanten Werkzeugbahnen dieser Aufspannung unten im Fenster")
+                    .clicked()
+                {
+                    self.show_paths(Some(this));
+                }
+            });
+            if setup.operations.is_empty() {
+                ui.weak("keine Bearbeitungen");
+            }
+            let count = setup.operations.len();
+            for op in &setup.operations {
+                self.operation(ui, job, setup, op, count);
+            }
+        });
+    }
+
+    /// The operation entries as one guided menu. New operations go only to the setup marked current.
+    fn new_operation_menu(&mut self, ui: &mut egui::Ui, job: &Job) {
+        const ENTRIES: &[(&str, &str)] = &[
+            ("sketch", "Kontur / Tasche aus Skizze oder Modell"),
+            ("rect", "Rechteck: Kontur oder Tasche"),
+            ("model-face", "Planfräsen"),
+            ("model-holes", "Bohrungen aus dem Modell"),
+            ("hole-pattern", "Bohrbild aus Punkten"),
+            ("model-bore", "Helix, Gewinde oder Gewindeschneiden"),
+            ("sketch-slot", "Nut aus Skizzenkurven"),
+            ("sketch-edge", "Fase oder Gravur"),
+        ];
+        ui.menu_button("Neue Bearbeitung", |ui| {
+            for (entry, label) in ENTRIES {
+                if ui.button(*label).clicked() {
+                    self.send(Action::Edit { entry: (*entry).into(), form: new_operation_form(job) });
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text("öffnet die gewählte Bearbeitung in SolidCraft; sie wird zur aktuellen Aufspannung hinzugefügt");
+    }
+
+    fn operation(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation, count: usize) {
+        let (j, s, n) = (job.name.clone(), setup.name.clone(), op.number);
+        ui.horizontal_wrapped(|ui| {
+            let mut text = RichText::new(format!("{} {} · T{}", op.number, op.name, op.tool));
+            if op.skip {
+                text = text.strikethrough().weak();
+            }
+            ui.label(text).on_hover_text(if op.detail.is_empty() { op.name.clone() } else { op.detail.clone() });
+        });
+        if !op.detail.is_empty() {
+            ui.weak(format!("    {}", op.detail));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(12.0);
+            if ui.small_button("Ändern").on_hover_text("öffnet die Bearbeitung in SolidCraft und macht ihre Aufspannung zuerst aktuell").clicked() {
+                // Only the app opens forms (`job kind edit` over the channel is refused as
+                // interactive), so the window selects the owning setup and then opens the form;
+                // FCam refuses the apply if the current setup changed meanwhile.
+                if !setup.current {
+                    self.send(Action::Current { job: j.clone(), setup: s.clone() });
+                }
+                self.send(Action::Edit { entry: op.entry.clone(), form: op.form.clone() });
+            }
+            let (label, hint) =
+                if op.skip { ("Einschließen", "wieder ins Programm") } else { ("Überspringen", "bleibt im Job, aber nicht im Programm") };
+            if ui.small_button(label).on_hover_text(hint).clicked() {
+                self.send(Action::Skip { job: j.clone(), setup: s.clone(), number: n, skip: !op.skip });
+            }
+            if ui.add_enabled(n > 1, egui::Button::new("früher").small()).on_hover_text("eine Stelle früher").clicked() {
+                self.send(Action::Move { job: j.clone(), setup: s.clone(), number: n, to: n - 1 });
+            }
+            if ui.add_enabled(n < count, egui::Button::new("später").small()).on_hover_text("eine Stelle später").clicked() {
+                self.send(Action::Move { job: j.clone(), setup: s.clone(), number: n, to: n + 1 });
+            }
+            let key = format!("bearbeitung/{j}/{s}/{n}");
+            self.remove_button(ui, key, Action::Remove { job: j.clone(), setup: s.clone(), number: n }, "aus der Aufspannung");
+        });
+        ui.add_space(4.0);
+    }
+}

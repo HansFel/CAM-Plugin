@@ -1,0 +1,165 @@
+use crate::testhost::Storage;
+use crate::{EntryError, Host, execute_with, update_fields};
+use serde_json::{Value, json};
+
+/// The design's FCam data and nothing else.
+#[derive(Default)]
+struct Design(Storage);
+
+impl Host for Design {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.0.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no model in this test")))
+    }
+}
+
+fn hook(host: &mut Design, entry: &str, values: Value) -> Value {
+    serde_json::from_str(&update_fields(host, entry, &values.to_string()).unwrap()).unwrap()
+}
+
+#[test]
+fn the_tool_dialog_suggests_the_feed_and_speed_the_entry_fills_in() {
+    let mut host = Design::default();
+    let values = json!({"job": "Platte", "number": 1, "kind": "flat_endmill", "diameter": 6, "flutes": 2, "material": "aluminium"});
+    let reply = hook(&mut host, "tool", values.clone());
+    let (feed, rpm) = (reply["feed"]["default"].as_f64().unwrap(), reply["spindle_rpm"]["default"].as_f64().unwrap());
+    assert!(feed > 0.0 && rpm > 0.0, "{reply}");
+    assert!(reply["feed"]["hint"].as_str().unwrap().contains("aluminium"), "{reply}");
+    // Exactly what the entry stores when the feed and speed are left out.
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", &values.to_string()).unwrap();
+    let tool = host.0.job("Platte")["tools"][0].clone();
+    assert_eq!((tool["feed"].as_f64(), tool["spindle_rpm"].as_f64()), (Some(feed), Some(rpm)));
+    // A typed feed does not change the suggestion: the app keeps what the user typed.
+    let mut typed = values.clone();
+    typed["feed"] = json!(123);
+    assert_eq!(hook(&mut host, "tool", typed)["feed"]["default"].as_f64(), Some(feed));
+    // No material, no diameter or an unknown material: nothing to suggest.
+    for drop in ["material", "diameter"] {
+        let mut v = values.clone();
+        v.as_object_mut().unwrap().remove(drop);
+        assert_eq!(hook(&mut host, "tool", v), json!({}));
+    }
+    let mut v = values;
+    v["material"] = json!("cheese");
+    assert_eq!(hook(&mut host, "tool", v), json!({}));
+}
+
+#[test]
+fn an_operation_dialog_says_which_tool_its_number_is_in_the_job() {
+    let mut host = Design::default();
+    // No job of that name yet: the hint says how to start one.
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 1}));
+    assert!(reply["job"]["hint"].as_str().unwrap().contains("keinen Job `Platte`"), "{reply}");
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 1, "diameter": 6, "feed": 600, "spindle_rpm": 12000}"#).unwrap();
+    let reply = hook(&mut host, "rect", json!({"job": "Platte", "tool_number": 1, "depth": 2}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000");
+    let reply = hook(&mut host, "rect", json!({"job": "Platte", "tool_number": 4}));
+    assert!(reply["tool_number"]["hint"].as_str().unwrap().contains("T4 ist nicht im Job"), "{reply}");
+    // Without a number (a hole entry chooses one) or a job, and for other entries: nothing.
+    assert_eq!(hook(&mut host, "model-holes", json!({"job": "Platte"})), json!({}));
+    assert_eq!(hook(&mut host, "rect", json!({"tool_number": 1})), json!({}));
+    assert_eq!(hook(&mut host, "job", json!({"job": "Platte"})), json!({}));
+    // The hook reads and never writes.
+    let writes = host.0.writes;
+    hook(&mut host, "rect", json!({"job": "Platte", "tool_number": 1}));
+    assert_eq!(host.0.writes, writes);
+    assert_eq!(update_fields(&mut host, "rect", "[1]").unwrap_err().field, "values");
+    // A design the hook can't read gives no hint and no error: the app runs the hook before a
+    // script's call too, and a failed hook would fail that call.
+    struct Broken;
+    impl Host for Broken {
+        fn run(&mut self, command: &str, _: Value) -> Result<Value, EntryError> {
+            Err(EntryError::host(command, "`plugin` is required"))
+        }
+    }
+    assert_eq!(update_fields(&mut Broken, "rect", r#"{"job": "Platte", "tool_number": 1}"#).unwrap(), "{}");
+}
+
+#[test]
+fn the_tool_hint_names_a_corner_radius() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 1.5}"#).unwrap();
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 3}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T3 bull_nose Ø10 R1,5 · Schneide 20");
+}
+
+#[test]
+fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job":"Platte","new":true,"post":"fanuc","work_offset":2}"#).unwrap();
+    // The dialog initially sends its manifest defaults. The hook replaces them for an existing
+    // setup; SolidCraft then protects a deliberate user edit from later hook replies.
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "post": "linuxcnc", "work_offset": 0}));
+    assert_eq!(reply["post"]["default"], "fanuc");
+    assert_eq!(reply["work_offset"]["default"], 2);
+    assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "new": true})), json!({}));
+    assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu"})), json!({}));
+    let writes = host.0.writes;
+    hook(&mut host, "setup", json!({"job": "Platte"}));
+    assert_eq!(host.0.writes, writes, "the dialog hook only reads");
+}
+
+/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes).
+struct OneFace {
+    design: Storage,
+    normal: [f64; 3],
+}
+
+impl Host for OneFace {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if command == "model.faces" {
+            return Ok(json!({"faces": [{"index": 3, "name": "F3", "plane_normal": self.normal, "point": [0.0, 0.0, 10.0]}]}));
+        }
+        self.design.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no model in this test")))
+    }
+}
+
+/// A "Tiefe bis" face the entry would refuse is marked while the dialog is open, with the
+/// direction the setup's tool comes from; one square to it is not.
+#[test]
+fn a_depth_face_along_the_tool_of_a_turned_setup_is_marked_at_its_field() {
+    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0] };
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "orientation": "+x"}"#).unwrap();
+    let values = json!({"job": "Platte", "depth_at": [{"type": "face", "body": "Body1", "index": 3}]});
+    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
+    let text = reply["depth_at"]["hint"].as_str().unwrap();
+    assert!(text.starts_with("⚠ ") && text.contains("nicht waagrecht"), "{reply}");
+    assert!(text.contains("Werkzeug von +X") && text.contains("quer zu X im Modell"), "{text}");
+    // The face square to X is the right one in that setup.
+    host.normal = [1.0, 0.0, 0.0];
+    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
+    assert!(reply.get("depth_at").is_none(), "{reply}");
+    // An entry without a depth pick never reads it.
+    assert!(serde_json::from_str::<Value>(&update_fields(&mut host, "rect", &values.to_string()).unwrap()).unwrap().get("depth_at").is_none());
+}
+
+/// The setup dialog shows what Run would refuse at the field at fault, before Run, and reads only.
+#[test]
+fn the_setup_dialog_marks_what_the_entry_would_refuse() {
+    let mut host = Design::default();
+    let reply = hook(&mut host, "setup", json!({"job": "Fehlt"}));
+    assert!(reply["job"]["hint"].as_str().unwrap().starts_with("⚠ "), "{reply}");
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "remove": true}));
+    assert!(reply["remove"]["hint"].as_str().unwrap().contains("einzige Aufspannung"), "{reply}");
+    // A value in a field the dialog hides is not sent on Run, so it is no fault.
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "zero": "model_origin", "zero_x": 5}));
+    assert!(!reply.to_string().contains('⚠'), "{reply}");
+    assert!(hook(&mut host, "setup", json!({"job": "Platte", "zero": "axes", "zero_x": 5})).get("zero_x").is_none());
+    let writes = host.0.writes;
+    hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu", "orientation": "-z"}));
+    assert_eq!(host.0.writes, writes, "the dry run keeps the job unchanged");
+    assert!(host.0.job("Platte")["setups"].as_array().unwrap().len() == 1);
+}
+
+/// A refusal names the dialog's field, as the app shows only the reason.
+#[test]
+fn a_refusal_names_the_field_by_its_title() {
+    use crate::{explain, refuse};
+    assert_eq!(explain("sketch", &refuse("depth_at", "nicht waagrecht")), "Feld „Tiefe bis“: nicht waagrecht");
+    assert_eq!(explain("setup", &refuse("remove", "x")), "Feld „Aufspannung entfernen“: x");
+    assert_eq!(explain("setup", &refuse("params", "x")), "x", "a field the dialog lacks");
+    assert_eq!(explain("setup", &EntryError::host("model.faces", "weg")), "weg", "a failed command");
+}

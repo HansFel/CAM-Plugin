@@ -1,0 +1,223 @@
+use super::*;
+
+#[test]
+fn the_selection_names_the_first_selected_body() {
+    assert_eq!(selected_body(&json!({"count": 0, "items": []})), None);
+    assert_eq!(selected_body(&json!({"items": [{"kind": "face", "body": "Body 17"}]})), Some("Body 17".to_owned()));
+    assert_eq!(selected_body(&json!({"items": [{"type": "body", "name": "Body 18"}]})), Some("Body 18".to_owned()));
+}
+
+#[test]
+fn assembly_selection_is_refused_instead_of_drawing_the_component_at_the_origin() {
+    assert!(assembly_selection(&json!({"items": [{"kind": "body", "source_body": "Part"}]})));
+    assert!(assembly_selection(&json!({"items": [{"kind": "body", "occurrence_path": ["Asm", "Part"]}]})));
+    assert!(!assembly_selection(&json!({"items": [{"kind": "body", "name": "Part", "occurrence_path": []}]})));
+}
+
+#[test]
+fn the_model_is_transformed_into_the_setups_work_frame() {
+    let frame = WorkFrame { zero: [50.0, 0.0, 20.0], axes: [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]] };
+    let reply = json!({"body": "B", "component": 1, "frame": "component-local-mm",
+        "positions": [[50, 0, 20], [60, 0, 20], [50, 10, 20]], "triangles": [[0, 1, 2]]});
+    let mesh = BodyMesh::from_reply(&reply).unwrap().to_work(frame);
+    assert_eq!(mesh.positions, vec![[0.0, 0.0, 0.0], [0.0, 0.0, 10.0], [10.0, 0.0, 0.0]]);
+    assert_eq!(mesh.frame, "work-mm");
+}
+
+#[test]
+fn the_model_mesh_is_checked_before_it_is_drawn() {
+    let reply = json!({"body": "Box", "component": 1, "frame": "component-local-mm",
+        "positions": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "triangles": [[0, 1, 2]]});
+    let mesh = BodyMesh::from_reply(&reply).unwrap();
+    assert_eq!((mesh.body.as_str(), mesh.positions.len(), mesh.triangles.len()), ("Box", 3, 1));
+    let mut bad = reply.clone();
+    bad["triangles"] = json!([[0, 1, 3]]);
+    assert!(BodyMesh::from_reply(&bad).unwrap_err().contains("fehlenden Punkt"));
+    let mut bad = reply.clone();
+    bad["positions"] = json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, f64::NAN, 0.0]]);
+    assert!(BodyMesh::from_reply(&bad).is_err());
+}
+
+#[test]
+fn guided_forms_never_reuse_a_job_or_setup_name() {
+    let mut data = sample();
+    data["data"]["jobs"][0]["setups"][0]["form"] = json!({"post": "fanuc", "work_offset": 2});
+    let mut overview = parse(&data).unwrap();
+    let form = overview.jobs[0].setups[0].form.clone();
+    assert_eq!((form["post"].as_str(), form["work_offset"].as_u64()), (Some("fanuc"), Some(2)));
+
+    // The first new job is `job`; an existing one is never replaced by a guided default.
+    assert_eq!(new_job_form(&overview), json!({"job": "job", "new": true}));
+    overview.jobs.push(Job { name: "job".into(), ..Job::default() });
+    assert_eq!(new_job_form(&overview), json!({"job": "job-2", "new": true}));
+
+    let job = &overview.jobs[0];
+    let setup = new_setup_form(job);
+    assert_eq!((setup["name"].as_str(), setup["post"].as_str()), (Some("Aufspannung 2"), Some("fanuc")));
+    assert_eq!(new_operation_form(job), json!({"job": "Platte", "add": true}));
+
+    let mut with_second = job.clone();
+    with_second.setups.push(Setup { name: "Aufspannung 2".into(), ..Setup::default() });
+    assert_eq!(new_setup_form(&with_second)["name"], "Aufspannung 3");
+}
+
+fn sample() -> Value {
+    json!({"Übersicht": ["…"], "data": {
+        "format": "fcam-overview", "version": 1,
+        "design": {"document_id": "d", "revision": "r:7"},
+        "jobs": [
+            {"name": "Platte", "setups": [{"name": "Aufspannung 1", "current": true, "about": ["LinuxCNC"], "operations": [
+                {"number": 1, "name": "Rectangle pocket", "entry": "rect", "tool": 3, "skip": false, "detail": "Tiefe 4", "form": {"replace": 1}}
+            ]}], "tools": [{"number": 3, "kind": "flat_endmill", "line": "T3 flat_endmill Ø6"}]},
+            {"name": "Kaputt", "error": "ist beschädigt"}
+        ],
+        "library": {"error": "files.read:cam: not granted"},
+        "machines": {"machines": [{"name": "Fräse", "line": "Fräse · Fräse"}]}
+    }})
+}
+
+#[test]
+fn the_overview_data_is_read_with_its_broken_parts_kept() {
+    let o = parse(&sample()).unwrap();
+    assert_eq!(o.design, Some(json!({"document_id": "d", "revision": "r:7"})));
+    let op = &o.jobs[0].setups[0].operations[0];
+    assert_eq!((op.number, op.entry.as_str(), op.tool, op.form.clone()), (1, "rect", 3, json!({"replace": 1})));
+    assert_eq!(o.jobs[1].error.as_deref(), Some("ist beschädigt"));
+    assert!(o.library.tools.is_empty() && o.library.error.is_some());
+    assert_eq!(o.machines.machines[0].name, "Fräse");
+}
+
+#[test]
+fn an_older_fcam_or_another_format_is_said() {
+    assert!(parse(&json!({"Übersicht": []})).unwrap_err().contains("FCam 0.26"));
+    let mut v = sample();
+    v["data"]["format"] = json!("other");
+    assert!(parse(&v).unwrap_err().contains("Format"));
+    let mut v = sample();
+    v["data"]["version"] = json!(2);
+    assert!(parse(&v).unwrap_err().contains("neueren FCam"));
+}
+
+#[test]
+fn each_action_is_the_job_entrys_fields() {
+    let (job, setup) = ("Platte".to_owned(), "Aufspannung 1".to_owned());
+    let skip = Action::Skip { job: job.clone(), setup: setup.clone(), number: 2, skip: true };
+    assert_eq!(skip.call(), Some(("job", json!({"job": "Platte", "setup": "Aufspannung 1", "kind": "skip", "number": 2}))));
+    let unskip = Action::Skip { job: job.clone(), setup: setup.clone(), number: 2, skip: false };
+    assert_eq!(unskip.call().unwrap().1["kind"], "unskip");
+    let mv = Action::Move { job: job.clone(), setup: setup.clone(), number: 2, to: 1 };
+    assert_eq!(mv.call().unwrap().1["to"], 1);
+    let post = Action::Post { job: job.clone(), setup: setup.clone() };
+    assert_eq!(post.call().unwrap().1["save"], true);
+    // "Programm anzeigen": the same post, written nowhere, and no edit of the design.
+    let show = Action::Show { job: job.clone(), setup: setup.clone() };
+    assert_eq!(show.call(), Some(("job", json!({"job": "Platte", "setup": "Aufspannung 1", "kind": "post", "save": false}))));
+    assert!(!show.edits());
+    assert_eq!(show.done(&json!({"gcode": ["G0 X0", "M30"]})), "Programm erzeugt (2 Zeilen), nicht gespeichert");
+    assert!(!post.edits() && mv.edits() && Action::Remove { job: job.clone(), setup, number: 1 }.edits());
+    let edit = Action::Edit { entry: "rect".into(), form: json!({}) };
+    assert_eq!(edit.call(), None);
+    assert!(!edit.touches_files() && Action::Edit { entry: "machine".into(), form: json!({}) }.touches_files());
+    assert_eq!(post.done(&json!({"file": "Platte.ngc"})), "Programm geschrieben: cam/Platte.ngc");
+    assert!(post.done(&json!({"file_note": "ohne Ordner"})).contains("ohne Ordner"));
+    assert_eq!(
+        post.done(&json!({"file": "Platte.ngc", "sheet": "Platte.einrichteblatt.html"})),
+        "Programm geschrieben: cam/Platte.ngc, Einrichteblatt cam/Platte.einrichteblatt.html"
+    );
+    assert!(
+        post.done(&json!({"file": "Platte.ngc", "sheet_note": "Einrichteblatt nicht gespeichert"})).ends_with("; Einrichteblatt nicht gespeichert")
+    );
+}
+
+#[test]
+fn tools_and_machines_are_the_tool_and_machine_entrys_fields() {
+    let in_job = Action::RemoveTool { job: Some("Platte".into()), number: 3 };
+    assert_eq!(in_job.call(), Some(("tool", json!({"job": "Platte", "number": 3, "remove": true}))));
+    // A job's tool is in the design; the library and the machines are files in the `cam` folder.
+    assert!(in_job.edits() && !in_job.touches_files());
+    let in_library = Action::RemoveTool { job: None, number: 3 };
+    assert_eq!(in_library.call(), Some(("tool", json!({"ziel": "library", "number": 3, "remove": true}))));
+    assert!(!in_library.edits() && in_library.touches_files());
+    let take = Action::TakeTool { job: "Platte".into(), number: 7 };
+    assert_eq!(take.call(), Some(("tool", json!({"job": "Platte", "number": 7, "take": true}))));
+    assert!(take.edits());
+    assert_eq!(take.done(&json!({})), "T7 in den Job „Platte“ übernommen");
+    let machine = Action::RemoveMachine { name: "Fräse".into() };
+    assert_eq!(machine.call(), Some(("machine", json!({"name": "Fräse", "remove": true}))));
+    assert!(!machine.edits() && machine.touches_files());
+}
+
+#[test]
+fn a_tool_or_machine_without_a_form_is_read_as_before() {
+    let mut v = sample();
+    v["data"]["library"] = json!({"tools": [{"number": 7, "kind": "t_slot", "line": "T7", "form": null}, {"number": 8, "line": "T8", "form": {"ziel": "library", "number": 8}}]});
+    let o = parse(&v).unwrap();
+    assert_eq!((o.library.tools[0].form.clone(), o.library.tools[1].form.clone()), (None, Some(json!({"ziel": "library", "number": 8}))));
+    assert_eq!(o.machines.machines[0].form, None, "FCam 0.26 gives none");
+}
+
+#[test]
+fn the_paths_of_fcam_028_are_read_with_the_tree() {
+    let result = json!({"data": {"format": "fcam-overview", "version": 1, "jobs": [],
+        "paths": {"job": "Platte", "setup": "Aufspannung 1", "orientation": "Werkzeug von +Z (oben)",
+            "stock": {"kind": "round", "center": [0.0, 0.0], "radius": 15.0, "inner": 5.0, "z": [-30.0, 0.0]},
+            "operations": [
+                {"number": 1, "name": "Kontur", "tools": [{"number": 1, "diameter": 6.0}],
+                 "runs": [{"rapid": true, "points": [[0.0, 0.0, 5.0], [-3.0, -3.0, 5.0]]}]},
+                {"number": 2, "name": "Aus", "skip": true},
+                {"number": 3, "name": "Kaputt", "error": "zu tief"}],
+            "points": 2}}});
+    let overview = parse(&result).unwrap();
+    let paths = overview.paths.unwrap();
+    assert_eq!(paths.stock, Some(Stock::Round { center: [0.0, 0.0], radius: 15.0, inner: 5.0, z: [-30.0, 0.0] }));
+    assert_eq!(paths.operations[0].runs[0].points[1], [-3.0, -3.0, 5.0]);
+    assert_eq!(paths.operations[0].tools[0].diameter, 6.0);
+    assert!(paths.operations[1].skip && paths.operations[1].runs.is_empty());
+    assert_eq!(paths.operations[2].error.as_deref(), Some("zu tief"));
+    // FCam 0.27 has no paths: the tree reads as before.
+    assert!(parse(&json!({"data": {"format": "fcam-overview", "version": 1}})).unwrap().paths.is_none());
+}
+
+#[test]
+fn the_overview_asks_for_the_paths_only_while_they_are_shown() {
+    use crate::worker::{PathsFor, overview_params};
+    assert_eq!(overview_params(None, false), json!({"data": true}));
+    assert_eq!(overview_params(None, true), json!({"data": true}), "no paths, nothing to simulate");
+    let p = PathsFor { job: "Platte".into(), setup: "Aufspannung 2".into() };
+    assert_eq!(overview_params(Some(&p), false), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2"}}));
+}
+
+#[test]
+fn the_simulation_is_asked_for_only_when_switched_on() {
+    use crate::worker::{PathsFor, overview_params};
+    let p = PathsFor { job: "Platte".into(), setup: "Aufspannung 2".into() };
+    assert_eq!(overview_params(Some(&p), true), json!({"data": true, "paths": {"job": "Platte", "setup": "Aufspannung 2", "simulate": true}}));
+    // Off sends exactly what FCam 0.28 to 0.32 understand.
+    assert!(overview_params(Some(&p), false)["paths"].get("simulate").is_none());
+}
+
+fn simulated(mesh: Value) -> Value {
+    json!({"data": {"format": "fcam-overview", "version": 1, "jobs": [],
+        "paths": {"job": "Platte", "setup": "Aufspannung 1", "operations": [],
+            "simulation": {"cell": 0.5, "removed": 2000.0, "complete": true, "warnings": [], "mesh": mesh}}}})
+}
+
+#[test]
+fn a_sound_simulated_stock_is_kept() {
+    let o = parse(&simulated(json!({"positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "triangles": [[0, 1, 2]]}))).unwrap();
+    let sim = o.paths.unwrap().simulation.unwrap();
+    assert_eq!(sim.mesh.unwrap().triangles, vec![[0, 1, 2]]);
+    assert!(sim.warnings.is_empty());
+}
+
+#[test]
+fn a_simulated_stock_naming_a_missing_point_is_dropped_and_said() {
+    let o = parse(&simulated(json!({"positions": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], "triangles": [[0, 1, 9]]}))).unwrap();
+    let paths = o.paths.unwrap();
+    let sim = paths.simulation.unwrap();
+    assert!(sim.mesh.is_none(), "unchecked host indices are never drawn");
+    assert_eq!(sim.removed, 2000.0, "the numbers still show");
+    assert!(sim.warnings.iter().any(|w| w.contains("fehlenden Punkt")), "{:?}", sim.warnings);
+    let empty = parse(&simulated(json!({"positions": [], "triangles": []}))).unwrap();
+    assert!(empty.paths.unwrap().simulation.unwrap().mesh.is_none());
+}
