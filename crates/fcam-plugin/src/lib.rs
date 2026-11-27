@@ -280,9 +280,13 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 picks_before = Some((raw, before));
                 // In a job the current setup's orientation turns the picked geometry and every
                 // model reply into the setup's frame (`turn`).
-                let turn = match job_name.as_ref().and_then(Value::as_str) {
-                    Some(name) => job::load(host, name)?.current()?.orientation,
-                    None => turn::Orientation::PlusZ,
+                let (turn, setup_name) = match job_name.as_ref().and_then(Value::as_str) {
+                    Some(name) => {
+                        let job = job::load(host, name)?;
+                        let setup = job.current()?;
+                        (setup.orientation, setup.name.clone())
+                    }
+                    None => (turn::Orientation::PlusZ, String::new()),
                 };
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
@@ -292,9 +296,15 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 }
                 selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
                 // The depth picked on the model is kept as the bottom's model Z, so a job plans
-                // the operation again without the pick.
+                // the operation again without the pick. A refused pick in a turned setup names the
+                // setup's tool direction.
                 if DEPTH_PICK_ENTRIES.contains(&entry)
-                    && let Some(z) = selection::depth_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?
+                    && let Some(z) = selection::depth_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields).map_err(|mut e| {
+                        if e.field == selection::DEPTH_AT && e.command.is_none() {
+                            e.reason = dialog::depth_note(&e.reason, &setup_name, turn);
+                        }
+                        e
+                    })?
                 {
                     fields.insert("bottom_z".into(), json!(z));
                 }

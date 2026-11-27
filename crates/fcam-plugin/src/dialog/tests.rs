@@ -101,40 +101,51 @@ fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     assert_eq!(host.0.writes, writes, "the dialog hook only reads");
 }
 
-/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes).
+/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes);
+/// counts the model commands asked.
 struct OneFace {
     design: Storage,
     normal: [f64; 3],
+    model_calls: usize,
 }
 
 impl Host for OneFace {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
         if command == "model.faces" {
+            self.model_calls += 1;
             return Ok(json!({"faces": [{"index": 3, "name": "F3", "plane_normal": self.normal, "point": [0.0, 0.0, 10.0]}]}));
+        }
+        if command == "selection.get" {
+            return Ok(json!({"items": []}));
+        }
+        if command.starts_with("model.") || command == "document.inspect" || command == "sketch.inspect" {
+            self.model_calls += 1;
         }
         self.design.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no model in this test")))
     }
 }
 
-/// A "Tiefe bis" face the entry would refuse is marked while the dialog is open, with the
-/// direction the setup's tool comes from; one square to it is not.
+/// The hook never reads the model: in SolidCraft 0.50 it has 10 M fuel, and `model.faces` of a
+/// part with 325 faces alone used them all, which failed the Run. A refused "Tiefe bis" pick is
+/// named after Run instead, with the direction the setup's tool comes from.
 #[test]
-fn a_depth_face_along_the_tool_of_a_turned_setup_is_marked_at_its_field() {
-    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0] };
+fn the_hook_never_reads_the_model_and_a_refused_depth_pick_names_the_tool_direction() {
+    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0], model_calls: 0 };
     execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "orientation": "+x"}"#).unwrap();
-    let values = json!({"job": "Platte", "depth_at": [{"type": "face", "body": "Body1", "index": 3}]});
-    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
-    let text = reply["depth_at"]["hint"].as_str().unwrap();
-    assert!(text.starts_with("⚠ ") && text.contains("nicht waagrecht"), "{reply}");
-    assert!(text.contains("Werkzeug von +X") && text.contains("quer zu X im Modell"), "{text}");
-    // The face square to X is the right one in that setup.
-    host.normal = [1.0, 0.0, 0.0];
-    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
-    assert!(reply.get("depth_at").is_none(), "{reply}");
-    // An entry without a depth pick never reads it.
-    assert!(serde_json::from_str::<Value>(&update_fields(&mut host, "rect", &values.to_string()).unwrap()).unwrap().get("depth_at").is_none());
+    let pick = json!([{"type": "face", "body": "Body1", "index": 3}]);
+    for (entry, values) in [
+        ("sketch", json!({"job": "Platte", "depth_at": pick, "geometry": pick, "tool_number": 1})),
+        ("setup", json!({"job": "Platte", "geometry": pick, "zero": "axes", "stock_kind": "box", "stock_max_x": 5})),
+        ("setup", json!({"job": "Platte", "zero": "stock_box"})),
+    ] {
+        update_fields(&mut host, entry, &values.to_string()).unwrap();
+    }
+    assert_eq!(host.model_calls, 0, "the hook asked the app about the model");
+    let e =
+        execute_with(&mut host, "sketch", &json!({"job": "Platte", "sketch": "Sketch1", "depth_at": pick, "add": false}).to_string()).unwrap_err();
+    assert_eq!(e.field, "depth_at", "{e:?}");
+    assert!(e.reason.contains("nicht waagrecht") && e.reason.contains("Werkzeug von +X") && e.reason.contains("quer zu X im Modell"), "{}", e.reason);
 }
-
 /// The setup dialog shows what Run would refuse at the field at fault, before Run, and reads only.
 #[test]
 fn the_setup_dialog_marks_what_the_entry_would_refuse() {

@@ -9,20 +9,21 @@
 //!   not reset them; the host never overwrites a field the user deliberately edited. Integration
 //!   enables `dialog_hook` on `setup` and lets the manifest test accept that entry alongside `tool`
 //!   and operation entries; neither shared file is changed here.
-//!   It also runs the setup entry on a [`Dry`] host, which reads the design and keeps every
-//!   change to itself, so a refusal shows as "⚠" at its field while the user fills the dialog,
-//!   not only after Run.
+//!   It also runs the setup entry on a [`Dry`] host, which reads only FCam's own data and keeps
+//!   every change to itself, so a refusal of the fields themselves shows as "⚠" at its field
+//!   while the user fills the dialog, not only after Run. Whatever needs the model (the stock
+//!   against the part, picked zero geometry) is left to Run.
 //! - The operation entries: which tool the chosen number is in the job (or that the job lacks
-//!   it), as a hint on `tool_number`, and a hint on `job` when the design has no job of that name;
-//!   a "Tiefe bis" pick the entry would refuse, with the setup's tool direction.
+//!   it), as a hint on `tool_number`, and a hint on `job` when the design has no job of that name.
 //!
-//! The app's hook may not mark a field invalid, and its budget is small (250 ms, 10 M fuel, 16
-//! MiB, also before a script's run, where a failed hook fails the run): the checks only read and
-//! never plan a toolpath.
+//! The app's hook may not mark a field invalid, and its budget is small: 250 ms, 10 M fuel and 16
+//! MiB, also when the app runs it before every Run, where a hook over budget fails the run
+//! ("used all 10000000 fuel"). So the hook never asks the app about the model: `model.faces` of a
+//! part with 325 faces is 90 KB of JSON, and reading it alone used the whole budget (FCam 0.36.0).
+//! It reads only the job document, which the hook read before 0.36 too.
 
-use crate::selection::DEPTH_AT;
-use crate::turn::{Orientation, Turned};
-use crate::{DEPTH_PICK_ENTRIES, EntryError, Host, OPERATION_ENTRIES, job, refuse, selection};
+use crate::turn::Orientation;
+use crate::{EntryError, Host, OPERATION_ENTRIES, job, refuse};
 use serde_json::{Map, Value, json};
 
 /// Hints are at most 1024 bytes (the app's limit); FCam's are far shorter.
@@ -94,18 +95,27 @@ fn warn(reply: &mut Map<String, Value>, field: &str, text: &str) {
     slot["hint"] = Value::String(hint(text));
 }
 
-/// The design as the dialog hook may use it: reads go to the app, a change (the job saved, the
-/// view turned, a file written) is kept here and dropped.
+/// The design as the dialog hook may use it: FCam's own data is read from the app; the model is
+/// not (a host error, which the hook shows nothing for), and a change (the job saved, the view
+/// turned, a file written) is kept here and dropped.
 struct Dry<'a> {
     host: &'a mut dyn Host,
 }
 
-/// The app's read-only commands FCam's entries ask; anything else is kept from the app.
-const READS: &[&str] = &["document.inspect", "model.edges", "model.faces", "sketch.inspect", "storage.get"];
+/// What the dry run reads from the app: FCam's own data, small and read by the hook anyway.
+const READS: &[&str] = &["storage.get"];
+/// The app's model commands: too big for the hook's budget, so refused, as a failed command.
+const MODEL: &[&str] = &["document.inspect", "model.edges", "model.faces", "model.mesh", "sketch.inspect", "selection.get"];
 
 impl Host for Dry<'_> {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
-        if READS.contains(&command) { self.host.run(command, args) } else { Ok(json!({})) }
+        if READS.contains(&command) {
+            self.host.run(command, args)
+        } else if MODEL.contains(&command) {
+            Err(EntryError::host(command, "the dialog hook does not read the model"))
+        } else {
+            Ok(json!({}))
+        }
     }
 
     fn write_file(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), EntryError> {
@@ -136,7 +146,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
         "setup" => setup_fields(host, &values).unwrap_or_default(),
         // The app runs the hook before a script's call too, and a failed hook fails that call:
         // a design FCam can't read gives no hint instead.
-        e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, e, &values).unwrap_or_default(),
+        e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, &values).unwrap_or_default(),
         _ => Map::new(),
     };
     serde_json::to_string(&Value::Object(reply)).map_err(|e| refuse("values", e.to_string()))
@@ -220,7 +230,7 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
 
 /// What the chosen tool number is in the job, as a hint; a job the design lacks, as a hint on
 /// `job`.
-fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
+fn operation_fields(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let Some(name) = name else { return Ok(reply) };
@@ -230,9 +240,6 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
         return Ok(reply);
     };
     let Ok(found) = found else { return Ok(reply) };
-    if let Ok(setup) = found.current() {
-        depth_check(host, entry, values, setup, &mut reply);
-    }
     let Some(number) = values.get("tool_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
         return Ok(reply);
     };
@@ -251,27 +258,13 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
     Ok(reply)
 }
 
-/// The "Tiefe bis" pick as the entry reads it in the job's current setup: a warning when it
-/// would be refused, naming the direction the tool comes from there, since "waagrecht" means
-/// square to that direction.
-fn depth_check(host: &mut dyn Host, entry: &str, values: &Map<String, Value>, setup: &job::Setup, reply: &mut Map<String, Value>) {
-    if !DEPTH_PICK_ENTRIES.contains(&entry) {
-        return;
+/// A refused "Tiefe bis" pick in a turned setup, with the direction the tool comes from there:
+/// "waagrecht" means square to that direction, not to Z of the model.
+pub(crate) fn depth_note(reason: &str, setup: &str, turn: Orientation) -> String {
+    match turn {
+        Orientation::PlusZ => reason.to_owned(),
+        _ => format!("{reason}. In „{setup}“: {}, also eine Fläche quer zu {} im Modell wählen", turn.label(), tool_axis(turn)),
     }
-    let Some(mut pick) = values.get(DEPTH_AT).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned() else { return };
-    let turn = setup.orientation;
-    turn.turn_value(&mut pick);
-    let mut fields = Map::new();
-    fields.insert(DEPTH_AT.into(), pick);
-    let Err(e) = selection::depth_pick(&mut Turned { host: &mut *host, turn }, entry, &mut fields) else { return };
-    if e.command.is_some() {
-        return;
-    }
-    let text = match turn {
-        Orientation::PlusZ => e.reason,
-        _ => format!("{}. In „{}“: {}, also quer zu {} im Modell wählen", e.reason, setup.name, turn.label(), tool_axis(turn)),
-    };
-    warn(reply, DEPTH_AT, &text);
 }
 
 /// The model axis the tool runs along in a setup, as `X`, `Y` or `Z`.

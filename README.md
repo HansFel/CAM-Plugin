@@ -49,11 +49,14 @@ Job, Lage, Nullpunkt, Rohteil, Steuerung and Entfernen (`x-solidcraft-section`,
 of the stored values (`model_box`, `+z`, `min`, …), which stay what scripts send. An older app
 cannot draw a field with a section and offers the entry only to the CLI. While a dialog is open
 its hook marks what Run would refuse with "⚠" at the field at fault: the setup entry runs on a
-host that reads the design and keeps every change to itself (a job the design lacks, a stock
-that does not hold the model, an axis of the zero picked twice, removing the only setup, …);
-an operation's "Tiefe bis" pick is read in the job's current setup and, when it lies along the
-tool, named with that setup's tool direction; a tool number the job lacks is marked too. A
-refusal after Run names the field by its title (`Feld „Tiefe bis“: …`), and the dialog stays
+host that reads only FCam's own data and keeps every change to itself (a job the design lacks,
+removing the only setup, a zero typed against its mode, …); a tool number the job lacks is
+marked too. The hook never asks the app about the model: SolidCraft gives it 10 M fuel, also
+when it runs it before each Run, and in 0.36.0 reading `model.faces` of a part with 325 faces
+for a "Tiefe bis" check used it all and failed the Run ("used all 10000000 fuel"). What needs
+the model (the stock against the part, picked zero geometry, a "Tiefe bis" pick along the tool)
+is refused by Run, the pick with the setup's tool direction. A refusal after Run names the
+field by its title (`Feld „Tiefe bis“: …`), and the dialog stays
 open with what was entered.
 
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
