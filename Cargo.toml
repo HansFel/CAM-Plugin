@@ -12,8 +12,9 @@ repository = "https://github.com/HansFel/FCam"
 [workspace.dependencies]
 fcam-geom = { path = "crates/fcam-geom" }
 fcam-core = { path = "crates/fcam-core" }
-# The portable B-rep record from the solidcore kernel (Apache-2.0), pinned by revision.
-solidcore-record = { git = "https://github.com/tangency-labs/solidcore", rev = "74300b34039846b684de213e0295bd22c32db59f" }
+# The portable B-rep record from the solidcore kernel (Apache-2.0), pinned by revision:
+# the solidcore tree that SolidCraft v0.50.0 vendors (same tree hash a4f67fa).
+solidcore-record = { git = "https://github.com/tangency-labs/solidcore", rev = "ed29016e00bd9b7805d5d5be9d16edda7ee3b5d3" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
