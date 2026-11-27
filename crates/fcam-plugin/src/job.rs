@@ -178,10 +178,19 @@ pub(crate) struct Picked {
 pub(crate) fn job_file(name: &str) -> Result<String, EntryError> {
     let name = name.trim();
     let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+'));
-    if name.is_empty() || name.chars().count() > MAX_NAME || !plain {
+    if name.is_empty() {
+        return Err(refuse("job", "ist leer; den Namen des Jobs eintragen, z. B. job"));
+    }
+    if name.chars().count() > MAX_NAME || !plain {
+        // The value as it came, so a name the user did not type (a form filled from elsewhere)
+        // shows what is wrong with it.
+        let wrong: String = name.chars().filter(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+'))).collect();
+        let what = if wrong.is_empty() { format!("ist länger als {MAX_NAME} Zeichen") } else { format!("enthält „{wrong}“") };
         return Err(refuse(
             "job",
-            format!("der Jobname muss ein einfacher Name aus höchstens {MAX_NAME} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein"),
+            format!(
+                "„{name}“ {what}; der Jobname ist ein einfacher Name aus höchstens {MAX_NAME} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+`"
+            ),
         ));
     }
     if crate::DEVICE_NAMES.contains(&name.to_ascii_lowercase().as_str()) {

@@ -163,3 +163,15 @@ fn a_refusal_names_the_field_by_its_title() {
     assert_eq!(explain("setup", &refuse("params", "x")), "x", "a field the dialog lacks");
     assert_eq!(explain("setup", &EntryError::host("model.faces", "weg")), "weg", "a failed command");
 }
+
+/// A job name FCam refuses is named with what is wrong in it, so the user finds the field.
+#[test]
+fn a_refused_job_name_shows_the_name_and_what_is_wrong() {
+    let mut host = Design::default();
+    let e = execute_with(&mut host, "setup", r#"{"job": "Platte.1/A", "new": true}"#).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.contains("„Platte.1/A“ enthält „./“"), "{}", e.reason);
+    let e = execute_with(&mut host, "setup", r#"{"job": "  ", "new": true}"#).unwrap_err();
+    assert!(e.reason.starts_with("ist leer"), "{}", e.reason);
+    assert_eq!(crate::explain("setup", &e), "Feld „Job“: ist leer; den Namen des Jobs eintragen, z. B. job");
+}
