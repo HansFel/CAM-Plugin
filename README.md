@@ -9,6 +9,17 @@ FCam is meant to run as a SolidCraft plugin (`craft:plugin`, RFC 0002/0015). It 
 project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 <https://github.com/tangency-labs/solidcraft> for SolidCraft itself.
 
+Needs SolidCraft 0.50.0 or later (`min_host_version`, `craft:plugin@0.2.0`). The **FCam** button
+in the Model tab's Plugins group opens:
+
+| Entry | What it does |
+|---|---|
+| `contour-from-face` | Pick a planar face that looks up (+Z) in the viewport; FCam cuts round it. Lines and arcs of upright cylinders are taken exactly; any other edge is refused as unsupported, not approximated. |
+| `contour` | The same cut from an outline given as numbers (`polygon` or `regions`), for scripts and agents. |
+
+Build the package with `scripts\package.ps1`; test it on the real host with
+`solidcraft-cli plugin test target\package\fcam --require-cases`.
+
 | Crate | What it is |
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
