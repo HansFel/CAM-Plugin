@@ -5,7 +5,9 @@
   "grants": {"folders": []},
   "params": {
     "faces": [{"type": "face", "body": "Teil", "index": 3}],
-    "tool": {"number": 1, "diameter": 6, "flute_length": 20},
+    "tool_number": 1,
+    "tool_diameter": 6,
+    "flute_length": 20,
     "bottom": 0,
     "stepdown": 2.5,
     "feed": 600,

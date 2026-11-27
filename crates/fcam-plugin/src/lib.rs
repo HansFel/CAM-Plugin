@@ -271,6 +271,7 @@ fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryE
         Some(other) => return Err(refuse("file", format!("the file name is text, not {other}"))),
     };
     let post_name = p.get("post").and_then(Value::as_str).unwrap_or("linuxcnc").to_owned();
+    flat_tool(&mut p)?;
     let (body, index) = picked_face(p.remove("faces"))?;
     let which = face::FaceRef::Index(index);
     let faces = host.run("model.faces", json!({"body": body}))?;
@@ -291,6 +292,26 @@ fn contour_from_face(host: &mut dyn Host, params: Value) -> Result<Value, EntryE
         out["file"] = json!({"folder": PROGRAMS, "path": path, "bytes": gcode.len()});
     }
     Ok(out)
+}
+
+/// The tool as three plain fields (`tool_number`, `tool_diameter`, `flute_length`), as the dialog
+/// sends them: SolidCraft's dialog draws no nested object, so an entry with `tool` as an object
+/// can only run from the agent or the CLI. Scripts may still send `tool` as an object, not both.
+fn flat_tool(p: &mut serde_json::Map<String, Value>) -> Result<(), EntryError> {
+    const FLAT: [(&str, &str); 3] = [("tool_number", "number"), ("tool_diameter", "diameter"), ("flute_length", "flute_length")];
+    if !FLAT.iter().any(|(key, _)| p.contains_key(*key)) {
+        return Ok(());
+    }
+    if p.contains_key("tool") {
+        return Err(refuse("tool", "give the tool as tool_number, tool_diameter and flute_length, or as `tool`, not both"));
+    }
+    let mut tool = serde_json::Map::new();
+    for (key, inner) in FLAT {
+        let value = p.remove(key).ok_or_else(|| refuse(key, format!("the tool needs `{key}` too")))?;
+        tool.insert(inner.into(), value);
+    }
+    p.insert("tool".into(), Value::Object(tool));
+    Ok(())
 }
 
 /// Most bytes of a file name the user types, and most folders in it.
@@ -487,8 +508,99 @@ mod tests {
         execute(&mut Recorded::platte(), "contour-from-face", &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
     }
 
+    /// The plate's top face cut as the dialog sends it: the tool as three plain fields.
     fn plate_cut() -> Value {
-        json!({"faces": top_pick(), "tool": {"number": 1, "diameter": 6, "flute_length": 20}, "bottom": 0, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000})
+        json!({"faces": top_pick(), "tool_number": 1, "tool_diameter": 6, "flute_length": 20, "bottom": 0, "stepdown": 2.5, "feed": 600, "spindle_rpm": 12000})
+    }
+
+    #[test]
+    fn the_tool_comes_as_plain_fields_or_as_one_object() {
+        let flat = from_face(plate_cut()).unwrap();
+        let mut p = plate_cut();
+        for key in ["tool_number", "tool_diameter", "flute_length"] {
+            p.as_object_mut().unwrap().remove(key);
+        }
+        p["tool"] = json!({"number": 1, "diameter": 6, "flute_length": 20});
+        assert_eq!(from_face(p.clone()).unwrap()["gcode"], flat["gcode"], "a script's `tool` object is the same tool");
+        p["tool_number"] = json!(2);
+        assert_eq!(from_face(p).unwrap_err().field, "tool");
+        let mut p = plate_cut();
+        p.as_object_mut().unwrap().remove("flute_length");
+        assert_eq!(from_face(p).unwrap_err().field, "flute_length");
+    }
+
+    /// SolidCraft 0.50's dialog (`ui-egui/src/plugin_menu.rs`, `form`) leaves Run off and says the
+    /// entry "must be run from the agent or the CLI" when any field is one it does not draw: a
+    /// nested object, a list that is no selection field, or a keyword it does not check. Every
+    /// field of `contour-from-face` must be one it draws.
+    #[test]
+    fn the_dialog_can_draw_every_field_of_contour_from_face() {
+        let m: Value = serde_json::from_str(include_str!("../../../plugin/plugin.json")).unwrap();
+        let entry = m["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "contour-from-face").unwrap();
+        let schema = &entry["input_schema"];
+        let annotations = [
+            "type",
+            "title",
+            "description",
+            "default",
+            "unit",
+            "x-unit",
+            "units",
+            "examples",
+            "$comment",
+            "deprecated",
+            "x-solidcraft-visible-when",
+            "x-solidcraft-enabled-when",
+            "x-solidcraft-defaults",
+            "x-solidcraft-grant",
+            "x-solidcraft-section",
+            "x-solidcraft-unit-from",
+            "x-solidcraft-help",
+        ];
+        let selection = [
+            "type",
+            "title",
+            "description",
+            "minItems",
+            "maxItems",
+            "items",
+            "$comment",
+            "deprecated",
+            "x-solidcraft-selection",
+            "x-solidcraft-visible-when",
+            "x-solidcraft-enabled-when",
+            "x-solidcraft-section",
+            "x-solidcraft-help",
+        ];
+        for (key, property) in schema["properties"].as_object().unwrap() {
+            // A `$ref` is inlined from the top-level `$defs` before the dialog reads it.
+            let property = match property.get("$ref").and_then(Value::as_str) {
+                Some(r) => &m["$defs"][r.strip_prefix("#/$defs/").unwrap()],
+                None => property,
+            };
+            let p = property.as_object().unwrap_or_else(|| panic!("{key}: no schema"));
+            let kind = p["type"].as_str().unwrap_or_else(|| panic!("{key}: no type"));
+            let choice = p.contains_key("enum") || p.contains_key("oneOf");
+            let allowed: &[&str] = match (kind, choice) {
+                ("array", _) => {
+                    assert!(p.contains_key("x-solidcraft-selection"), "{key}: a list the dialog draws only as a selection field");
+                    assert!(p.keys().all(|k| selection.contains(&k.as_str())), "{key}: {p:?}");
+                    continue;
+                }
+                ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"],
+                ("integer", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
+                ("boolean", false) => &[],
+                ("string", true) => &["enum", "oneOf", "minLength", "maxLength", "format"],
+                ("string", false) => &["minLength", "maxLength", "format"],
+                other => panic!("{key}: the dialog draws no {other:?} field"),
+            };
+            for k in p.keys() {
+                assert!(annotations.contains(&k.as_str()) || allowed.contains(&k.as_str()), "{key}: the dialog does not check `{k}`");
+            }
+        }
+        for key in schema["required"].as_array().unwrap() {
+            assert!(schema["properties"].get(key.as_str().unwrap()).is_some(), "{key} is required but no field");
+        }
     }
 
     #[test]
@@ -527,7 +639,7 @@ mod tests {
     fn an_inside_contour_of_the_face_follows_its_hole() {
         let mut p = plate_cut();
         p["side"] = json!("inside");
-        p["tool"]["diameter"] = json!(4);
+        p["tool_diameter"] = json!(4);
         assert_eq!(from_face(p).unwrap()["readback"]["within"], true);
     }
 

@@ -15,6 +15,9 @@
       },
       "required": ["number", "diameter", "flute_length"]
     },
+    "tool_number": {"type": "integer", "title": "Tool number", "minimum": 1, "default": 1, "x-solidcraft-section": "Tool"},
+    "tool_diameter": {"type": "number", "title": "Tool diameter", "unit": "mm", "exclusiveMinimum": 0, "default": 6},
+    "flute_length": {"type": "number", "title": "Flute length", "unit": "mm", "exclusiveMinimum": 0, "default": 20},
     "side": {
       "type": "string", "title": "Side", "default": "outside",
       "oneOf": [
@@ -94,7 +97,9 @@
             "side": {"$ref": "#/$defs/side"},
             "climb": {"$ref": "#/$defs/climb"},
             "stock_to_leave": {"$ref": "#/$defs/stock_to_leave"},
-            "tool": {"$ref": "#/$defs/tool"},
+            "tool_number": {"$ref": "#/$defs/tool_number"},
+            "tool_diameter": {"$ref": "#/$defs/tool_diameter"},
+            "flute_length": {"$ref": "#/$defs/flute_length"},
             "top": {"type": "number", "title": "Top", "unit": "mm", "description": "Default: the face's height (world Z)", "x-solidcraft-section": "Depths"},
             "bottom": {"$ref": "#/$defs/bottom"},
             "stepdown": {"$ref": "#/$defs/stepdown"},
@@ -109,7 +114,7 @@
             "name": {"$ref": "#/$defs/name"},
             "file": {"type": "string", "title": "Save as", "description": "File name in the FCam programs folder you chose at install, such as platte.ngc; without an extension the control's is added. A file of that name is replaced. Empty: the program is only shown"}
           },
-          "required": ["faces", "tool", "bottom", "stepdown", "feed", "spindle_rpm"]
+          "required": ["faces", "tool_number", "tool_diameter", "flute_length", "bottom", "stepdown", "feed", "spindle_rpm"]
         }
       }
     ],
