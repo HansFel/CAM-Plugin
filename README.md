@@ -198,7 +198,11 @@ program changes.
 The `machine` entry ("Maschine") keeps a personal machine list in the `cam` folder
 (`maschinen.fcam-machines.json`): travel, spindle range, fastest feed, power, post, program folder
 and ending, and the torch data of a plasma table. A setup does not use it yet; checking a program
-against its machine comes with program folders.
+against its machine comes with program folders. The program folder ("Programmordner") is a plain
+name (a folder in the `cam` folder; empty: the machine's name) or, from FCam 0.38.1, a whole path
+such as `C:\CNC\Fräse` or `\\nas\cnc`, without `..`. The plugin writes only into the `cam` folder,
+so a whole path is for FCam-Fenster: its program panel then has "Nach <Maschine> schreiben", which
+writes exactly the shown program there under its name (making the folder if needed, no setup sheet).
 
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its

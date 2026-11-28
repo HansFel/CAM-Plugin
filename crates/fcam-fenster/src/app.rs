@@ -160,13 +160,22 @@ impl eframe::App for FcamWindow {
         });
         if let Some(shown) = self.program.clone() {
             let mut click = None;
+            let targets = self.overview.as_ref().map(|o| program::targets(&o.machines.machines)).unwrap_or_default();
             egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
-                click = program::show(ui, &shown, self.busy, &mut self.program_query);
+                click = program::show(ui, &shown, self.busy, &mut self.program_query, &targets);
             });
             let (job, setup) = (shown.job.clone(), shown.setup.clone());
             match click {
                 Some(Click::Again) => self.send(Action::Show { job, setup }),
                 Some(Click::Write) => self.send(Action::Post { job, setup }),
+                Some(Click::WriteTo(i)) => {
+                    if let Some((_, folder)) = targets.get(i) {
+                        self.message = Some(match program::write_to(&shown, folder) {
+                            Ok(path) => (true, format!("Programm geschrieben: {}", path.display())),
+                            Err(e) => (false, e),
+                        });
+                    }
+                }
                 Some(Click::SaveAs) => match program::save_as(&shown) {
                     Ok(Some(path)) => self.message = Some((true, format!("Programm gespeichert: {}", path.display()))),
                     Ok(None) => {}

@@ -278,6 +278,17 @@ fn the_program_folder_is_one_plain_name() {
     let mut folder = Folder::default();
     run(&mut folder, changed(changed(mill(), "folder", json!("")), "name", json!("Ohne Ordner"))).expect("no folder");
     assert_eq!(program_folder(&only(&mut folder)).unwrap(), "Ohne Ordner");
+    // A whole path is a folder FCam-Fenster writes to, kept as given.
+    for path in [r"C:\Users\HTFel\Nextclaud\CNC\Routron", r"\\nas\cnc\Fräse", "D:/CNC/Fräse 2", "/home/cnc/nc"] {
+        let mut folder = Folder::default();
+        run(&mut folder, changed(mill(), "folder", json!(path))).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        assert_eq!(program_folder(&only(&mut folder)).unwrap(), path);
+    }
+    for bad in [r"C:\CNC\..\Windows", r"C:\CNC\a?b", r"C:\CNC\a:b", "C:\\CNC\n", r"C:\CNC "] {
+        let mut folder = Folder::default();
+        let e = run(&mut folder, changed(mill(), "folder", json!(bad))).unwrap_err();
+        assert_eq!(e.field, "folder", "{bad:?}: {e:?}");
+    }
     // The ending is letters and digits, no dot.
     let mut folder = Folder::default();
     let e = run(&mut folder, changed(mill(), "program_ending", json!("n.c"))).unwrap_err();

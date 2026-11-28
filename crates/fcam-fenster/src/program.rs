@@ -26,6 +26,8 @@ pub struct Program {
 pub enum Click {
     Again,
     Write,
+    /// Into the program folder of machine N of the targets [`show`] was given.
+    WriteTo(usize),
     SaveAs,
     Close,
 }
@@ -110,7 +112,8 @@ pub fn matching_lines<'a>(program: &'a Program, query: &str) -> Vec<(usize, &'a 
 }
 
 /// Draws the program and returns the button clicked, if any.
-pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String) -> Option<Click> {
+/// `targets`: the machines with a whole program folder, `(name, folder)`, each a button.
+pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String, targets: &[(String, PathBuf)]) -> Option<Click> {
     let mut click = None;
     ui.horizontal_wrapped(|ui| {
         ui.strong(format!("Programm „{}“ · {}", program.job, program.setup));
@@ -139,6 +142,12 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
                 click = Some(Click::Write);
             }
         });
+        for (i, (machine, folder)) in targets.iter().enumerate() {
+            let hover = format!("genau diesen Text als {} (Maschine „{machine}“, ohne Einrichteblatt)", folder.join(&program.name).display());
+            if ui.small_button(format!("Nach {machine} schreiben")).on_hover_text(hover).clicked() {
+                click = Some(Click::WriteTo(i));
+            }
+        }
         if ui.small_button("Speichern unter …").on_hover_text("genau diesen Text in eine Datei deiner Wahl").clicked() {
             click = Some(Click::SaveAs);
         }
@@ -173,6 +182,27 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
         }
     });
     click
+}
+
+/// The machines whose program folder is a whole path, `(name, folder)`, from the overview's
+/// machine list (each machine's form keeps its `folder`).
+pub fn targets(machines: &[crate::model::MachineRow]) -> Vec<(String, PathBuf)> {
+    machines
+        .iter()
+        .filter_map(|m| {
+            let folder = m.form.as_ref()?.get("folder")?.as_str()?;
+            let path = PathBuf::from(folder);
+            path.is_absolute().then(|| (m.name.clone(), path))
+        })
+        .collect()
+}
+
+/// Writes `program`'s text as its name into `folder`, making the folder when it is not there.
+pub fn write_to(program: &Program, folder: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(folder).map_err(|e| format!("Ordner {} nicht angelegt: {e}", folder.display()))?;
+    let path = folder.join(&program.name);
+    std::fs::write(&path, program.text()).map_err(|e| format!("nicht gespeichert ({}): {e}", path.display()))?;
+    Ok(path)
 }
 
 /// Asks where to save `program` and writes its text there; `Ok(None)` when the dialog was

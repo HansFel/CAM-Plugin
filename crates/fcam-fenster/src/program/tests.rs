@@ -1,6 +1,7 @@
 //! The program panel's data, from replies as FCam gives them.
 
-use super::{Program, duration, matching_lines, mm};
+use super::{Program, duration, matching_lines, mm, targets, write_to};
+use crate::model::MachineRow;
 use serde_json::json;
 
 #[test]
@@ -46,4 +47,34 @@ fn the_program_search_is_case_insensitive_and_keeps_original_line_numbers() {
     assert_eq!(matching_lines(&p, "T2"), vec![(3, "T2 M6")]);
     assert_eq!(matching_lines(&p, "").len(), 6);
     assert!(matching_lines(&p, "G99").is_empty());
+}
+
+#[test]
+fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
+    let dir = std::env::temp_dir().join(format!("fcam-fenster-ziel-{}", std::process::id()));
+    let row = |name: &str, folder: Option<&str>| MachineRow {
+        name: name.into(),
+        line: String::new(),
+        form: Some(folder.map_or_else(|| json!({"name": name}), |f| json!({"name": name, "folder": f}))),
+    };
+    let rows = [row("Routron", Some(dir.to_str().unwrap())), row("Alt", Some("nc")), row("Ohne", None)];
+    let found = targets(&rows);
+    assert_eq!(found, vec![("Routron".to_owned(), dir.clone())], "only the whole path");
+    let program = Program {
+        job: "Platte".into(),
+        setup: "Oben".into(),
+        name: "Platte.ngc".into(),
+        written: None,
+        lines: vec!["G21".into(), "M30".into()],
+        check: None,
+        seconds: None,
+    };
+    let path = write_to(&program, &dir.join("neu")).expect("written, the folder made");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "G21
+M30
+"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

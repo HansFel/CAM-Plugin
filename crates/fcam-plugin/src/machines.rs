@@ -28,6 +28,8 @@ const VERSION: u32 = 1;
 const MAX_BYTES: usize = 1024 * 1024;
 /// Longest program folder name.
 const MAX_FOLDER: usize = 64;
+/// The longest whole program folder path.
+const MAX_PATH: usize = 240;
 /// Longest program ending.
 const MAX_ENDING: usize = 16;
 /// Largest travel, speed or feed (mm, 1/min, mm/min); `Machine::validate`'s own limit.
@@ -233,6 +235,7 @@ pub(crate) fn form(entry: &MachineEntry) -> Value {
 /// The checked folder a machine's programs are written to: its own, else its name.
 pub(crate) fn program_folder(entry: &MachineEntry) -> Result<String, EntryError> {
     match &entry.folder {
+        Some(folder) if is_full_path(folder) => checked_path(folder),
         Some(folder) => checked_folder(folder, "folder", "der Programmordner"),
         None => checked_folder(&entry.machine.name, "name", "der Name der Maschine (der Programmordner)"),
     }
@@ -378,6 +381,7 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
     check_torch(&machine)?;
     machine.validate().map_err(|e| refuse("name", format!("die Maschine ist so nicht gültig: {e}")))?;
     let folder = match input.folder.as_deref() {
+        Some(folder) if is_full_path(folder.trim()) => Some(checked_path(folder)?),
         Some(folder) if !folder.trim().is_empty() => Some(checked_folder(folder, "folder", "der Programmordner")?),
         _ => None,
     };
@@ -564,7 +568,7 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
         return Err(refuse(
             field,
             format!(
-                "{what} muss ein einfacher Name aus höchstens {MAX_FOLDER} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein, ohne Ordner und ohne `..`"
+                "{what} muss ein einfacher Name aus höchstens {MAX_FOLDER} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein (ein Ordner im cam-Ordner), ohne `..`, oder ein ganzer Pfad wie `C:\\CNC\\Fräse`"
             ),
         ));
     }
@@ -572,6 +576,33 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
         return Err(refuse(field, format!("`{name}` ist unter Windows ein Gerätename; wähle einen anderen {what}")));
     }
     Ok(name.to_owned())
+}
+
+/// Whether a program folder is a whole path (`C:\CNC\Fräse`, `\\nas\cnc`, `/home/cnc`) rather
+/// than a folder in the `cam` folder.
+pub(crate) fn is_full_path(value: &str) -> bool {
+    let b = value.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    drive || value.starts_with(r"\\") || value.starts_with('/')
+}
+
+/// A whole program folder path: FCam-Fenster writes programs there itself; the plugin writes only
+/// into the `cam` folder. At most [`MAX_PATH`] characters, no surrounding spaces, no control
+/// characters, none of `<>"|?*`, no colon but a drive's, and no `..`.
+fn checked_path(value: &str) -> Result<String, EntryError> {
+    let path = value.trim();
+    let bad = |c: char| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*');
+    let colon = path.char_indices().any(|(i, c)| c == ':' && i != 1);
+    let up = path.split(['\\', '/']).any(|part| part.trim() == "..");
+    if path != value || path.chars().count() > MAX_PATH || path.chars().any(bad) || colon || up {
+        return Err(refuse(
+            "folder",
+            format!(
+                "ein ganzer Programmordner ist ein Pfad wie `C:\\CNC\\Fräse` aus höchstens {MAX_PATH} Zeichen, ohne `..`, ohne Leerzeichen am Rand und ohne `<>\"|?*`"
+            ),
+        ));
+    }
+    Ok(path.to_owned())
 }
 
 /// A program ending: letters and digits, no dot.
