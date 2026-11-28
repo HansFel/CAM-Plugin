@@ -365,6 +365,32 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
     Ok(overview)
 }
 
+/// The body names `document.inspect` lists (as names or as rows with a `name`).
+pub fn body_names(reply: &Value) -> Vec<String> {
+    reply
+        .get("bodies")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|b| b.as_str().or_else(|| b.get("name").and_then(Value::as_str)).map(str::to_owned))
+        .collect()
+}
+
+/// The part to show when nothing is selected: the first body of `names` that an operation of the
+/// shown job names (`body`), else the first of `names`; none when the design has no body.
+pub fn workpiece(overview: &Overview, names: &[String]) -> Option<String> {
+    let job = overview.paths.as_ref().map(|p| p.job.as_str());
+    let named = overview
+        .jobs
+        .iter()
+        .filter(|j| Some(j.name.as_str()) == job)
+        .flat_map(|j| &j.setups)
+        .flat_map(|s| &s.operations)
+        .filter_map(|o| o.form.get("body").and_then(Value::as_str))
+        .find(|b| names.iter().any(|n| n == b));
+    named.map(str::to_owned).or_else(|| names.first().cloned())
+}
+
 /// A new-job form with a name no job in this design uses, so `new` cannot replace one by default.
 pub fn new_job_form(overview: &Overview) -> Value {
     let mut name = "job".to_owned();

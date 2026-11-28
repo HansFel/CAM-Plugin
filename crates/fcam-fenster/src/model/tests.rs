@@ -256,3 +256,17 @@ fn the_designs_sketches_are_read_and_an_older_fcam_lists_none() {
     let o = parse(&v).unwrap();
     assert_eq!(o.sketches, [SketchRow { name: "Kontur".into(), curves: 6, profiles: 1 }]);
 }
+
+#[test]
+fn without_a_selection_the_jobs_own_body_is_the_workpiece() {
+    let names = body_names(&json!({"bodies": ["Spannmittel", "Platte"]}));
+    assert_eq!(names, ["Spannmittel", "Platte"]);
+    assert_eq!(body_names(&json!({"bodies": [{"name": "Body1"}]})), ["Body1"]);
+    let mut o = parse(&sample()).unwrap();
+    // No toolpaths shown: the design's first body.
+    assert_eq!(workpiece(&o, &names).as_deref(), Some("Spannmittel"));
+    o.paths = Some(Paths { job: "Platte".into(), ..Paths::default() });
+    o.jobs[0].setups[0].operations[0].form = json!({"body": "Platte", "replace": 1});
+    assert_eq!(workpiece(&o, &names).as_deref(), Some("Platte"), "the body the job's operation cuts");
+    assert_eq!(workpiece(&o, &[]), None);
+}

@@ -88,7 +88,8 @@ impl Default for ViewState {
             show_model: true,
             simulate: false,
             hidden: BTreeSet::new(),
-            three_d: false,
+            // The 3D view first: the part in its stock reads at a glance (FCam-Fenster 0.38).
+            three_d: true,
             orbit: Orbit::ISO,
             zoom: 1.0,
             pan: Vec2::ZERO,
@@ -258,7 +259,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         ui.checkbox(&mut state.rapids, "Eilgänge");
         ui.add_enabled(state.projection == Projection::Top && !state.three_d, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
             .on_hover_text("jeder Schnitt so breit wie sein Fräser: ungefähr, was die Bearbeitung wegnimmt");
-        ui.checkbox(&mut state.show_model, "Modell").on_hover_text("den in SolidCraft ausgewählten Körper hinter den Bahnen zeigen");
+        ui.checkbox(&mut state.show_model, "Modell")
+            .on_hover_text("das Werkstück hinter den Bahnen: der in SolidCraft ausgewählte Körper, sonst der Körper des Jobs");
         if ui
             .checkbox(&mut state.simulate, "Simulation")
             .on_hover_text(

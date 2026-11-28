@@ -258,6 +258,8 @@ pub fn overview_params(paths: Option<&PathsFor>, simulate: bool) -> Value {
 #[derive(Default)]
 struct MeshCache {
     last: Option<(Option<Value>, String, model::BodyMesh)>,
+    /// The design's body names at a revision, for the part shown when nothing is selected.
+    bodies: Option<(Option<Value>, Vec<String>)>,
 }
 
 impl MeshCache {
@@ -273,6 +275,19 @@ impl MeshCache {
         let mesh = model::BodyMesh::from_reply(&reply)?;
         self.last = Some((design.cloned(), body.to_owned(), mesh.clone()));
         Ok(mesh)
+    }
+
+    /// The design's body names, read again only when the design changed.
+    fn bodies(&mut self, f: &mut Fcam, design: Option<&Value>) -> Result<Vec<String>, String> {
+        if let Some((d, names)) = &self.bodies
+            && d.as_ref() == design
+        {
+            return Ok(names.clone());
+        }
+        let reply = f.conn.call("command", json!({"command": "document.inspect", "params": {"bodies": "names", "timeline": false}}))?;
+        let names = model::body_names(&reply);
+        self.bodies = Some((design.cloned(), names.clone()));
+        Ok(names)
     }
 }
 
@@ -298,7 +313,22 @@ fn load_model(f: &mut Fcam, meshes: &mut MeshCache, overview: &mut Overview) {
         paths.model_error = Some("Baugruppen werden in der Modellvorschau noch nicht unterstützt; wähle ein Einzelteil".to_owned());
         return;
     }
-    let Some(body) = model::selected_body(&selection) else { return };
+    // Nothing selected: the part the job's operations name, else the design's first body, so the
+    // workpiece shows without a click in SolidCraft.
+    let body = match model::selected_body(&selection) {
+        Some(body) => body,
+        None => match meshes.bodies(f, overview.design.as_ref()) {
+            Ok(names) => match model::workpiece(overview, &names) {
+                Some(body) => body,
+                None => return,
+            },
+            Err(e) => {
+                paths.model_error = Some(e);
+                return;
+            }
+        },
+    };
+    let Some(paths) = overview.paths.as_mut() else { return };
     match meshes.get(f, overview.design.as_ref(), &body) {
         Ok(mesh) => paths.model = Some(mesh.to_work(frame)),
         Err(e) => paths.model_error = Some(e),
