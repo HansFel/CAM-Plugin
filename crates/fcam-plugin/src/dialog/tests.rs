@@ -86,6 +86,24 @@ fn the_tool_hint_names_a_corner_radius() {
 }
 
 #[test]
+fn the_tool_hint_names_the_other_tools_that_suit_and_warns_of_one_that_does_not() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 1, "diameter": 6}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 2, "kind": "drill", "diameter": 5}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 1.5}"#).unwrap();
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 1}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T1 flat_endmill Ø6 · Schneide 20 · passend im Job auch: T3 bull_nose Ø10");
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 2}));
+    assert_eq!(
+        reply["tool_number"]["hint"],
+        "⚠ T2 ist ein drill; hier passt flat_endmill oder bull_nose; passend im Job: T1 flat_endmill Ø6, T3 bull_nose Ø10"
+    );
+    let reply = hook(&mut host, "hole-pattern", json!({"job": "Platte", "tool_number": 2}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T2 drill Ø5 · Schneide 20");
+}
+
+#[test]
 fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     let mut host = Design::default();
     execute_with(&mut host, "setup", r#"{"job":"Platte","new":true,"post":"fanuc","work_offset":2}"#).unwrap();

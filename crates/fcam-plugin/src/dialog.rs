@@ -146,7 +146,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
         "setup" => setup_fields(host, &values).unwrap_or_default(),
         // The app runs the hook before a script's call too, and a failed hook fails that call:
         // a design FCam can't read gives no hint instead.
-        e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, &values).unwrap_or_default(),
+        e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, e, &values).unwrap_or_default(),
         _ => Map::new(),
     };
     serde_json::to_string(&Value::Object(reply)).map_err(|e| refuse("values", e.to_string()))
@@ -228,9 +228,10 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     Ok(reply)
 }
 
-/// What the chosen tool number is in the job, as a hint; a job the design lacks, as a hint on
-/// `job`.
-fn operation_fields(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
+/// What the chosen tool number is in the job and which other tools of the job suit `entry`, as a
+/// hint (the app's dialog cannot list them by name: a hook's choices are a subset of the
+/// manifest's fixed ones); a tool of the wrong kind, and a job the design lacks, as a warning.
+fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let Some(name) = name else { return Ok(reply) };
@@ -243,9 +244,30 @@ fn operation_fields(host: &mut dyn Host, values: &Map<String, Value>) -> Result<
     let Some(number) = values.get("tool_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
         return Ok(reply);
     };
+    let kinds = job::tool_kinds(entry, values);
+    let others: Vec<String> = found
+        .tools
+        .iter()
+        .filter(|t| t.number != number && kinds.contains(&t.kind))
+        .map(|t| format!("T{} {} Ø{}", t.number, job::kind_name(t.kind), job::mm(t.diameter)))
+        .collect();
+    let also = if others.is_empty() { String::new() } else { format!(" · passend im Job auch: {}", others.join(", ")) };
     match found.tools.iter().find(|t| t.number == number) {
+        Some(tool) if kinds.contains(&tool.kind) => {
+            reply.insert("tool_number".into(), json!({"hint": hint(format!("im Job: {}{also}", job::tool_line(tool)))}));
+        }
         Some(tool) => {
-            reply.insert("tool_number".into(), json!({"hint": hint(format!("im Job: {}", job::tool_line(tool)))}));
+            let wanted: Vec<String> = kinds.iter().map(|k| job::kind_name(*k)).collect();
+            let choose = if others.is_empty() {
+                "; der Job hat keins: mit „Werkzeug“ anlegen".to_owned()
+            } else {
+                format!("; passend im Job: {}", others.join(", "))
+            };
+            warn(
+                &mut reply,
+                "tool_number",
+                &format!("T{number} ist ein {}; hier passt {}{choose}", job::kind_name(tool.kind), wanted.join(" oder ")),
+            );
         }
         None => warn(
             &mut reply,

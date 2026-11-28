@@ -133,7 +133,14 @@ fn choose(
 }
 
 /// Whether operation `entry` with `fields` plans in setup `s` of `job` with the job's tools.
-fn plans(host: &mut dyn Host, job: &JobFile, s: usize, zero: [f64; 3], entry: &str, fields: &Map<String, Value>) -> Result<(), EntryError> {
+pub(crate) fn plans(
+    host: &mut dyn Host,
+    job: &JobFile,
+    s: usize,
+    zero: [f64; 3],
+    entry: &str,
+    fields: &Map<String, Value>,
+) -> Result<(), EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut filled = fields.clone();
     job::fill(host, job, setup, zero, entry, &entry_keys(entry), &mut filled)?;

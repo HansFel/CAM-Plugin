@@ -24,6 +24,17 @@ pub struct Overview {
     /// The toolpaths of the setup the window asked for (FCam 0.28 on).
     #[serde(default)]
     pub paths: Option<Paths>,
+    /// For each operation entry, the tool kinds a new operation of it cuts with (FCam 0.38 on).
+    #[serde(default)]
+    pub new_operations: std::collections::BTreeMap<String, Vec<NewTool>>,
+}
+
+/// A tool kind a new operation cuts with, and the fields its form opens with for that kind.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct NewTool {
+    pub kind: String,
+    #[serde(default)]
+    pub set: serde_json::Map<String, Value>,
 }
 
 /// Exact model-to-setup transform: work = axes · (model point − zero).
@@ -269,6 +280,9 @@ pub struct Operation {
     pub name: String,
     pub entry: String,
     pub tool: u64,
+    /// The tool kinds it cuts with (FCam 0.38 on; empty from an older FCam).
+    #[serde(default)]
+    pub kinds: Vec<String>,
     #[serde(default)]
     pub skip: bool,
     #[serde(default)]
@@ -374,6 +388,28 @@ pub fn new_operation_form(job: &Job) -> Value {
     json!({"job": job.name, "add": true})
 }
 
+/// A new operation's form with the job's tool `number` chosen, and the fields that tool's kind
+/// needs (`model-bore`: the bore kind).
+pub fn new_operation_form_with(job: &Job, number: u32, set: &serde_json::Map<String, Value>) -> Value {
+    let mut form = new_operation_form(job);
+    for (k, v) in set {
+        form[k] = v.clone();
+    }
+    form["tool_number"] = json!(number);
+    form
+}
+
+/// Whether a tool of `kind` suits an operation that cuts with `kinds`; an older FCam names no
+/// kinds, and then every tool is offered.
+pub fn suits(kinds: &[String], kind: &str) -> bool {
+    kinds.is_empty() || kinds.iter().any(|k| k == kind)
+}
+
+/// The tool kinds a new operation of `entry` cuts with, each with the fields its form opens with.
+pub fn new_tools<'a>(overview: &'a Overview, entry: &str) -> &'a [NewTool] {
+    overview.new_operations.get(entry).map(Vec::as_slice).unwrap_or_default()
+}
+
 /// What a click asks FCam to do.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -417,6 +453,17 @@ pub enum Action {
         job: String,
         setup: String,
     },
+    /// Operation `number` cuts with the job's tool `tool` from now on.
+    SetTool {
+        job: String,
+        setup: String,
+        number: usize,
+        tool: u32,
+    },
+    /// Delete the whole job from the design.
+    DeleteJob {
+        job: String,
+    },
     /// Write the setup's program into the `cam` folder.
     Post {
         job: String,
@@ -441,6 +488,10 @@ impl Action {
             Action::Move { job, setup, number, to } => ("job", json!({"job": job, "setup": setup, "kind": "move", "number": number, "to": to})),
             Action::Remove { job, setup, number } => ("job", json!({"job": job, "setup": setup, "kind": "remove", "number": number})),
             Action::Current { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "current"})),
+            Action::SetTool { job, setup, number, tool } => {
+                ("job", json!({"job": job, "setup": setup, "kind": "tool", "number": number, "tool": tool}))
+            }
+            Action::DeleteJob { job } => ("job", json!({"job": job, "kind": "delete"})),
             Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
             Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
             Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
@@ -482,6 +533,8 @@ impl Action {
             Action::TakeTool { job, number } => format!("T{number} in den Job „{job}“ übernommen"),
             Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
+            Action::SetTool { number, tool, .. } => format!("Bearbeitung {number} fräst jetzt mit T{tool}"),
+            Action::DeleteJob { job } => format!("Job „{job}“ gelöscht (Rückgängig in SolidCraft holt ihn zurück)"),
             Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
                 Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
                 None => "Programm erzeugt, nicht gespeichert".to_owned(),

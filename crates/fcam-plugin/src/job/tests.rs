@@ -441,6 +441,66 @@ fn the_list_can_be_reordered_renamed_and_shortened() {
 }
 
 #[test]
+fn a_job_can_be_deleted_and_the_others_stay() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Deckel", "new": true})).unwrap();
+    let deleted = run(&mut folder, "job", json!({"job": "Platte", "kind": "delete"})).unwrap();
+    assert_eq!(deleted, json!({"deleted": "Platte", "jobs": ["Deckel"]}));
+    assert!(folder.storage.job("Platte").is_null(), "{}", folder.storage.document);
+    assert!(folder.storage.job("Deckel").is_object());
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "delete"})).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.starts_with("diese Konstruktion hat keinen Job `Platte`"), "{}", e.reason);
+}
+
+#[test]
+fn an_operation_takes_another_tool_of_the_job_that_suits_it() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(
+        &mut folder,
+        "tool",
+        json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 10, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}),
+    )
+    .unwrap();
+    let listed = run(&mut folder, "job", json!({"job": "Platte", "kind": "tool", "number": 1, "tool": 3})).unwrap();
+    assert_eq!(listed["operations"][0]["tool"], 3);
+    // A Ø10 cutter runs 2 mm further out than the Ø6 one: X-5 on the outside contour.
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert!(posted["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("X-5")), "{posted}");
+
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "tool", "number": 1, "tool": 2})).unwrap_err();
+    assert_eq!(e.field, "tool");
+    assert!(e.reason.starts_with("T2 ist ein drill"), "{}", e.reason);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "tool", "number": 1, "tool": 9})).unwrap_err();
+    assert!(e.reason.contains("hat kein T9; er hat T1, T2, T3"), "{}", e.reason);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "tool", "number": 1})).unwrap_err();
+    assert_eq!(e.field, "tool");
+    assert_eq!(folder.job("Platte")["setups"][0]["operations"][0]["params"]["tool_number"], 3, "a refusal changes nothing");
+}
+
+#[test]
+fn the_overview_says_which_tool_kinds_suit_each_operation() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let data = &shown["data"];
+    assert_eq!(data["jobs"][0]["setups"][0]["operations"][0]["kinds"], json!(["flat_endmill", "bull_nose"]));
+    assert_eq!(
+        data["new_operations"]["model-holes"],
+        json!([{"kind": "drill", "set": {}}, {"kind": "centre_drill", "set": {}}, {"kind": "reamer", "set": {}}])
+    );
+    let bore: Vec<(&str, &str)> = data["new_operations"]["model-bore"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["kind"].as_str().unwrap(), r["set"]["kind"].as_str().unwrap()))
+        .collect();
+    assert_eq!(bore, [("flat_endmill", "helix"), ("thread_mill", "thread"), ("tap", "tap")]);
+}
+
+#[test]
 fn a_tool_an_operation_uses_cannot_be_removed() {
     let mut folder = platte();
     run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();

@@ -130,6 +130,32 @@ fn each_action_is_the_job_entrys_fields() {
 }
 
 #[test]
+fn a_tool_is_chosen_and_a_job_deleted_through_the_job_entry() {
+    let set = Action::SetTool { job: "Platte".into(), setup: "Aufspannung 1".into(), number: 2, tool: 4 };
+    assert_eq!(set.call(), Some(("job", json!({"job": "Platte", "setup": "Aufspannung 1", "kind": "tool", "number": 2, "tool": 4}))));
+    let delete = Action::DeleteJob { job: "Platte".into() };
+    assert_eq!(delete.call(), Some(("job", json!({"job": "Platte", "kind": "delete"}))));
+    assert!(set.edits() && delete.edits(), "both change the design");
+}
+
+#[test]
+fn the_job_tools_that_suit_an_operation_come_from_fcams_kinds() {
+    let mut v = sample();
+    v["data"]["jobs"][0]["setups"][0]["operations"][0]["kinds"] = json!(["flat_endmill", "bull_nose"]);
+    v["data"]["new_operations"] =
+        json!({"model-bore": [{"kind": "flat_endmill", "set": {"kind": "helix"}}, {"kind": "tap", "set": {"kind": "tap"}}]});
+    let o = parse(&v).unwrap();
+    let op = &o.jobs[0].setups[0].operations[0];
+    assert!(suits(&op.kinds, "bull_nose") && !suits(&op.kinds, "drill"));
+    // An older FCam names no kinds: every tool is offered, and the menu opens the form directly.
+    assert!(suits(&[], "drill"));
+    assert!(new_tools(&o, "sketch").is_empty());
+    let tap = &new_tools(&o, "model-bore")[1];
+    let form = new_operation_form_with(&o.jobs[0], 7, &tap.set);
+    assert_eq!(form, json!({"job": "Platte", "add": true, "kind": "tap", "tool_number": 7}));
+}
+
+#[test]
 fn tools_and_machines_are_the_tool_and_machine_entrys_fields() {
     let in_job = Action::RemoveTool { job: Some("Platte".into()), number: 3 };
     assert_eq!(in_job.call(), Some(("tool", json!({"job": "Platte", "number": 3, "remove": true}))));

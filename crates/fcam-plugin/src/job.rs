@@ -1125,6 +1125,8 @@ pub(crate) struct JobInput {
     to: Option<usize>,
     /// `rename`: its new name.
     name: Option<String>,
+    /// `tool`: the job's tool the operation cuts with from now on.
+    tool: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1143,9 +1145,17 @@ pub(crate) enum JobKind {
     /// Opens operation `number`'s form filled with its fields and picks (the app only), so it is
     /// changed in place; its setup becomes the current one.
     Edit,
+    /// Operation `number` cuts with the job's tool `tool` from now on, when that tool is of a
+    /// kind the operation cuts with and the operation plans with it.
+    Tool,
+    /// Deletes the whole job from the design (one undo step, as every change).
+    Delete,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
+    if input.kind == JobKind::Delete {
+        return delete(host, &input.job);
+    }
     let mut job = load(host, &input.job)?;
     let s = job.setup_index(input.setup.as_deref())?;
     let count = job.setups[s].operations.len();
@@ -1202,9 +1212,64 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
                 op.name = name;
             }
         }
+        JobKind::Tool => {
+            let i = index(input.number, "number")?;
+            let params = with_tool(host, &job, s, i, input.tool)?;
+            job.setups[s].operations[i].params = params;
+        }
+        JobKind::Delete => unreachable!("handled before the job is read"),
     }
     save(host, &job)?;
     Ok(summary(&job))
+}
+
+/// Operation `i` of setup `s`'s fields with tool `tool` of the job: refused when the job lacks
+/// that tool, when it is not of a kind the operation cuts with, or when the operation does not
+/// plan with it (a drill of another size than the holes, say).
+fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Option<u32>) -> Result<Map<String, Value>, EntryError> {
+    let number = tool.ok_or_else(|| refuse("tool", "welches Werkzeug? Gib seine Nummer an"))?;
+    let op = &job.setups[s].operations[i];
+    let found = job.tools.iter().find(|t| t.number == number).ok_or_else(|| {
+        let have: Vec<String> = job.tools.iter().map(|t| format!("T{}", t.number)).collect();
+        refuse(
+            "tool",
+            format!(
+                "der Job `{}` hat kein T{number}; er hat {}",
+                job.name,
+                if have.is_empty() { "keine Werkzeuge".to_owned() } else { have.join(", ") }
+            ),
+        )
+    })?;
+    let kinds = tool_kinds(&op.entry, &op.params);
+    if !kinds.contains(&found.kind) {
+        let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
+        return Err(refuse("tool", format!("T{number} ist ein {}; „{}“ braucht {}", kind_name(found.kind), op.name, wanted.join(" oder "))));
+    }
+    let mut params = op.params.clone();
+    params.insert("tool_number".into(), json!(number));
+    let zero = setup_zero(host, job, s)?;
+    crate::toolpick::plans(host, job, s, zero, &op.entry, &params)
+        .map_err(|e| refuse("tool", format!("„{}“ plant mit T{number} nicht: {}", op.name, e.reason)))?;
+    Ok(params)
+}
+
+/// `job` with `kind: delete`: the job `name` leaves the design, with all its setups, operations
+/// and tools. The design's other jobs, the tool library and the machines stay. A job FCam up to
+/// 0.13 kept as a file in the `cam` folder is not in the design; that file is deleted by hand.
+fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
+    let path = job_file(name)?;
+    let name = name.trim();
+    let document = read_document(host)?;
+    let jobs = document.get(JOBS).and_then(Value::as_object);
+    if !jobs.is_some_and(|jobs| jobs.contains_key(name)) {
+        return Err(refuse(
+            "job",
+            format!("diese Konstruktion hat keinen Job `{name}`; ein Job aus FCam bis 0.13 liegt als `cam/{path}` im Ordner und wird dort gelöscht"),
+        ));
+    }
+    host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: null}}}))?;
+    let rest: Vec<&String> = jobs.into_iter().flat_map(|jobs| jobs.keys()).filter(|k| k.as_str() != name).collect();
+    Ok(json!({"deleted": name, "jobs": rest}))
 }
 
 /// What operation `number`'s form opens with: its fields, its picks in place of the fields filled
@@ -1631,7 +1696,8 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
     if !input.data {
         return Ok(json!({"Übersicht": lines}));
     }
-    let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines});
+    let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines,
+        "new_operations": new_operation_tools()});
     if let Some(request) = &input.paths {
         data["paths"] = crate::preview::paths_data(host, request);
     }
@@ -1640,6 +1706,27 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
 
 /// The name of the overview's data, for the FCam window, which checks it before reading on.
 pub(crate) const OVERVIEW_DATA: &str = "fcam-overview";
+
+/// The bore kinds of `model-bore` (its `kind` field), each cut with its own tool kind.
+const BORE_KINDS: &[&str] = &["helix", "thread", "tap"];
+
+/// For each operation entry, the tool kinds a new operation of it cuts with, each with the
+/// fields its form opens with for a tool of that kind (`model-bore`: the bore kind), so the FCam
+/// window offers the job's tools that suit and greys the others.
+fn new_operation_tools() -> Value {
+    let mut out = Map::new();
+    for entry in crate::OPERATION_ENTRIES {
+        let variants: Vec<Map<String, Value>> = if *entry == "model-bore" {
+            BORE_KINDS.iter().map(|k| Map::from_iter([("kind".to_owned(), json!(k))])).collect()
+        } else {
+            vec![Map::new()]
+        };
+        let rows: Vec<Value> =
+            variants.iter().flat_map(|set| tool_kinds(entry, set).iter().map(move |k| json!({"kind": kind_name(*k), "set": set}))).collect();
+        out.insert((*entry).to_owned(), Value::Array(rows));
+    }
+    Value::Object(out)
+}
 
 /// One tool as the overview's data: its number and kind, the line the tree shows, and the fields
 /// the `tool` form opens with to change it (of job `job`, or of the library).
@@ -1718,6 +1805,7 @@ fn job_data_of(job: &JobFile) -> Value {
                         "name": op.name,
                         "entry": op.entry,
                         "tool": op_tool(op),
+                        "kinds": tool_kinds(&op.entry, &op.params).iter().map(|k| kind_name(*k)).collect::<Vec<_>>(),
                         "skip": op.skip,
                         "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
                         "form": form_params(&job.name, &setup.name, n + 1, op),

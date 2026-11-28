@@ -69,6 +69,20 @@ the edge's name (from `model.faces`, read once) runs along the tool axis and mat
 and centre of the circle through the edge's start, mid and end points. Otherwise it stays
 refused.
 
+FCam 0.38: `job` with `kind: delete` deletes a whole job from the design. This is one undo step,
+and the other jobs, the library and the machines stay. `kind: tool` with `number` and `tool` makes an operation cut
+with another of the job's tools. It is refused when that tool is of a kind the operation does
+not cut with, or when the operation does not plan with it (a drill of another size than the
+holes). The overview's data names, for each operation, the tool kinds it cuts with, and, for
+each operation entry, the kinds a new one cuts with (`model-bore`: per bore kind). FCam-Fenster
+uses these to show each operation's tool as a list of the job's tools, under its full
+description, with the ones that do not suit greyed out. The same holds in "+ Neue Bearbeitung",
+where the tool is chosen before the form opens, and a job has "Job löschen". SolidCraft's own
+dialog cannot list tools by name: a dialog hook's choices are only a subset of the manifest's
+fixed ones, and it hides the others instead of greying them out. There, the hint under
+"Werkzeugnummer" names the other tools of the job that suit, and warns about a tool of the
+wrong kind.
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the
