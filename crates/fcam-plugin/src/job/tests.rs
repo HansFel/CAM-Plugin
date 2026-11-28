@@ -498,6 +498,8 @@ fn the_overview_says_which_tool_kinds_suit_each_operation() {
         .map(|r| (r["kind"].as_str().unwrap(), r["set"]["kind"].as_str().unwrap()))
         .collect();
     assert_eq!(bore, [("flat_endmill", "helix"), ("thread_mill", "thread"), ("tap", "tap")]);
+    // A host without `document.inspect` lists no sketches, and the overview still reads.
+    assert_eq!(data["sketches"], json!([]));
 }
 
 #[test]

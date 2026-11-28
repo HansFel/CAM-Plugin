@@ -247,3 +247,12 @@ fn a_simulated_stock_naming_a_missing_point_is_dropped_and_said() {
     let empty = parse(&simulated(json!({"positions": [], "triangles": []}))).unwrap();
     assert!(empty.paths.unwrap().simulation.unwrap().mesh.is_none());
 }
+
+#[test]
+fn the_designs_sketches_are_read_and_an_older_fcam_lists_none() {
+    assert!(parse(&sample()).unwrap().sketches.is_empty());
+    let mut v = sample();
+    v["data"]["sketches"] = json!([{"name": "Kontur", "curves": 6, "profiles": 1}]);
+    let o = parse(&v).unwrap();
+    assert_eq!(o.sketches, [SketchRow { name: "Kontur".into(), curves: 6, profiles: 1 }]);
+}

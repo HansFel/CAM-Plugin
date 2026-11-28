@@ -1697,7 +1697,7 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
         return Ok(json!({"Übersicht": lines}));
     }
     let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines,
-        "new_operations": new_operation_tools()});
+        "new_operations": new_operation_tools(), "sketches": sketch_rows(host)});
     if let Some(request) = &input.paths {
         data["paths"] = crate::preview::paths_data(host, request);
     }
@@ -1706,6 +1706,25 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
 
 /// The name of the overview's data, for the FCam window, which checks it before reading on.
 pub(crate) const OVERVIEW_DATA: &str = "fcam-overview";
+
+/// The design's sketches, each with its name and how many curves and closed profiles it has, for
+/// the FCam window to offer as the sketch of a new operation. A design FCam cannot read them from
+/// gives none, not an error.
+fn sketch_rows(host: &mut dyn Host) -> Value {
+    let Ok(reply) = host.run("document.inspect", json!({"bodies": "names", "timeline": false})) else { return json!([]) };
+    let rows: Vec<Value> = reply
+        .get("sketches")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let name = s.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?;
+            let count = |key: &str| s.get(key).and_then(Value::as_u64).unwrap_or(0);
+            Some(json!({"name": name, "curves": count("curves"), "profiles": count("profiles")}))
+        })
+        .collect();
+    Value::Array(rows)
+}
 
 /// The bore kinds of `model-bore` (its `kind` field), each cut with its own tool kind.
 const BORE_KINDS: &[&str] = &["helix", "thread", "tap"];

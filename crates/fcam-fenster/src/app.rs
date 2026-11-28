@@ -487,6 +487,35 @@ impl FcamWindow {
                     for t in &job.tools {
                         let fit = kinds.iter().find(|k| k.kind == t.kind);
                         any |= fit.is_some();
+                        // "Aus Skizze" also takes its sketch from a list of the design's sketches.
+                        if let Some(fit) = fit
+                            && *entry == "sketch"
+                            && !overview.sketches.is_empty()
+                        {
+                            ui.menu_button(RichText::new(&t.line).color(palette::TOOLS), |ui| {
+                                let form = new_operation_form_with(job, t.number, &fit.set);
+                                if ui
+                                    .button("Kurven oder Profile im Formular auswählen …")
+                                    .on_hover_text("offene Konturen: eine Kurve genügt, „Kontur vervollständigen“ nimmt die anschließenden mit")
+                                    .clicked()
+                                {
+                                    self.send(Action::Edit { entry: (*entry).into(), form: form.clone() });
+                                    ui.close();
+                                }
+                                ui.separator();
+                                ui.label(RichText::new("ganze Skizze:").small().weak());
+                                for s in &overview.sketches {
+                                    let text = format!("{} · {} Profile · {} Kurven", s.name, s.profiles, s.curves);
+                                    if ui.button(text).on_hover_text("alle geschlossenen Profile dieser Skizze").clicked() {
+                                        let mut form = form.clone();
+                                        form["sketch"] = json!(s.name);
+                                        self.send(Action::Edit { entry: (*entry).into(), form });
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            continue;
+                        }
                         let row = ui.add_enabled(fit.is_some(), egui::Button::new(RichText::new(&t.line).color(palette::TOOLS)));
                         let row = row.on_disabled_hover_text(format!("passt nicht: hier braucht es {}", wanted.join(" oder ")));
                         if let Some(fit) = fit

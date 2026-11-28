@@ -27,6 +27,19 @@ pub struct Overview {
     /// For each operation entry, the tool kinds a new operation of it cuts with (FCam 0.38 on).
     #[serde(default)]
     pub new_operations: std::collections::BTreeMap<String, Vec<NewTool>>,
+    /// The design's sketches (FCam 0.38 on).
+    #[serde(default)]
+    pub sketches: Vec<SketchRow>,
+}
+
+/// A sketch of the design: its name, and how many curves and closed profiles it has.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct SketchRow {
+    pub name: String,
+    #[serde(default)]
+    pub curves: u64,
+    #[serde(default)]
+    pub profiles: u64,
 }
 
 /// A tool kind a new operation cuts with, and the fields its form opens with for that kind.

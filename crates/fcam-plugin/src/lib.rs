@@ -511,6 +511,10 @@ const SKETCH_ENTRY_KEYS: &[&str] = &[
     "edge_names",
     "face",
     "profiles",
+    "curves",
+    "complete",
+    "close_open",
+    "open_side",
     "stepdown",
     "stepover",
     "side",
@@ -538,10 +542,16 @@ fn sketch_route(params: Value) -> (Value, bool) {
         Some(_) => true,
     };
     let model = (given(&map, "edges") || given(&map, "face")) && !given(&map, "sketch");
-    let other: &[&str] = if model { &["sketch"] } else { &["body", "edges", "edge_names", "face"] };
+    let other: &[&str] = if model { &["sketch", "curves"] } else { &["body", "edges", "edge_names", "face"] };
     for key in other {
         if !given(&map, key) {
             map.remove(*key);
+        }
+    }
+    // The dialog always sends the sketch curves' switches; model edges have no use for them.
+    if model {
+        for key in ["complete", "close_open", "open_side"] {
+            map.remove(key);
         }
     }
     (Value::Object(map), model)
@@ -707,6 +717,57 @@ pub(crate) fn finishing(map: &mut serde_json::Map<String, Value>, finish: bool, 
 /// The operation's name, marked when it is the finishing pass.
 pub(crate) fn finish_name(name: String, finish: bool) -> String {
     if finish { format!("{name} finish") } else { name }
+}
+
+/// An open contour: each of `paths` followed with the tool on `side` of it, seen in the direction
+/// the path is drawn, through the depth passes of `input` (its regions are not used). Climb
+/// milling has the tool on the left of its way (G41), so with `climb` a path whose side is right
+/// is cut backwards, and without it a path whose side is left.
+pub(crate) fn contour_open_plan(
+    input: ContourInput,
+    paths: &[fcam_core::OpenPath],
+    side: fcam_core::OpenSide,
+    leads: &fcam_core::Leads,
+) -> Result<Planned, EntryError> {
+    use fcam_core::OpenSide;
+    let tool = input.tool.tool(ToolKind::FlatEndmill)?;
+    let bottom = rough_bottom(input.top, input.bottom, input.floor_stock, input.finish)?;
+    let cut = Cut {
+        heights: heights(input.top, bottom, input.clearance, input.retract),
+        feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
+        stepdown: input.stepdown,
+    };
+    let reverse = match side {
+        OpenSide::On => false,
+        OpenSide::Left => !input.climb,
+        OpenSide::Right => input.climb,
+    };
+    // The core's side is seen along the way it cuts: a path cut backwards has its sides swapped.
+    let along = match (side, reverse) {
+        (OpenSide::Left, true) => OpenSide::Right,
+        (OpenSide::Right, true) => OpenSide::Left,
+        (s, _) => s,
+    };
+    let params = fcam_core::OpenContourParams {
+        side: along,
+        reverse,
+        stock_to_leave: input.stock_to_leave,
+        tolerance: TOLERANCE,
+        extend_start: 0.0,
+        extend_end: 0.0,
+    };
+    let path = fcam_core::contour_open(paths, &tool, &params, leads, &cut)?;
+    let name = finish_name(input.name.unwrap_or_else(|| "Open contour".into()), input.finish);
+    let job = Job {
+        name,
+        tool,
+        spindle_rpm: input.spindle_rpm,
+        coolant: input.coolant,
+        post: &input.post,
+        canned_cycles: None,
+        work_offset: input.work_offset,
+    };
+    plan_one(job, path, &cut.heights)
 }
 
 /// A contour in work coordinates (mm): the part's outline as a polygon or as regions.

@@ -83,6 +83,17 @@ fixed ones, and it hides the others instead of greying them out. There, the hint
 "Werkzeugnummer" names the other tools of the job that suit, and warns about a tool of the
 wrong kind.
 
+Also in 0.38, "Aus Skizze" (`sketch`) takes sketch curves as well as profiles: picked curves
+fill `curves`. With `complete` (on by default), each curve brings along the curves joined to it
+end to end, up to a branch or the end of the chain, so one picked curve stands for its whole
+contour. A chain that closes is cut as the sketch's profile of the same curves, with its
+islands. A chain that stays open is cut as an open contour, with the tool on `open_side`
+(`left`, `right` or `on`, seen in the direction the first picked curve is drawn); climb milling
+sets the cutting direction. With `close_open`, an open chain is instead closed by a line and can
+be pocketed. Open and closed chains in one operation are refused. The new field "Skizze" takes a
+sketch's name for all its profiles, and FCam-Fenster offers the design's sketches (from the
+overview's `sketches`) under "+ Neue Bearbeitung → Kontur / Tasche".
+
 "Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
 its setups (control, work offset, zero, orientation, stock), their operations in order with the
 number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the

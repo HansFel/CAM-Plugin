@@ -165,10 +165,11 @@ fn selected_sketch_curves_fill_the_sketch_and_the_curve_ids_in_order() {
     let mut f = fields(json!({"depth": 2}));
     fill(&mut host, "sketch-slot", &mut f).unwrap();
     assert_eq!((f["sketch"].as_str(), f["curves"].as_str()), (Some("CAM_Absatz"), Some("c4, c1")));
-    // `sketch` (pocket or contour of profiles) takes the sketch only; typed curves stay.
+    // `sketch` (FCam 0.38 on) takes the curves too: they are its contour, open or closed; typed
+    // curves stay.
     let mut f = fields(json!({}));
     fill(&mut host, "sketch", &mut f).unwrap();
-    assert_eq!(f.get("curves"), None);
+    assert_eq!((f["sketch"].as_str(), f["curves"].as_str()), (Some("CAM_Absatz"), Some("c4, c1")));
     let mut f = fields(json!({"curves": "c2"}));
     fill(&mut host, "sketch-edge", &mut f).unwrap();
     assert_eq!(f["curves"], "c2");

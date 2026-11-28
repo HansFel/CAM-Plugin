@@ -524,7 +524,7 @@ fn empty(fields: &Map<String, Value>, key: &str) -> bool {
 /// The entries that read a body, and those that read a sketch (and which take curve ids).
 const BODY_ENTRIES: &[&str] = &["model-holes", "model-bore", "model-face"];
 const SKETCH_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
-const CURVE_ENTRIES: &[&str] = &["sketch-slot", "sketch-edge"];
+const CURVE_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 const PROFILE_ENTRIES: &[&str] = &["sketch", "sketch-edge"];
 /// The sketch entries that also machine model edges or a model face (`edges`, `face`) when no
 /// sketch is given.
@@ -578,8 +578,8 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         return fill_model_edges(host, &items, fields);
     }
     if wants_sketch {
-        let name =
-            sketch(&items)?.ok_or_else(|| refuse("sketch", "Skizze eintragen oder vorher Kurven oder ein Profil der Skizze im Modell auswählen"))?;
+        let name = sketch(&items)?
+            .ok_or_else(|| refuse("sketch", "eine Skizze eintragen oder vorher Kurven oder ein Profil der Skizze im Modell auswählen"))?;
         fields.insert("sketch".into(), Value::String(name));
         let ids = curves(&items);
         if CURVE_ENTRIES.contains(&entry) && empty(fields, "curves") && !ids.is_empty() {
@@ -602,7 +602,10 @@ fn fill_model_edges(host: &mut dyn Host, items: &[Item], fields: &mut Map<String
     let edges = edge_indices(items);
     let faces = plane_faces(items)?;
     let Some(body) = body(items)?.filter(|_| !edges.is_empty() || !faces.is_empty()) else {
-        return Err(refuse("sketch", "Skizze eintragen oder vorher Skizzenkurven, Modellkanten oder ebene Flächen auswählen"));
+        return Err(refuse(
+            "sketch",
+            "eine Skizze eintragen oder unter „Profile, Kurven, Kanten oder Fläche“ Skizzenkurven, ein Profil, Modellkanten oder ebene Flächen auswählen",
+        ));
     };
     if !edges.is_empty() && !faces.is_empty() {
         return Err(refuse("edges", "Kanten und Flächen ausgewählt; wähle nur die Kanten oder nur die Flächen"));

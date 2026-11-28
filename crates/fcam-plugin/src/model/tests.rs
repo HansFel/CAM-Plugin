@@ -717,3 +717,66 @@ fn a_bottom_picked_on_the_model_sets_the_depth_below_the_sketch_plane() {
     assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap_err().field, "depth_at");
     assert_eq!(run(&mut absatz(), "sketch", profile.clone()).unwrap_err().field, "depth");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Chosen curves: completed, open and closed (FCam 0.38)
+
+fn curves(extra: Value) -> Value {
+    let mut params = json!({"sketch": "CAM_Absatz", "depth": 3, "tool_diameter": 6});
+    for (k, v) in extra.as_object().unwrap() {
+        params[k] = v.clone();
+    }
+    params
+}
+
+#[test]
+fn one_picked_curve_stands_for_its_whole_closed_contour() {
+    let picked = run(&mut absatz(), "sketch", curves(json!({"curves": "l2"}))).unwrap();
+    let profile = run(&mut absatz(), "sketch", curves(json!({"profiles": "0"}))).unwrap();
+    assert_eq!(gcode(&picked), gcode(&profile), "the rectangle's four sides are its profile 0, island and all");
+    let mut used: Vec<&str> = picked["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    used.sort_unstable();
+    assert_eq!(used, ["l1", "l2", "l3", "l4"]);
+}
+
+#[test]
+fn an_open_chain_is_cut_on_the_side_it_names() {
+    // l1 runs east along y −47, then l2 north up x 67: left of that way is inside the rectangle.
+    let left = feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false}))).unwrap()));
+    assert!(left.iter().any(|(_, y)| (y + 44.0).abs() < 1e-6), "the Ø6 tool 3 mm inside, at y −44: {left:?}");
+    assert!(!left.iter().any(|(_, y)| (y + 50.0).abs() < 1e-6), "{left:?}");
+    let right = run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false, "open_side": "right"}))).unwrap();
+    assert_eq!(right["open"], 1);
+    let right = feed_ends(&gcode(&right));
+    assert!(right.iter().any(|(_, y)| (y + 50.0).abs() < 1e-6), "3 mm outside, at y −50: {right:?}");
+    // Without climb the left side is cut the other way round, on the same side.
+    let conventional =
+        feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false, "climb": false}))).unwrap()));
+    assert!(conventional.iter().any(|(_, y)| (y + 44.0).abs() < 1e-6), "{conventional:?}");
+}
+
+#[test]
+fn an_open_chain_is_no_pocket_unless_it_is_closed_by_a_line() {
+    let open = curves(json!({"curves": "l1, l2", "complete": false, "kind": "pocket"}));
+    assert_eq!(run(&mut absatz(), "sketch", open.clone()).unwrap_err().field, "close_open");
+    let mut closed = open;
+    closed["close_open"] = json!(true);
+    let ends = feed_ends(&gcode(&run(&mut absatz(), "sketch", closed).unwrap()));
+    // The triangle under the diagonal from (−67, −47) to (67, 47): every cut stays below it.
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|(x, y)| *y <= 47.0 / 67.0 * x + 1e-6), "{ends:?}");
+    // On whole profiles there is nothing to close.
+    assert_eq!(run(&mut absatz(), "sketch", curves(json!({"profiles": "0", "close_open": true}))).unwrap_err().field, "close_open");
+}
+
+#[test]
+fn open_and_closed_chains_are_two_operations_and_an_island_stays_an_island() {
+    let e = run(&mut absatz(), "sketch", curves(json!({"curves": "l1, c1", "complete": false}))).unwrap_err();
+    assert_eq!(e.field, "curves");
+    assert!(e.reason.contains("geschlossene und offene"), "{}", e.reason);
+    // The rectangle and its circle picked together: the rectangle's pocket round the circle.
+    let ends = feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, c1", "kind": "pocket"}))).unwrap()));
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|(x, y)| (x * x + y * y).sqrt() >= 18.0 - 1e-6), "the Ø6 tool keeps 3 mm off the Ø30 island: {ends:?}");
+    assert_eq!(run(&mut absatz(), "sketch", curves(json!({"curves": "x9"}))).unwrap_err().field, "curves");
+}
