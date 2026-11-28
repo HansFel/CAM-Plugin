@@ -163,7 +163,7 @@ impl MillingOptions {
 
     /// The lead arcs: a quarter turn of `lead_radius` onto and off the contour, or the plain
     /// plunge when no radius is given.
-    fn leads(&self) -> Leads {
+    pub(crate) fn leads(&self) -> Leads {
         if self.lead_radius > 0.0 {
             let arc = Lead::Arc { radius: self.lead_radius, sweep: std::f64::consts::FRAC_PI_2 };
             Leads { lead_in: arc, lead_out: arc, overlap: 0.0 }

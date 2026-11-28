@@ -166,10 +166,36 @@ fn edges_at_two_heights_or_an_open_chain_are_refused() {
     let e = run(&mut host_with(edges), json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6})).unwrap_err();
     assert_eq!(e.field, "edges");
     assert!(e.reason.contains("Kante 3"), "{}", e.reason);
-    // Only edges 0 and 1: an open chain, refused naming its loose end at (0, 0).
-    let e = run(&mut host_with(rect_face_edges()), json!({"body": "Body1", "edges": "0, 1", "depth": 5, "tool_diameter": 6})).unwrap_err();
-    assert_eq!(e.field, "edges");
-    assert!(e.reason.contains("offen bei 0 0"), "{}", e.reason);
+}
+
+#[test]
+fn picked_edges_are_completed_into_their_outline() {
+    // Edges 0 and 1 of the 40 × 30 top: completed, all four, the same as the whole face.
+    let picked = run(&mut host_with(rect_face_edges()), json!({"body": "Body1", "edges": "0, 1", "depth": 5, "tool_diameter": 6})).unwrap();
+    assert_eq!(picked["edges"], json!(["0", "1", "2", "3"]));
+    let face = run(&mut host_with(rect_face_edges()), json!({"body": "Body1", "face": "Extrude1.end", "depth": 5, "tool_diameter": 6})).unwrap();
+    assert_eq!(gcode(&picked), gcode(&face));
+}
+
+#[test]
+fn an_open_chain_of_edges_is_an_open_contour_or_closed_by_a_line() {
+    let open = json!({"body": "Body1", "edges": "0, 1", "complete": false, "depth": 5, "tool_diameter": 6});
+    // Edge 0 runs east along y 0, edge 1 north up x 40: left of that way is the face.
+    let out = run(&mut host_with(rect_face_edges()), open.clone()).unwrap();
+    assert_eq!(out["open"], 1);
+    let ends = feed_ends(&gcode(&out));
+    assert!(ends.iter().any(|(_, y)| (y - 3.0).abs() < 1e-6), "the Ø6 tool 3 mm in, at y 3: {ends:?}");
+    let mut right = open.clone();
+    right["open_side"] = json!("right");
+    let ends = feed_ends(&gcode(&run(&mut host_with(rect_face_edges()), right).unwrap()));
+    assert!(ends.iter().any(|(_, y)| (y + 3.0).abs() < 1e-6), "3 mm out, at y −3: {ends:?}");
+    // A pocket needs it closed: the line from (40, 30) back to (0, 0) closes it.
+    let mut pocket = open;
+    pocket["kind"] = json!("pocket");
+    assert_eq!(run(&mut host_with(rect_face_edges()), pocket.clone()).unwrap_err().field, "close_open");
+    pocket["close_open"] = json!(true);
+    let ends = feed_ends(&gcode(&run(&mut host_with(rect_face_edges()), pocket).unwrap()));
+    assert!(!ends.is_empty() && ends.iter().all(|(x, y)| *y <= 30.0 / 40.0 * x + 1e-6), "{ends:?}");
 }
 
 #[test]

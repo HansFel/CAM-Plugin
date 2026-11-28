@@ -90,7 +90,9 @@ contour. A chain that closes is cut as the sketch's profile of the same curves, 
 islands. A chain that stays open is cut as an open contour, with the tool on `open_side`
 (`left`, `right` or `on`, seen in the direction the first picked curve is drawn); climb milling
 sets the cutting direction. With `close_open`, an open chain is instead closed by a line and can
-be pocketed. Open and closed chains in one operation are refused. The new field "Skizze" takes a
+be pocketed. Picked model edges work the same way. With `complete`, an edge brings along the
+flat edges at its height where exactly two of them meet, so two edges of a face's outline stand
+for the whole outline. Open and closed chains in one operation are refused. The new field "Skizze" takes a
 sketch's name for all its profiles, and FCam-Fenster offers the design's sketches (from the
 overview's `sketches`) under "+ Neue Bearbeitung → Kontur / Tasche".
 

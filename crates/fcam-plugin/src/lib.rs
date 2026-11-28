@@ -548,12 +548,7 @@ fn sketch_route(params: Value) -> (Value, bool) {
             map.remove(*key);
         }
     }
-    // The dialog always sends the sketch curves' switches; model edges have no use for them.
-    if model {
-        for key in ["complete", "close_open", "open_side"] {
-            map.remove(key);
-        }
-    }
+
     (Value::Object(map), model)
 }
 

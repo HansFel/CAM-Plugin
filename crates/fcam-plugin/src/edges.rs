@@ -9,13 +9,13 @@
 
 use std::f64::consts::TAU;
 
-use fcam_core::Side;
+use fcam_core::{OpenPath, OpenSide, Side};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
 use super::model::{MillingOptions, contour_plan_opts, ends, highest_point, host_reply, near, remap_fit, reversed};
-use super::slot::{chain, mm};
+use super::slot::chain;
 use super::{ContourInput, EntryError, Flat, Host, Kind, Planned, contour_plan, input, pocket_plan, post_planned, refuse};
 
 /// Points closer than this are the same (mm).
@@ -33,6 +33,9 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "edge_names",
     "face",
     "profiles",
+    "complete",
+    "close_open",
+    "open_side",
     "stepdown",
     "stepover",
     "side",
@@ -69,6 +72,15 @@ pub(crate) struct ModelEdgesInput {
     face: Option<FaceNames>,
     /// Accepted because the grouped `sketch` entry's key list has it; ignored here.
     profiles: Option<String>,
+    /// With `edges`: each chosen edge takes the flat edges at its height that join it end to end
+    /// where exactly two meet, so one picked edge stands for the outline it is on. By default yes.
+    complete: Option<bool>,
+    /// With `edges`: an open chain is closed by a line from its end back to its start.
+    #[serde(default)]
+    close_open: bool,
+    /// The side of an open chain the tool runs on, seen in the direction its first edge runs;
+    /// by default left.
+    open_side: Option<OpenSide>,
     stepdown: Option<f64>,
     /// Contour or pocket; by default a contour.
     #[serde(default)]
@@ -131,22 +143,48 @@ impl FaceNames {
     }
 }
 
-/// One outline from joined edges: the largest closed loop runs counter-clockwise as the outline,
-/// the others clockwise as its islands, as the `sketch` entry treats holes. Also the edges used.
-fn region_of(rest: Vec<(String, Seg2)>) -> Result<(Region2, Vec<String>), EntryError> {
-    // Join end to end into closed loops; an open chain is refused naming its loose end.
+/// What joined edges make: one outline with its islands, or open chains.
+enum Chains {
+    Closed(Region2),
+    Open(Vec<OpenPath>),
+}
+
+/// Joined edges: the largest closed loop runs counter-clockwise as the outline, the others
+/// clockwise as its islands, as the `sketch` entry treats holes. A chain that stays open is
+/// closed by a line with `close_open`, else the chains are open contours; open and closed chains
+/// together are refused. Also the edges used.
+fn chains_of(rest: Vec<(String, Seg2)>, close_open: bool) -> Result<(Chains, Vec<String>), EntryError> {
     let (paths, used) = chain(rest)?;
-    let mut loops: Vec<(f64, Loop2)> = Vec::with_capacity(paths.len());
-    for path in &paths {
+    let mut closed: Vec<Vec<Seg2>> = Vec::with_capacity(paths.len());
+    let mut open: Vec<OpenPath> = Vec::new();
+    for path in paths {
         let (Some(first), Some(last)) = (path.segs.first(), path.segs.last()) else {
             return Err(refuse("edges", "leere Kette"));
         };
         let (start, end) = (ends(first).0, ends(last).1);
-        if !near(start, end) {
-            return Err(refuse("edges", format!("offen bei {} {}", mm(start.x), mm(start.y))));
+        if near(start, end) {
+            closed.push(path.segs);
+        } else if close_open {
+            let mut segs = path.segs;
+            segs.push(Seg2::Line { a: end, b: start });
+            closed.push(segs);
+        } else {
+            open.push(path);
         }
-        let area: f64 = path.segs.iter().map(area2).sum();
-        let mut segs = path.segs.clone();
+    }
+    if !open.is_empty() {
+        if !closed.is_empty() {
+            return Err(refuse(
+                "edges",
+                "gewählt sind geschlossene und offene Konturen; lege sie als zwei Bearbeitungen an oder hake „Offene Kontur schließen“ an",
+            ));
+        }
+        return Ok((Chains::Open(open), used));
+    }
+    let mut loops: Vec<(f64, Loop2)> = Vec::with_capacity(closed.len());
+    for segs in closed {
+        let area: f64 = segs.iter().map(area2).sum();
+        let mut segs = segs;
         if area < 0.0 {
             segs = segs.into_iter().rev().map(reversed).collect();
         }
@@ -164,7 +202,50 @@ fn region_of(rest: Vec<(String, Seg2)>) -> Result<(Region2, Vec<String>), EntryE
             lp
         })
         .collect();
-    Ok((Region2 { outer, holes }, used))
+    Ok((Chains::Closed(Region2 { outer, holes }), used))
+}
+
+/// `chosen` and the body's flat edges at height `z` that join them end to end where exactly two
+/// such edges meet: from a chosen edge on to the next, until the chain closes, ends, or comes to
+/// a point where three or more meet. The chosen edges come first, in their order.
+fn complete_edges<'a>(all: &'a [EdgeRow], mut chosen: Vec<&'a EdgeRow>, z: f64) -> Vec<&'a EdgeRow> {
+    let flat: Vec<(&EdgeRow, [f64; 3], [f64; 3])> = all
+        .iter()
+        .filter_map(|e| {
+            let (a, b) = (e.start?, e.end?);
+            let level = [a[2], b[2], e.mid[2]].iter().all(|v| (v - z).abs() <= SAME);
+            // A full circle has one end only: it is a chain of its own.
+            (level && !same(a, b)).then_some((e, a, b))
+        })
+        .collect();
+    while chosen.len() < MAX_EDGES {
+        let mut next = None;
+        'find: for e in &chosen {
+            let Some((_, a, b)) = flat.iter().find(|(f, _, _)| f.index == e.index) else { continue };
+            for p in [*a, *b] {
+                let touching: Vec<&EdgeRow> = flat.iter().filter(|(_, x, y)| same(*x, p) || same(*y, p)).map(|(f, _, _)| *f).collect();
+                if touching.len() != 2 {
+                    continue;
+                }
+                if let Some(other) = touching.into_iter().find(|f| f.index != e.index)
+                    && !chosen.iter().any(|c| c.index == other.index)
+                {
+                    next = Some(other);
+                    break 'find;
+                }
+            }
+        }
+        match next {
+            Some(e) => chosen.push(e),
+            None => break,
+        }
+    }
+    chosen
+}
+
+/// Whether two model points are the same (within [`SAME`]).
+fn same(a: [f64; 3], b: [f64; 3]) -> bool {
+    a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= SAME)
 }
 
 #[derive(Deserialize)]
@@ -264,6 +345,10 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
                     rows
                 }
             };
+            let rows = match (input.complete.unwrap_or(true), rows.first().map(|r| r.start.map_or(r.mid[2], |p| p[2]))) {
+                (true, Some(z)) => complete_edges(&reply.edges, rows, z),
+                _ => rows,
+            };
             vec![rows]
         }
         None => {
@@ -289,6 +374,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
 
     let mut plane_z: Option<f64> = None;
     let mut regions: Vec<Region2> = Vec::with_capacity(groups.len());
+    let mut open: Vec<OpenPath> = Vec::new();
     let mut used = Vec::new();
     // The body's faces, read once when an edge needs its cylinder.
     let mut faces: Option<Vec<FaceRow>> = None;
@@ -332,8 +418,12 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             };
             rest.push((row.index.to_string(), seg));
         }
-        let (region, joined) = region_of(rest)?;
-        regions.push(region);
+        // A face's edges always close; only picked edges may stay open.
+        let (chains, joined) = chains_of(rest, given_faces.is_empty() && input.close_open)?;
+        match chains {
+            Chains::Closed(region) => regions.push(region),
+            Chains::Open(paths) => open.extend(paths),
+        }
         used.extend(joined);
     }
     let plane_z = plane_z.ok_or_else(|| refuse("edges", "keine Kante ausgewählt"))?;
@@ -356,10 +446,16 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     let mut map = input.flat.common_at(default_top, 600.0, 12000.0)?;
     let top = map.get("top").and_then(Value::as_f64).unwrap_or(default_top);
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
-    map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("edges", e.to_string()))?);
+    if open.is_empty() {
+        map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("edges", e.to_string()))?);
+    }
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
     crate::finishing(&mut map, input.finish, input.floor_stock);
     let kind = input.kind.unwrap_or(Kind::Contour);
+    if !open.is_empty() {
+        let open: Vec<OpenPath> = open.into_iter().map(|p| OpenPath { segs: p.segs.into_iter().map(|s| sub_seg(s, zxy)).collect() }).collect();
+        return open_plan(map, &input, kind, &open, used);
+    }
     let side = input.side.unwrap_or(Side::Outside);
     let opts = MillingOptions::new(
         input.climb,
@@ -400,6 +496,47 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
         [face] => planned.extra.insert("face".into(), json!(face)),
         faces => planned.extra.insert("face".into(), json!(faces)),
     };
+    Ok(planned)
+}
+
+/// Open chains of edges cut as open contours, the tool on `open_side`, as the `sketch` entry cuts
+/// open chains of curves. A pocket, tabs and a ramp need a closed contour.
+fn open_plan(
+    mut map: serde_json::Map<String, Value>,
+    input: &ModelEdgesInput,
+    kind: Kind,
+    paths: &[OpenPath],
+    used: Vec<String>,
+) -> Result<Planned, EntryError> {
+    if kind == Kind::Pocket {
+        return Err(refuse("close_open", "eine offene Kontur ist keine Tasche; „Offene Kontur schließen“ anhaken oder als Kontur fräsen"));
+    }
+    if input.tabs.is_some_and(|t| t > 0) {
+        return Err(refuse("tabs", "Stege gehen nur an einer geschlossenen Kontur"));
+    }
+    if input.ramp_angle.is_some_and(|r| r > 0.0) {
+        return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
+    }
+    let opts = MillingOptions::new(
+        input.climb,
+        input.stock_to_leave,
+        input.ramp_angle,
+        input.lead_radius,
+        None,
+        None,
+        None,
+        Kind::Contour,
+        Side::Outside,
+        input.flat.depth,
+        input.flat.tool_diameter,
+    )?;
+    opts.apply_common(&mut map);
+    map.insert("name".into(), json!(format!("{} open contour", input.body)));
+    let contour: ContourInput = self::input(Value::Object(map))?;
+    let side = input.open_side.unwrap_or(OpenSide::Left);
+    let mut planned = crate::contour_open_plan(contour, paths, side, &opts.leads()).map_err(|e| remap_fit(e, &opts))?;
+    planned.extra.insert("edges".into(), json!(used));
+    planned.extra.insert("open".into(), json!(paths.len()));
     Ok(planned)
 }
 
