@@ -1870,7 +1870,7 @@ mod tests {
             // A dialog hook (SolidCraft 0.46, `dialog@0.1`) only on an entry FCam's hook answers.
             if entry.get("dialog_hook").is_some() {
                 assert!(
-                    entry["dialog_hook"] == true && (name == "tool" || name == "setup" || OPERATION_ENTRIES.contains(&name)),
+                    entry["dialog_hook"] == true && (matches!(name, "tool" | "setup" | "machine") || OPERATION_ENTRIES.contains(&name)),
                     "{name}: dialog_hook"
                 );
                 assert!(manifest["capabilities"].as_array().unwrap().contains(&json!("dialog@0.1")), "{name}: dialog_hook needs dialog@0.1");

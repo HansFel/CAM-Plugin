@@ -201,8 +201,13 @@ and ending, and the torch data of a plasma table. A setup does not use it yet; c
 against its machine comes with program folders. The program folder ("Programmordner") is a plain
 name (a folder in the `cam` folder; empty: the machine's name) or, from FCam 0.38.1, a whole path
 such as `C:\CNC\Fräse` or `\\nas\cnc`, without `..`. The plugin writes only into the `cam` folder,
-so a whole path is for FCam-Fenster: its program panel then has "Nach <Maschine> schreiben", which
+so a whole path is for FCam-Fenster: its program panel then has "Nach `Maschine` schreiben", which
 writes exactly the shown program there under its name (making the folder if needed, no setup sheet).
+From FCam 0.38.2 the machine form's name field says which machines there are and whether the name
+is one of them (Run changes it, and its values come in as defaults) or new (Run adds it).
+FCam-Fenster's machines section has a name field with the machines as a list and as suggestions
+while typing; "Neue Maschine" opens the form with the typed name, or "Maschine ändern" the machine
+of that name.
 
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its

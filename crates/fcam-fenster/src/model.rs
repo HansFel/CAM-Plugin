@@ -599,3 +599,22 @@ impl Action {
 
 #[cfg(test)]
 mod tests;
+
+/// The machine named `typed` (any case), and the others whose name contains it, for the
+/// machines' name field. Nothing typed: no exact one, and every machine is similar.
+pub fn machine_matches<'a>(machines: &'a [MachineRow], typed: &str) -> (Option<&'a MachineRow>, Vec<&'a MachineRow>) {
+    let typed = typed.trim().to_lowercase();
+    let exact = machines.iter().find(|m| !typed.is_empty() && m.name.to_lowercase() == typed);
+    let similar = machines.iter().filter(|m| exact.is_none_or(|e| e.name != m.name) && m.name.to_lowercase().contains(&typed)).collect();
+    (exact, similar)
+}
+
+/// The form "Neue Maschine" opens: the named machine's own, when there is one; else the typed
+/// name alone (an empty form when nothing is typed).
+pub fn machine_form_for(machines: &[MachineRow], typed: &str) -> Value {
+    match machine_matches(machines, typed).0 {
+        Some(MachineRow { form: Some(form), .. }) => form.clone(),
+        _ if typed.trim().is_empty() => serde_json::json!({}),
+        _ => serde_json::json!({"name": typed.trim()}),
+    }
+}

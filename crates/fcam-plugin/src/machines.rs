@@ -187,6 +187,42 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
     Ok(summary(&list))
 }
 
+/// The `machine` dialog's hook: on `name`, the machines there are and whether the name is one of
+/// them (Run changes it) or new (Run adds it). A name of the list also gives that machine's values
+/// as the other fields' defaults, so typing it loads the machine; the app keeps a field the user
+/// edited. A list FCam can't read gives nothing.
+pub(crate) fn dialog_fields(host: &mut dyn Host, values: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut reply = serde_json::Map::new();
+    let Ok(list) = load(host) else { return reply };
+    let names: Vec<&str> = list.machines.iter().map(|m| m.machine.name.as_str()).collect();
+    let there = if names.is_empty() { "noch keine Maschine angelegt".to_owned() } else { format!("vorhanden: {}", names.join(", ")) };
+    let typed = values.get("name").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    let found = list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(typed));
+    let text = match (typed.is_empty(), found) {
+        (true, _) => format!("{there}; ein neuer Name legt eine neue Maschine an"),
+        (false, Some(m)) if values.get("remove") == Some(&Value::Bool(true)) => format!("entfernt „{}“; {there}", m.machine.name),
+        (false, Some(m)) => format!("„{}“ gibt es: Ausführen ändert sie; {there}", m.machine.name),
+        (false, None) => format!("neue Maschine „{typed}“; {there}"),
+    };
+    let mut text = text;
+    if text.len() > 1000 {
+        let mut end = 1000;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    reply.insert("name".into(), json!({"hint": text}));
+    if let Some(Value::Object(form)) = found.map(form) {
+        for (key, value) in form {
+            if key != "name" {
+                reply.insert(key, json!({"default": value}));
+            }
+        }
+    }
+    reply
+}
+
 /// The fields the `machine` form opens with to change `entry`; `null` for a lathe, which the form
 /// does not offer.
 pub(crate) fn form(entry: &MachineEntry) -> Value {

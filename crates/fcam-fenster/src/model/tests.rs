@@ -270,3 +270,25 @@ fn without_a_selection_the_jobs_own_body_is_the_workpiece() {
     assert_eq!(workpiece(&o, &names).as_deref(), Some("Platte"), "the body the job's operation cuts");
     assert_eq!(workpiece(&o, &[]), None);
 }
+
+#[test]
+fn the_machine_name_field_suggests_the_machines_there_and_opens_a_new_one_by_its_name() {
+    use super::{MachineRow, machine_form_for, machine_matches};
+    let row = |name: &str| MachineRow {
+        name: name.into(),
+        line: format!("{name} · mill"),
+        form: Some(serde_json::json!({"name": name, "max_feed": 5000})),
+    };
+    let rows = [row("Routron"), row("Fräse 1"), row("Fräse 2")];
+    let (exact, similar) = machine_matches(&rows, "");
+    assert!(exact.is_none());
+    assert_eq!(similar.len(), 3, "nothing typed: all");
+    let (exact, similar) = machine_matches(&rows, "fräse");
+    assert!(exact.is_none());
+    assert_eq!(similar.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["Fräse 1", "Fräse 2"]);
+    let (exact, _) = machine_matches(&rows, " routron ");
+    assert_eq!(exact.map(|m| m.name.as_str()), Some("Routron"));
+    assert_eq!(machine_form_for(&rows, "routron")["max_feed"], 5000, "an existing name opens that machine");
+    assert_eq!(machine_form_for(&rows, " Laser "), serde_json::json!({"name": "Laser"}));
+    assert_eq!(machine_form_for(&rows, ""), serde_json::json!({}));
+}

@@ -447,3 +447,22 @@ fn a_machine_opened_in_its_form_comes_back_unchanged_with_its_rotary_axis() {
     lathe.machine.kind = MachineKind::Lathe;
     assert_eq!(super::form(&lathe), Value::Null);
 }
+
+#[test]
+fn the_machine_dialog_names_the_machines_there_and_loads_one_by_its_name() {
+    let mut folder = Folder::default();
+    let hook = |folder: &mut Folder, values: Value| super::dialog_fields(folder, values.as_object().unwrap());
+    let empty = hook(&mut folder, json!({}));
+    assert!(empty["name"]["hint"].as_str().unwrap().contains("noch keine Maschine"), "{empty:?}");
+    run(&mut folder, mill()).expect("Fräse 1");
+    run(&mut folder, changed(mill(), "name", json!("Routron"))).expect("Routron");
+    let blank = hook(&mut folder, json!({"name": ""}));
+    assert!(blank["name"]["hint"].as_str().unwrap().starts_with("vorhanden: Fräse 1, Routron"), "{blank:?}");
+    let known = hook(&mut folder, json!({"name": "routron"}));
+    assert!(known["name"]["hint"].as_str().unwrap().starts_with("„Routron“ gibt es"), "{known:?}");
+    assert_eq!(known["max_feed"]["default"], json!(5000.0), "its values as defaults");
+    assert!(!known.contains_key("name") || known["name"].get("default").is_none(), "the name stays as typed");
+    let new = hook(&mut folder, json!({"name": "Laser"}));
+    assert!(new["name"]["hint"].as_str().unwrap().starts_with("neue Maschine „Laser“"), "{new:?}");
+    assert_eq!(new.len(), 1, "nothing loaded for a new name");
+}

@@ -144,6 +144,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
     let reply = match entry {
         "tool" => tool_fields(&values),
         "setup" => setup_fields(host, &values).unwrap_or_default(),
+        "machine" => crate::machines::dialog_fields(host, &values),
         // The app runs the hook before a script's call too, and a failed hook fails that call:
         // a design FCam can't read gives no hint instead.
         e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, e, &values).unwrap_or_default(),

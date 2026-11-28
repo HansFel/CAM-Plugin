@@ -34,6 +34,8 @@ pub struct FcamWindow {
     program: Option<Program>,
     /// Case-insensitive search in the shown program; original line numbers stay visible.
     program_query: String,
+    /// What is typed in the machines' name field.
+    machine_name: String,
     /// The installed FCam plugin's version, once the app named it.
     plugin: Option<String>,
 }
@@ -66,6 +68,7 @@ impl FcamWindow {
             view: ViewState::default(),
             program: None,
             program_query: String::new(),
+            machine_name: String::new(),
             plugin: None,
         }
     }
@@ -256,13 +259,7 @@ impl FcamWindow {
                     ui.colored_label(palette::REMOVE, format!("nicht lesbar: {e}"));
                     return;
                 }
-                if ui
-                    .add(palette::small_button(ui, "Neue Maschine", palette::MACHINES))
-                    .on_hover_text("öffnet das Maschinen-Formular in SolidCraft")
-                    .clicked()
-                {
-                    self.send(Action::Edit { entry: "machine".into(), form: json!({}) });
-                }
+                self.machine_picker(ui, &overview.machines.machines);
                 if overview.machines.machines.is_empty() {
                     ui.weak("keine");
                 }
@@ -308,6 +305,55 @@ impl FcamWindow {
             let hint = if job.is_some() { "FCam lehnt ab, solange eine Bearbeitung es braucht" } else { "aus der persönlichen Werkzeugliste" };
             self.remove_button(ui, key, action, hint);
         });
+    }
+
+    /// The name field: the machines there are as a list to pick from, those matching what is
+    /// typed below it, and "Neue Maschine" opening the form with the typed name (or the machine of
+    /// that name, when it is one).
+    fn machine_picker(&mut self, ui: &mut egui::Ui, machines: &[MachineRow]) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Name:");
+            ui.add(egui::TextEdit::singleline(&mut self.machine_name).hint_text("vorhandene wählen oder neuen Namen eingeben").desired_width(200.0));
+            let mut picked = None;
+            egui::ComboBox::from_id_salt("maschine-wahl").selected_text("▼ vorhandene").show_ui(ui, |ui| {
+                if machines.is_empty() {
+                    ui.weak("noch keine");
+                }
+                for m in machines {
+                    if ui.selectable_label(false, &m.line).clicked() {
+                        picked = Some(m.name.clone());
+                    }
+                }
+            });
+            if let Some(name) = picked {
+                self.machine_name = name;
+            }
+            let (exact, _) = crate::model::machine_matches(machines, &self.machine_name);
+            let label = if exact.is_some() { "Maschine ändern" } else { "Neue Maschine" };
+            let hover = match exact {
+                Some(m) => format!("öffnet „{}“ im Maschinen-Formular in SolidCraft", m.name),
+                None => "öffnet das Maschinen-Formular in SolidCraft mit diesem Namen".to_owned(),
+            };
+            if ui.add(palette::small_button(ui, label, palette::MACHINES)).on_hover_text(hover).clicked() {
+                let form = crate::model::machine_form_for(machines, &self.machine_name);
+                self.send(Action::Edit { entry: "machine".into(), form });
+            }
+        });
+        let (exact, similar) = crate::model::machine_matches(machines, &self.machine_name);
+        if exact.is_none() && !similar.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Vorschläge:");
+                let mut take = None;
+                for m in similar {
+                    if ui.small_button(&m.name).on_hover_text(&m.line).clicked() {
+                        take = Some(m.name.clone());
+                    }
+                }
+                if let Some(name) = take {
+                    self.machine_name = name;
+                }
+            });
+        }
     }
 
     fn machine(&mut self, ui: &mut egui::Ui, m: &MachineRow) {
