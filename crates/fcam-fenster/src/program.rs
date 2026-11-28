@@ -185,10 +185,12 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
 }
 
 /// The machines whose program folder is a whole path, `(name, folder)`, from the overview's
-/// machine list (each machine's form keeps its `folder`).
-pub fn targets(machines: &[crate::model::MachineRow]) -> Vec<(String, PathBuf)> {
+/// machine list (each machine's form keeps its `folder`); only the job's own machine when it has
+/// one.
+pub fn targets(machines: &[crate::model::MachineRow], job_machine: Option<&str>) -> Vec<(String, PathBuf)> {
     machines
         .iter()
+        .filter(|m| job_machine.is_none_or(|j| j.eq_ignore_ascii_case(&m.name)))
         .filter_map(|m| {
             let folder = m.form.as_ref()?.get("folder")?.as_str()?;
             let path = PathBuf::from(folder);

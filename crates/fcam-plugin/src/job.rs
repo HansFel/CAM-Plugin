@@ -71,6 +71,10 @@ pub(crate) struct JobFile {
     /// The setup new operations go into, by name.
     pub(crate) current: String,
     pub(crate) setups: Vec<Setup>,
+    /// The machine of the machine list that runs the job (FCam 0.38.3 on), by its name: every
+    /// setup posts for its control, and each program is checked against it before it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<String>,
 }
 
 /// One way the part sits on the machine: its work zero, how its program is written, and the
@@ -288,7 +292,15 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             stock: StockSetup::default(),
             operations: old.operations,
         };
-        JobFile { format: FORMAT.into(), version: VERSION, name: old.name, tools: old.tools, current: FIRST_SETUP.into(), setups: vec![setup] }
+        JobFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            name: old.name,
+            tools: old.tools,
+            current: FIRST_SETUP.into(),
+            setups: vec![setup],
+            machine: None,
+        }
     } else {
         let mut value = value;
         if version < 3 {
@@ -605,6 +617,10 @@ pub(crate) struct SetupInput {
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
     coolant: Option<bool>,
+    /// The job's machine, by its name in the machine list; empty: unchanged, `keine`: none. Its
+    /// post becomes every setup's.
+    #[serde(default)]
+    machine: Option<String>,
     /// The model direction the tool comes from; none: unchanged (a new setup: `+z`, from above).
     /// A setup with operations keeps its orientation: their positions are in its frame.
     #[serde(default)]
@@ -683,7 +699,11 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             tools: Vec::new(),
             current: name,
             setups: vec![setup],
+            machine: None,
         };
+        if let Some(machine) = input.machine.as_deref().filter(|m| !m.trim().is_empty()) {
+            set_machine(host, &mut job, Some(machine))?;
+        }
         finish_setup(host, &mut job, 0, &input, None)?;
         save(host, &job)?;
         return Ok(summary(&job));
@@ -727,7 +747,28 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
             None => Vec::new(),
         };
-        let post = input.post.clone().or_else(|| found.and_then(|i| job.setups.get(i).map(|s| s.post.clone()))).unwrap_or_else(crate::linuxcnc);
+        let choosing = input.machine.as_deref().is_some_and(|m| !m.trim().is_empty());
+        if choosing {
+            set_machine(host, &mut job, input.machine.as_deref())?;
+        }
+        let machine_post = machine_post(host, &job)?;
+        let post = match (&machine_post, &input.post) {
+            // Choosing the machine in this call takes its control, whatever the form's post says.
+            (Some(p), _) if choosing => p.clone(),
+            (Some(p), Some(asked)) if asked != p => {
+                return Err(refuse(
+                    "post",
+                    format!(
+                        "der Job `{}` läuft auf der Maschine `{}` mit der Steuerung {}; eine andere Steuerung: erst die Maschine des Jobs ändern",
+                        job.name,
+                        job.machine.as_deref().unwrap_or_default(),
+                        post_label(p)
+                    ),
+                ));
+            }
+            (Some(p), _) => p.clone(),
+            (None, _) => input.post.clone().or_else(|| found.and_then(|i| job.setups.get(i).map(|s| s.post.clone()))).unwrap_or_else(crate::linuxcnc),
+        };
         let work_offset = match input.work_offset {
             Some(0) => None,
             Some(n) => Some(n),
@@ -1127,6 +1168,8 @@ pub(crate) struct JobInput {
     name: Option<String>,
     /// `tool`: the job's tool the operation cuts with from now on.
     tool: Option<u32>,
+    /// `machine`: the machine's name in the machine list; empty: none.
+    machine: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1150,6 +1193,9 @@ pub(crate) enum JobKind {
     Tool,
     /// Deletes the whole job from the design (one undo step, as every change).
     Delete,
+    /// The job runs on machine `machine` of the machine list from now on (empty: on none); every
+    /// setup takes its control.
+    Machine,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
@@ -1217,10 +1263,47 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
             let params = with_tool(host, &job, s, i, input.tool)?;
             job.setups[s].operations[i].params = params;
         }
+        JobKind::Machine => set_machine(host, &mut job, input.machine.as_deref())?,
         JobKind::Delete => unreachable!("handled before the job is read"),
     }
     save(host, &job)?;
     Ok(summary(&job))
+}
+
+/// The machine of the machine list named `name` (any case); refused naming the machines there.
+pub(crate) fn machine_named(host: &mut dyn Host, name: &str) -> Result<crate::machines::MachineEntry, EntryError> {
+    let list = crate::machines::load(host)?;
+    let names: Vec<String> = list.machines.iter().map(|m| format!("`{}`", m.machine.name)).collect();
+    list.machines.into_iter().find(|m| m.machine.name.eq_ignore_ascii_case(name.trim())).ok_or_else(|| {
+        let there =
+            if names.is_empty() { "sie ist leer; lege Maschinen mit „Maschine“ an".to_owned() } else { format!("sie hat {}", names.join(", ")) };
+        refuse("machine", format!("die Maschinenliste hat keine Maschine `{}`; {there}", name.trim()))
+    })
+}
+
+/// Lets `job` run on machine `name` (empty or `keine`: on none); every setup takes its control.
+fn set_machine(host: &mut dyn Host, job: &mut JobFile, name: Option<&str>) -> Result<(), EntryError> {
+    match name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("keine")) {
+        None => job.machine = None,
+        Some(name) => {
+            let entry = machine_named(host, name)?;
+            if let Some(post) = &entry.machine.post {
+                for setup in &mut job.setups {
+                    setup.post.clone_from(post);
+                }
+            }
+            job.machine = Some(entry.machine.name);
+        }
+    }
+    Ok(())
+}
+
+/// The control of the job's machine; none when the job has no machine.
+fn machine_post(host: &mut dyn Host, job: &JobFile) -> Result<Option<String>, EntryError> {
+    match &job.machine {
+        Some(name) => Ok(machine_named(host, name)?.machine.post),
+        None => Ok(None),
+    }
 }
 
 /// Operation `i` of setup `s`'s fields with tool `tool` of the job: refused when the job lacks
@@ -1447,8 +1530,28 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
     let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
+    // On the job's machine: within its travel, spindle and feed, in its ending and folder.
+    let machine = match &job.machine {
+        Some(name) => {
+            let entry = machine_named(host, name)
+                .map_err(|e| EntryError { reason: format!("der Job `{}` läuft auf `{name}`: {}", job.name, e.reason), ..e })?;
+            crate::machines::check_program(&entry, &program)?;
+            Some(entry)
+        }
+        None => None,
+    };
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
-    let file = program_file(job, s);
+    let mut file = program_file(job, s);
+    if let Some(ending) = machine.as_ref().and_then(|m| m.program_ending.as_deref()) {
+        let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
+        file = format!("{stem}.{ending}");
+    }
+    if let Some(entry) = &machine {
+        result["machine"] = json!(entry.machine.name);
+        if let Ok(folder) = crate::machines::program_folder(entry) {
+            result["machine_folder"] = json!(folder);
+        }
+    }
     // The sheet: the tools in the order the program first uses them, the stock as it resolves now
     // (a job without a model has none to show).
     let mut used: Vec<&Tool> = Vec::new();
@@ -1568,7 +1671,10 @@ fn zero_note(zero: &ZeroSetup) -> String {
 /// controller, work offset and zero, the tools its operations use and its operations in order,
 /// then the job's tools.
 pub(crate) fn tree(job: &JobFile) -> Vec<String> {
-    let mut lines = vec![format!("Job „{}“", job.name)];
+    let mut lines = vec![match &job.machine {
+        Some(m) => format!("Job „{}“ · Maschine {m}", job.name),
+        None => format!("Job „{}“", job.name),
+    }];
     for (i, setup) in job.setups.iter().enumerate() {
         let last = i + 1 == job.setups.len() && job.tools.is_empty();
         let (branch, stem) = if last { ("└─", "   ") } else { ("├─", "│  ") };
@@ -1834,7 +1940,7 @@ fn job_data_of(job: &JobFile) -> Value {
             json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup), "operations": operations})
         })
         .collect();
-    json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Some(&job.name))).collect::<Vec<_>>()})
+    json!({"name": job.name, "machine": job.machine, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Some(&job.name))).collect::<Vec<_>>()})
 }
 
 /// One machine of the list in the overview: kind, travel, spindle, feed and post.
@@ -1876,6 +1982,7 @@ pub(crate) fn summary(job: &JobFile) -> Value {
         "tree": tree(job),
         "job": job.name,
         "current": job.current,
+        "machine": job.machine,
         "setup": setup,
         "operations": operations,
         "setups": setups,

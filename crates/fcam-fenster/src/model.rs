@@ -271,6 +271,9 @@ pub struct Job {
     pub setups: Vec<Setup>,
     #[serde(default)]
     pub tools: Vec<ToolRow>,
+    /// The machine of the machine list that runs the job (FCam 0.38.3 on).
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -503,6 +506,11 @@ pub enum Action {
     DeleteJob {
         job: String,
     },
+    /// The job runs on machine `machine` of the machine list from now on; `None`: on none.
+    SetMachine {
+        job: String,
+        machine: Option<String>,
+    },
     /// Write the setup's program into the `cam` folder.
     Post {
         job: String,
@@ -531,6 +539,7 @@ impl Action {
                 ("job", json!({"job": job, "setup": setup, "kind": "tool", "number": number, "tool": tool}))
             }
             Action::DeleteJob { job } => ("job", json!({"job": job, "kind": "delete"})),
+            Action::SetMachine { job, machine } => ("job", json!({"job": job, "kind": "machine", "machine": machine.as_deref().unwrap_or_default()})),
             Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
             Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
             Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
@@ -574,6 +583,10 @@ impl Action {
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
             Action::SetTool { number, tool, .. } => format!("Bearbeitung {number} fräst jetzt mit T{tool}"),
             Action::DeleteJob { job } => format!("Job „{job}“ gelöscht (Rückgängig in SolidCraft holt ihn zurück)"),
+            Action::SetMachine { job, machine: Some(m) } => {
+                format!("Job „{job}“ läuft jetzt auf „{m}“; alle Aufspannungen schreiben für ihre Steuerung")
+            }
+            Action::SetMachine { job, machine: None } => format!("Job „{job}“ hat keine Maschine mehr"),
             Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
                 Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
                 None => "Programm erzeugt, nicht gespeichert".to_owned(),

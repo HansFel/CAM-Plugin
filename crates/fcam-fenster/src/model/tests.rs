@@ -292,3 +292,15 @@ fn the_machine_name_field_suggests_the_machines_there_and_opens_a_new_one_by_its
     assert_eq!(machine_form_for(&rows, " Laser "), serde_json::json!({"name": "Laser"}));
     assert_eq!(machine_form_for(&rows, ""), serde_json::json!({}));
 }
+
+#[test]
+fn a_job_is_given_its_machine_through_the_job_entry() {
+    let set = Action::SetMachine { job: "Platte".into(), machine: Some("Routron".into()) };
+    assert_eq!(set.call(), Some(("job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"}))));
+    let none = Action::SetMachine { job: "Platte".into(), machine: None };
+    assert_eq!(none.call(), Some(("job", json!({"job": "Platte", "kind": "machine", "machine": ""}))));
+    assert!(set.edits(), "it changes the design");
+    let mut v = sample();
+    v["data"]["jobs"][0]["machine"] = json!("Routron");
+    assert_eq!(super::parse(&v).unwrap().jobs[0].machine.as_deref(), Some("Routron"));
+}

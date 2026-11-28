@@ -280,7 +280,6 @@ pub(crate) fn program_folder(entry: &MachineEntry) -> Result<String, EntryError>
 /// Checks a setup's `program` against its machine before the program is written: the kind fits,
 /// the spindle speed and every feed are within the machine's, and each operation stays inside
 /// the travel. The refusals name the operation (number and name), the value wanted and the limit.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_program(entry: &MachineEntry, program: &Program) -> Result<(), EntryError> {
     let machine = &entry.machine;
     machine.validate().map_err(|e| refuse("machine", format!("die Maschine `{}` ist so nicht gültig: {e}", machine.name)))?;

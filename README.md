@@ -197,8 +197,15 @@ program changes.
 
 The `machine` entry ("Maschine") keeps a personal machine list in the `cam` folder
 (`maschinen.fcam-machines.json`): travel, spindle range, fastest feed, power, post, program folder
-and ending, and the torch data of a plasma table. A setup does not use it yet; checking a program
-against its machine comes with program folders. The program folder ("Programmordner") is a plain
+and ending, and the torch data of a plasma table. From FCam 0.38.3 a job names the machine that
+runs it (`machine` in the job, an FCam before 0.38.3 refuses such a job): `setup` takes `machine`
+(a name of the list; empty: unchanged; `keine`: none) and `job` takes `kind: machine` with
+`machine` (empty: none). Every setup then posts for the machine's control (another post is refused
+while the job runs on it), each program is checked against its travel, spindle range and fastest
+feed before it is written, and it gets the machine's program ending; the reply names `machine` and
+`machine_folder`. The setup form's hint lists the machines and takes the machine's control as the
+post's default. FCam-Fenster shows "Maschine:" on each job as a list to choose from, and writes
+only into the job's own machine's folder. The program folder ("Programmordner") is a plain
 name (a folder in the `cam` folder; empty: the machine's name) or, from FCam 0.38.1, a whole path
 such as `C:\CNC\Fräse` or `\\nas\cnc`, without `..`. The plugin writes only into the `cam` folder,
 so a whole path is for FCam-Fenster: its program panel then has "Nach `Maschine` schreiben", which

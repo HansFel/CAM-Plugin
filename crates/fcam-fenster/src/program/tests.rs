@@ -58,8 +58,10 @@ fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
         form: Some(folder.map_or_else(|| json!({"name": name}), |f| json!({"name": name, "folder": f}))),
     };
     let rows = [row("Routron", Some(dir.to_str().unwrap())), row("Alt", Some("nc")), row("Ohne", None)];
-    let found = targets(&rows);
+    let found = targets(&rows, None);
     assert_eq!(found, vec![("Routron".to_owned(), dir.clone())], "only the whole path");
+    assert_eq!(targets(&rows, Some("routron")), found, "the job's own machine");
+    assert!(targets(&rows, Some("Alt")).is_empty(), "a job on another machine writes nowhere else");
     let program = Program {
         job: "Platte".into(),
         setup: "Oben".into(),

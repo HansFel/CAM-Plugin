@@ -214,7 +214,34 @@ fn setup_refusal(host: &mut dyn Host, values: &Map<String, Value>) -> Option<(St
 /// An existing setup's post and work offset as dialog defaults.
 fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
+    // The machine typed in this dialog, else the job's: its control is the setup's.
+    let typed = values.get("machine").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("keine"));
+    let machines = crate::machines::load(host).ok();
+    if let Some(list) = &machines {
+        let names: Vec<&str> = list.machines.iter().map(|m| m.machine.name.as_str()).collect();
+        let there = if names.is_empty() { "die Maschinenliste ist leer".to_owned() } else { format!("vorhanden: {}", names.join(", ")) };
+        let text = match typed {
+            Some(t) if !names.iter().any(|n| n.eq_ignore_ascii_case(t)) => format!("{WARN}keine Maschine `{t}`; {there}"),
+            _ => there,
+        };
+        reply.insert("machine".into(), json!({"hint": hint(text)}));
+    }
+    let post_of = |name: &str| {
+        machines
+            .as_ref()?
+            .machines
+            .iter()
+            .find(|m| m.machine.name.eq_ignore_ascii_case(name))
+            .and_then(|m| m.machine.post.clone().map(|p| (m.machine.name.clone(), p)))
+    };
+    let machine_post = |job_machine: Option<&str>| typed.or(job_machine).and_then(post_of);
+    let set_post = |reply: &mut Map<String, Value>, found: Option<(String, String)>| {
+        if let Some((machine, post)) = found {
+            reply.insert("post".into(), json!({"default": post, "hint": hint(format!("die Steuerung der Maschine `{machine}`"))}));
+        }
+    };
     if values.get("new").and_then(Value::as_bool) == Some(true) {
+        set_post(&mut reply, machine_post(None));
         return Ok(reply);
     }
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
@@ -223,9 +250,11 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     let Some(found) = job::from_document(&document, name) else { return Ok(reply) };
     let Ok(found) = found else { return Ok(reply) };
     let wanted = values.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&found.current);
-    let Some(setup) = found.setups.iter().find(|s| s.name == wanted) else { return Ok(reply) };
-    reply.insert("post".into(), json!({"default": setup.post}));
-    reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+    if let Some(setup) = found.setups.iter().find(|s| s.name == wanted) {
+        reply.insert("post".into(), json!({"default": setup.post}));
+        reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+    }
+    set_post(&mut reply, machine_post(found.machine.as_deref()));
     Ok(reply)
 }
 

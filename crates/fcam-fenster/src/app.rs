@@ -163,7 +163,14 @@ impl eframe::App for FcamWindow {
         });
         if let Some(shown) = self.program.clone() {
             let mut click = None;
-            let targets = self.overview.as_ref().map(|o| program::targets(&o.machines.machines)).unwrap_or_default();
+            let targets = self
+                .overview
+                .as_ref()
+                .map(|o| {
+                    let machine = o.jobs.iter().find(|j| j.name == shown.job).and_then(|j| j.machine.as_deref());
+                    program::targets(&o.machines.machines, machine)
+                })
+                .unwrap_or_default();
             egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
                 click = program::show(ui, &shown, self.busy, &mut self.program_query, &targets);
             });
@@ -391,6 +398,7 @@ impl FcamWindow {
                     ui.colored_label(palette::REMOVE, e);
                     return;
                 }
+                self.job_machine(ui, overview, job);
                 for setup in &job.setups {
                     self.setup(ui, overview, job, setup);
                 }
@@ -421,6 +429,48 @@ impl FcamWindow {
     }
 
     /// "Job löschen", and after a first click "Wirklich … löschen?", which deletes the whole job.
+    /// The machine the job runs on, chosen from the machine list (or none).
+    fn job_machine(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job) {
+        let machines = &overview.machines.machines;
+        let mut chosen: Option<Option<String>> = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Maschine:");
+            let shown = job.machine.clone().unwrap_or_else(|| "keine".to_owned());
+            egui::ComboBox::from_id_salt(("job-maschine", &job.name)).selected_text(shown).show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(job.machine.is_none(), "keine")
+                    .on_hover_text("der Job hat keine Maschine; jede Aufspannung ihre eigene Steuerung")
+                    .clicked()
+                {
+                    chosen = Some(None);
+                }
+                for m in machines {
+                    let selected = job.machine.as_deref().is_some_and(|j| j.eq_ignore_ascii_case(&m.name));
+                    if ui
+                        .selectable_label(selected, &m.line)
+                        .on_hover_text("ihre Steuerung gilt für alle Aufspannungen; jedes Programm wird gegen sie geprüft")
+                        .clicked()
+                    {
+                        chosen = Some(Some(m.name.clone()));
+                    }
+                }
+                if machines.is_empty() {
+                    ui.weak("die Maschinenliste ist leer: unten unter „Maschinen“ anlegen");
+                }
+            });
+            if let Some(name) = &job.machine
+                && !machines.iter().any(|m| m.name.eq_ignore_ascii_case(name))
+            {
+                ui.colored_label(palette::REMOVE, "steht nicht in der Maschinenliste");
+            }
+        });
+        if let Some(machine) = chosen
+            && machine != job.machine
+        {
+            self.send(Action::SetMachine { job: job.name.clone(), machine });
+        }
+    }
+
     fn delete_job_button(&mut self, ui: &mut egui::Ui, job: &Job) {
         let key = format!("job/{}", job.name);
         ui.horizontal(|ui| {

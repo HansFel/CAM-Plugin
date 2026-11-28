@@ -1311,3 +1311,50 @@ fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
     // A kind the form does not offer is not opened in it.
     assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), None), Value::Null);
 }
+
+/// A mill of the machine list, ±300 × ±200 mm, Z −100 to 0, posting for `post`.
+fn a_machine(folder: &mut Folder, name: &str, post: &str, x: f64) {
+    let machine = json!({
+        "name": name, "kind": "mill", "x_min": -x, "x_max": x, "y_min": -200.0, "y_max": 200.0, "z_min": -100.0, "z_max": 0.0,
+        "spindle_min": 1000.0, "spindle_max": 24000.0, "max_feed": 5000.0, "post": post,
+        "folder": r"C:\CNC\Routron", "program_ending": "nc"
+    });
+    run(folder, "machine", machine).unwrap();
+}
+
+#[test]
+fn a_job_runs_on_a_machine_of_the_list_and_its_programs_are_checked_against_it() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    a_machine(&mut folder, "Routron", "grbl", 300.0);
+    a_machine(&mut folder, "Klein", "linuxcnc", 1.0);
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Laser"})).unwrap_err();
+    assert_eq!(e.field, "machine");
+    assert!(e.reason.contains("keine Maschine `Laser`") && e.reason.contains("`Routron`"), "{}", e.reason);
+    let listed = run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "routron"})).unwrap();
+    assert_eq!(listed["machine"], "Routron", "by its own spelling");
+    assert_eq!(listed["setup"]["post"], "grbl", "every setup takes its control");
+    assert!(listed["tree"][0].as_str().unwrap().ends_with("Maschine Routron"), "{}", listed["tree"]);
+    // Its ending, its folder for FCam-Fenster.
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    assert_eq!(posted["program_file"], "Platte.nc");
+    assert_eq!(posted["machine"], "Routron");
+    assert_eq!(posted["machine_folder"], r"C:\CNC\Routron");
+    // Another control is refused while the job runs on it; leaving the post out keeps its own.
+    let e = run(&mut folder, "setup", json!({"job": "Platte", "post": "linuxcnc"})).unwrap_err();
+    assert_eq!(e.field, "post");
+    assert!(e.reason.contains("Maschine `Routron`"), "{}", e.reason);
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Unten"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][1]["post"], "grbl");
+    // A machine 2 mm wide can't run the plate.
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "machine": "Klein", "post": "grbl"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["post"], "linuxcnc", "choosing the machine takes its control");
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "setup": "Aufspannung 1", "save": false})).unwrap_err();
+    assert!(e.reason.contains("Maschine `Klein`") && e.reason.contains("entlang X"), "{}", e.reason);
+    // Without a machine the job is as before.
+    let listed = run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": ""})).unwrap();
+    assert!(listed["machine"].is_null());
+    assert!(folder.job("Platte").get("machine").is_none(), "not written when none");
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "setup": "Aufspannung 1", "save": false})).unwrap();
+    assert_eq!(posted["program_file"], "Platte Aufspannung 1.ngc");
+}
