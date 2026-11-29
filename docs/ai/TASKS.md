@@ -1,0 +1,19 @@
+# Task board
+
+Goal of this round: make FCam ready to be published (multilingual, English base, user guide,
+project goals and legal pages). Reserve a task by filling in owner, branch and date.
+
+| ID | Task | Owner | Branch / folder | Status |
+| --- | --- | --- | --- | --- |
+| T1 | FCam-Fenster multilingual: catalog `locales/de.json`, `locales/en.json`; language "automatic" = SolidCraft's language, else the system's, else English; choice in the window | Claude | `kimi/fcam-0.33-simulation` in `C:\dev\fcam-simulation` | in progress (2026-11-29) |
+| T2 | Plugin in English: manifest, messages, replies; German kept as a catalog for FCam-Fenster's `lang` | Codex | `codex/plugin-english` in `C:\dev\fcam-plugin-english` | open — `HANDOFF_CODEX_PLUGIN_ENGLISH.md` |
+| T3 | User guide in English (`docs/guide/`), for people installing and using the plugin | Codex | after T2, same worktree | open — `HANDOFF_CODEX_USER_GUIDE.md` |
+| T4 | Repo pages: project goals, safety notice and disclaimer, imprint template, contributing | Claude (drafts) | main worktree | open |
+| R1 | Review T1 (missing catalog keys, untranslated strings, wrong German/English) | Mistral | read-only | waits for T1 |
+| R2 | Review T2 (meaning kept in every message, tests, manifest) | Mistral | read-only | waits for T2 |
+| R3 | Review T3 and T4 (clarity for new users; legal pages complete, no personal data) | Mistral | read-only | waits for T3/T4 |
+
+Order: T1 and T2 run in parallel in separate worktrees. T1 then switches FCam-Fenster to send
+`lang` once T2 is merged. T3 starts when T2's English terms are settled.
+
+Merge: the maintainer decides. No push, tag or release without the maintainer's word.
