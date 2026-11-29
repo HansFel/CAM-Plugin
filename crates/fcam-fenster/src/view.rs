@@ -5,6 +5,7 @@
 //! The wheel zooms about the cursor, dragging moves the picture, a double click fits it again.
 
 use crate::model::{BodyMesh, PathOperation, Paths, Simulation, Stock};
+use crate::t;
 use crate::view3d::{self, Orbit};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 use std::collections::BTreeSet;
@@ -35,9 +36,9 @@ impl Projection {
 
     pub fn label(self) -> &'static str {
         match self {
-            Projection::Top => "Draufsicht X/Y",
-            Projection::Front => "Vorne X/Z",
-            Projection::Side => "Seite Y/Z",
+            Projection::Top => t!("Top X/Y"),
+            Projection::Front => t!("Front X/Z"),
+            Projection::Side => t!("Side Y/Z"),
         }
     }
 
@@ -216,13 +217,13 @@ pub fn colour(number: usize) -> Color32 {
 /// state of the "Simulation" box when the user switched it, so the worker can ask again.
 pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> Option<bool> {
     let Some(paths) = paths else {
-        ui.weak("lade die Bahnen …");
+        ui.weak(t!("loading the toolpaths …"));
         // The panel keeps the height its content takes: the view holds its place while it loads.
         ui.allocate_space(ui.available_size());
         return None;
     };
     if let Some(e) = &paths.error {
-        ui.colored_label(Color32::from_rgb(200, 70, 50), format!("Bahnen: {e}"));
+        ui.colored_label(Color32::from_rgb(200, 70, 50), t!("Toolpaths: {e}", e = e));
         ui.allocate_space(ui.available_size());
         return None;
     }
@@ -232,14 +233,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         state.shown = Some(key);
     }
     ui.horizontal_wrapped(|ui| {
-        ui.strong(format!("Bahnen: {} · Job „{}“", paths.setup.as_deref().unwrap_or("?"), paths.job));
+        ui.strong(t!("Toolpaths: {setup} · job “{job}”", setup = paths.setup.as_deref().unwrap_or("?"), job = paths.job));
         if !paths.orientation.is_empty() {
             ui.weak(&paths.orientation);
         }
-        ui.weak("(Hinweis)").on_hover_text(
-            "So plant FCam die Bahnen für das Programm, in Werkstückkoordinaten (Nullpunkt der Aufspannung). \
-             Das ist nicht das geschriebene Programm zurückgelesen; das prüft FCam beim Schreiben.",
-        );
+        ui.weak(t!("(note)")).on_hover_text(t!(
+            "This is how FCam plans the toolpaths for the program, in work coordinates (the setup's work zero). It is not the written program read back; FCam checks that when it writes the program."
+        ));
     });
     let mut toggled = None;
     ui.horizontal_wrapped(|ui| {
@@ -251,35 +251,34 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         }
         if ui
             .selectable_label(state.three_d, "3D")
-            .on_hover_text("Werkstück im Rohteil, Nullpunkt und Werkzeugrichtung räumlich; Ziehen dreht, Umschalt+Ziehen verschiebt")
+            .on_hover_text(t!("the part in its stock, the work zero and the tool direction in 3D; drag turns, Shift+drag moves"))
             .clicked()
         {
             state.three_d = true;
         }
-        ui.checkbox(&mut state.rapids, "Eilgänge");
-        ui.add_enabled(state.projection == Projection::Top && !state.three_d, egui::Checkbox::new(&mut state.cutter_width, "Fräserbreite"))
-            .on_hover_text("jeder Schnitt so breit wie sein Fräser: ungefähr, was die Bearbeitung wegnimmt");
-        ui.checkbox(&mut state.show_model, "Modell")
-            .on_hover_text("das Werkstück hinter den Bahnen: der in SolidCraft ausgewählte Körper, sonst der Körper des Jobs");
+        ui.checkbox(&mut state.rapids, t!("Rapids"));
+        ui.add_enabled(state.projection == Projection::Top && !state.three_d, egui::Checkbox::new(&mut state.cutter_width, t!("Cutter width")))
+            .on_hover_text(t!("each cut as wide as its cutter: roughly what the operation removes"));
+        ui.checkbox(&mut state.show_model, t!("Model"))
+            .on_hover_text(t!("the part behind the toolpaths: the body selected in SolidCraft, else the job's body"));
         if ui
-            .checkbox(&mut state.simulate, "Simulation")
-            .on_hover_text(
-                "Materialabtrag als Höhenfeld: das Restmaterial nach allen Bearbeitungen, Eilgänge durch Material \
-                 und Schnitte über der Schneidenlänge. Keine Prüfung von Spannmitteln, Halter oder Hinterschnitten.",
-            )
+            .checkbox(&mut state.simulate, t!("Simulation"))
+            .on_hover_text(t!(
+                "Material removal as a height field: the material left after every operation, rapids through material and cuts deeper than the flute length. No check of clamps, holders or undercuts."
+            ))
             .changed()
         {
             toggled = Some(state.simulate);
         }
-        if ui.button("Einpassen").on_hover_text("oder Doppelklick ins Bild").clicked() {
+        if ui.button(t!("Fit")).on_hover_text(t!("or double-click the picture")).clicked() {
             state.fit_again();
         }
     });
     if state.three_d {
         ui.horizontal_wrapped(|ui| {
-            ui.weak("Blick:");
+            ui.weak(t!("View:"));
             for (name, orbit) in Orbit::PRESETS {
-                if ui.selectable_label(state.orbit == orbit, name).clicked() {
+                if ui.selectable_label(state.orbit == orbit, crate::i18n::tr(name)).clicked() {
                     state.orbit = orbit;
                     state.fit_again();
                 }
@@ -297,11 +296,13 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
     if state.show_model {
         ui.horizontal_wrapped(|ui| {
             match &paths.model {
-                Some(mesh) => ui.weak(format!("Modell: {} · {} Dreiecke · Arbeitskoordinaten der Aufspannung", mesh.body, mesh.triangles.len())),
-                None => ui.weak("Modell in SolidCraft auswählen; die Bahnen bleiben unverändert"),
+                Some(mesh) => {
+                    ui.weak(t!("Model: {body} · {n} triangles · work coordinates of the setup", body = mesh.body, n = mesh.triangles.len()))
+                }
+                None => ui.weak(t!("select the model in SolidCraft; the toolpaths stay as they are")),
             };
             if let Some(e) = &paths.model_error {
-                ui.colored_label(Color32::from_rgb(200, 70, 50), format!("Modell: {e}"));
+                ui.colored_label(Color32::from_rgb(200, 70, 50), t!("Model: {e}", e = e));
             }
         });
     }
@@ -346,7 +347,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         let fit = Fit::new(view3d::bounds(paths, state.orbit, &shown), rect, state.zoom, state.pan);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
         view3d::draw(&painter, &fit, state.orbit, paths, &shown, hovered_op, ui.visuals().text_color());
-        let hint = "3D · Ziehen: drehen · Umschalt+Ziehen: verschieben · Rad: zoomen · Doppelklick: einpassen";
+        let hint = t!("3D · drag: turn · Shift+drag: move · wheel: zoom · double-click: fit");
         painter.text(rect.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, hint, FontId::monospace(12.0), ui.visuals().text_color());
         return toggled;
     }
@@ -371,7 +372,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
     }
     draw_zero(&painter, &fit, state.projection);
     let (across, up) = state.projection.names();
-    let mut corner = format!("Raster {} mm", trim(step));
+    let mut corner = t!("grid {step} mm", step = trim(step));
     if let Some(pos) = response.hover_pos() {
         let q = fit.to_plane(pos);
         corner = format!("{across} {:.2}  {up} {:.2}   ·   {corner}", q[0], q[1]);
@@ -384,16 +385,16 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
 /// `None` is a reply without a simulation yet (still loading, or an FCam that has none).
 pub fn simulation_lines(simulation: Option<&Simulation>) -> (String, Vec<String>) {
     let Some(s) = simulation else {
-        return ("Simulation: wird berechnet …".to_owned(), Vec::new());
+        return (t!("Simulation: computing …").to_owned(), Vec::new());
     };
     if let Some(e) = &s.error {
-        return ("Simulation: nicht möglich".to_owned(), vec![format!("Simulation: {e}")]);
+        return (t!("Simulation: not possible").to_owned(), vec![t!("Simulation: {e}", e = e)]);
     }
-    let mut summary = format!("Simulation: {} cm³ abgetragen · Zelle {} mm", trim(s.removed / 1000.0), trim(s.cell));
+    let mut summary = t!("Simulation: {removed} cm³ removed · cell {cell} mm", removed = trim(s.removed / 1000.0), cell = trim(s.cell));
     if !s.complete {
-        summary.push_str(" · unvollständig");
+        summary.push_str(t!(" · incomplete"));
     }
-    summary.push_str(" · Höhenfeld, keine Kollisionsprüfung");
+    summary.push_str(t!(" · height field, no collision check"));
     (summary, s.warnings.clone())
 }
 
@@ -407,11 +408,11 @@ fn legend(ui: &mut egui::Ui, state: &mut ViewState, op: &PathOperation) -> Optio
     let tools: Vec<String> = op.tools.iter().map(|t| format!("T{} Ø{}", t.number, trim(t.diameter))).collect();
     let mut label = format!("{} {}", op.number, op.name);
     if op.skip {
-        label.push_str(" (übersprungen)");
+        label.push_str(t!(" (skipped)"));
     }
     let hint = match &op.error {
-        Some(e) => format!("keine Bahn: {e}"),
-        None if op.skip => "übersprungen: nicht im Programm".to_owned(),
+        Some(e) => t!("no toolpath: {e}", e = e),
+        None if op.skip => t!("skipped: not in the program").to_owned(),
         None => tools.join(", "),
     };
     let response = ui.checkbox(&mut visible, label).on_hover_text(hint);
@@ -423,7 +424,7 @@ fn legend(ui: &mut egui::Ui, state: &mut ViewState, op: &PathOperation) -> Optio
         }
     }
     if op.error.is_some() {
-        ui.colored_label(Color32::from_rgb(200, 70, 50), "keine Bahn");
+        ui.colored_label(Color32::from_rgb(200, 70, 50), t!("no toolpath"));
     }
     response.hovered().then_some(op.number)
 }

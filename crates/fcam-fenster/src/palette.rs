@@ -5,6 +5,7 @@
 //! (blue), program (green), remove (red). Every colour is a tint over the theme's own background,
 //! so it reads in the dark and in the light theme.
 
+use crate::t;
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke};
 
 pub const JOB: Color32 = Color32::from_rgb(70, 130, 220);
@@ -20,15 +21,15 @@ pub const ORDER: Color32 = Color32::from_rgb(130, 130, 140);
 /// The colour of operation entry `entry` and the short name its badge shows.
 pub fn operation(entry: &str) -> (Color32, &'static str) {
     match entry {
-        "sketch" => (Color32::from_rgb(40, 150, 200), "Kontur/Tasche"),
-        "rect" => (Color32::from_rgb(70, 170, 210), "Rechteck"),
-        "model-face" => (Color32::from_rgb(160, 120, 80), "Planfräsen"),
-        "model-holes" => (Color32::from_rgb(200, 70, 150), "Bohrungen"),
-        "hole-pattern" => (Color32::from_rgb(210, 90, 170), "Bohrbild"),
-        "model-bore" => (Color32::from_rgb(140, 90, 210), "Helix/Gewinde"),
-        "sketch-slot" => (Color32::from_rgb(230, 120, 50), "Nut"),
-        "sketch-edge" => (Color32::from_rgb(220, 80, 110), "Fase/Gravur"),
-        _ => (ORDER, "Bearbeitung"),
+        "sketch" => (Color32::from_rgb(40, 150, 200), t!("Contour/pocket")),
+        "rect" => (Color32::from_rgb(70, 170, 210), t!("Rectangle")),
+        "model-face" => (Color32::from_rgb(160, 120, 80), t!("Facing")),
+        "model-holes" => (Color32::from_rgb(200, 70, 150), t!("Holes")),
+        "hole-pattern" => (Color32::from_rgb(210, 90, 170), t!("Hole pattern")),
+        "model-bore" => (Color32::from_rgb(140, 90, 210), t!("Helix/thread")),
+        "sketch-slot" => (Color32::from_rgb(230, 120, 50), t!("Slot")),
+        "sketch-edge" => (Color32::from_rgb(220, 80, 110), t!("Chamfer/engraving")),
+        _ => (ORDER, t!("Operation")),
     }
 }
 

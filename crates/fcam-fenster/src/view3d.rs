@@ -9,6 +9,7 @@
 
 use crate::model::{Paths, Stock};
 use crate::view::{Fit, Shade, colour};
+use crate::{n, t};
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Shape, Stroke, Vec2};
 use std::collections::BTreeSet;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
@@ -42,7 +43,8 @@ impl Orbit {
     /// From the right (+X): Y across, Z up.
     pub const RIGHT: Orbit = Orbit { azimuth: FRAC_PI_2, elevation: 0.0 };
 
-    pub const PRESETS: [(&'static str, Orbit); 4] = [("Iso", Orbit::ISO), ("Oben", Orbit::TOP), ("Vorne", Orbit::FRONT), ("Rechts", Orbit::RIGHT)];
+    pub const PRESETS: [(&'static str, Orbit); 4] =
+        [(n!("Iso"), Orbit::ISO), (n!("Top"), Orbit::TOP), (n!("Front"), Orbit::FRONT), (n!("Right"), Orbit::RIGHT)];
 
     /// The screen's right and up, and the direction to the eye, as unit work vectors.
     pub fn basis(self) -> ([f64; 3], [f64; 3], [f64; 3]) {
@@ -418,13 +420,13 @@ fn draw_tool_arrow(painter: &egui::Painter, fit: &Fit, orbit: Orbit, paths: &Pat
         // Seen straight from above: the tool comes towards the eye.
         painter.circle_stroke(at, 7.0, Stroke::new(2.0, c));
         painter.circle_filled(at, 2.0, c);
-        painter.text(at + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, "Werkzeug", FontId::proportional(11.0), c);
+        painter.text(at + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, t!("Tool"), FontId::proportional(11.0), c);
         return;
     }
     let length = 46.0 * down.length().max(0.4);
     let from = at - down.normalized() * length;
     painter.arrow(from, at - from, Stroke::new(2.5, c));
-    painter.text(from, Align2::CENTER_BOTTOM, "Werkzeug", FontId::proportional(11.0), c);
+    painter.text(from, Align2::CENTER_BOTTOM, t!("Tool"), FontId::proportional(11.0), c);
 }
 
 /// The point the tool arrow ends at: the middle of the stock's top, else of the paths' top.

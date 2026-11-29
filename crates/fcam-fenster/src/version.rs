@@ -4,6 +4,8 @@
 //! window fits the FCam plugin of the same major and minor version (`0.36.x`). A patch release
 //! changes neither the entries nor their data.
 
+use crate::t;
+
 /// This window's version, and so the FCam plugin version it was built with.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -37,15 +39,19 @@ pub fn fit(installed: Option<&str>) -> Fit {
 
 /// The line the window shows: its version, the plugin it fits, the installed one and what to do.
 pub fn line(installed: Option<&str>) -> String {
-    let own = format!("FCam-Fenster {VERSION} · passt zu FCam-Plugin {VERSION}");
+    let own = t!("FCam-Fenster {version} · fits FCam plugin {version}", version = VERSION);
     match (installed, fit(installed)) {
         (None, _) | (_, Fit::Unknown) => own,
-        (Some(v), Fit::Fits) => format!("{own} · installiert: FCam {v} ✔"),
+        (Some(v), Fit::Fits) => t!("{own} · installed: FCam {installed} ✔", own = own, installed = v),
         (Some(v), Fit::PluginOlder) => {
-            format!("{own} · ⚠ installiert ist FCam {v}: in SolidCraft fcam-{VERSION}.zip installieren")
+            t!("{own} · ⚠ FCam {installed} is installed: install fcam-{version}.zip in SolidCraft", own = own, installed = v, version = VERSION)
         }
         (Some(v), Fit::PluginNewer) => {
-            format!("{own} · ⚠ installiert ist FCam {v}: das FCam-Fenster dazu bauen (cargo build --release -p fcam-fenster)")
+            t!(
+                "{own} · ⚠ FCam {installed} is installed: build the FCam-Fenster that fits it (cargo build --release -p fcam-fenster)",
+                own = own,
+                installed = v
+            )
         }
     }
 }
@@ -67,10 +73,10 @@ mod tests {
 
     #[test]
     fn the_line_names_both_versions_and_what_to_do() {
-        assert_eq!(line(None), format!("FCam-Fenster {VERSION} · passt zu FCam-Plugin {VERSION}"));
+        assert_eq!(line(None), format!("FCam-Fenster {VERSION} · fits FCam plugin {VERSION}"));
         assert!(line(Some(VERSION)).ends_with('✔'));
         let old = line(Some("0.1.0"));
-        assert!(old.contains("installiert ist FCam 0.1.0") && old.contains(&format!("fcam-{VERSION}.zip")), "{old}");
+        assert!(old.contains("FCam 0.1.0 is installed") && old.contains(&format!("fcam-{VERSION}.zip")), "{old}");
         assert!(line(Some("99.0.0")).contains("cargo build"));
     }
 }

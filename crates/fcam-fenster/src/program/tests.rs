@@ -12,7 +12,7 @@ fn a_post_reply_becomes_the_program_with_its_check() {
     assert_eq!((p.name.as_str(), p.lines.len(), p.written.as_deref()), ("Platte.ngc", 4, None));
     assert_eq!(p.text(), "%\nG21 G90\nM30\n%\n");
     assert_eq!(p.ending(), Some("ngc"));
-    assert_eq!(p.check, Some((true, "zurückgelesen und mit den Bahnen verglichen: größte Abweichung 0,0004 mm (erlaubt 0,0103 mm)".to_owned())));
+    assert_eq!(p.check, Some((true, "read back and compared with the toolpaths: largest deviation 0.0004 mm (allowed 0.0103 mm)".to_owned())));
     assert_eq!(p.seconds, Some(146.4));
 }
 
@@ -23,15 +23,17 @@ fn a_written_program_says_where_and_one_off_its_paths_says_not_to_run_it() {
     let p = Program::from_reply("Teil", "Rückseite", &reply).unwrap();
     assert_eq!(p.written.as_deref(), Some("cam/teil.h"));
     assert_eq!(p.lines, vec!["G0 X0", "M30"]);
-    assert_eq!(p.check, Some((false, "weicht von den Bahnen ab: größte Abweichung 0,5 mm (erlaubt 0,01 mm): nicht fahren".to_owned())));
+    assert_eq!(p.check, Some((false, "differs from the toolpaths: largest deviation 0.5 mm (allowed 0.01 mm): do not run it".to_owned())));
     // A reply without G-code is no program.
     assert!(Program::from_reply("Teil", "Rückseite", &json!({"file": "teil.h"})).is_none());
 }
 
 #[test]
-fn numbers_read_in_german() {
-    assert_eq!(mm(0.0004), "0,0004");
-    assert_eq!(mm(12.5), "12,5");
+fn numbers_read_in_the_windows_language() {
+    // English here; the German catalog turns the decimal point into a comma (`"."` -> `","`).
+    assert_eq!(crate::i18n::tr_for("de", "."), ",");
+    assert_eq!(mm(0.0004), "0.0004");
+    assert_eq!(mm(12.5), "12.5");
     assert_eq!(mm(3.0), "3");
     assert_eq!(mm(-0.00001), "0");
     assert_eq!(duration(146.4), "2 min 26 s");
@@ -89,7 +91,7 @@ fn a_program_for_a_machine_with_a_whole_folder_brings_its_sheet_and_both_are_wri
     assert_eq!(p.machine_folder.as_deref(), Some(dir.as_path()));
     assert_eq!(p.sheet, Some(("Platte.einrichteblatt.html".to_owned(), "<html>Blatt</html>".to_owned())));
     let what = write_to(&p, &dir).unwrap();
-    assert!(what.ends_with("mit Einrichteblatt"), "{what}");
+    assert!(what.ends_with("with setup sheet"), "{what}");
     assert_eq!(std::fs::read_to_string(dir.join("Platte.ngc")).unwrap(), "G21\nM30\n");
     assert_eq!(std::fs::read_to_string(dir.join("Platte.einrichteblatt.html")).unwrap(), "<html>Blatt</html>");
     std::fs::remove_dir_all(&dir).unwrap();

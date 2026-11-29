@@ -5,6 +5,7 @@
 use crate::control::{Connection, Fcam, control_dir, find_port, read_token};
 use crate::model::{self, Action, Overview};
 use crate::program::Program;
+use crate::t;
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -160,7 +161,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 Request::Lost(_) => {}
                 Request::Act(action) => {
                     let Some(f) = fcam.as_mut() else {
-                        send(Update::Message { ok: false, text: "keine Verbindung zu SolidCraft".to_owned() });
+                        send(Update::Message { ok: false, text: t!("no connection to SolidCraft").to_owned() });
                         continue;
                     };
                     if action.touches_files() {
@@ -182,10 +183,10 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                                     && let Some(folder) = &program.machine_folder
                                 {
                                     match crate::program::write_to(&program, folder) {
-                                        Ok(what) => text.push_str(&format!("; auch {what}")),
+                                        Ok(what) => text.push_str(&t!("; also {what}", what = what)),
                                         Err(e) => {
                                             ok = false;
-                                            text.push_str(&format!("; Maschinenordner: {e}"));
+                                            text.push_str(&t!("; machine folder: {e}", e = e));
                                         }
                                     }
                                 }
@@ -219,7 +220,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 send(Update::Simulation(false));
                 send(Update::Message {
                     ok: false,
-                    text: "Dieses FCam kann noch keine Materialabtragssimulation (ab 0.33); die Bahnen bleiben sichtbar".to_owned(),
+                    text: t!("This FCam has no material removal simulation yet (from 0.33 on); the toolpaths stay visible").to_owned(),
                 });
                 loaded = f.run("overview", overview_params(paths_for.as_ref(), false), None).and_then(|r| model::parse(&r));
             }
@@ -232,7 +233,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 && e.contains("paths")
             {
                 paths_for = None;
-                send(Update::Message { ok: false, text: "Die Bahnen-Ansicht braucht FCam 0.28 oder neuer".to_owned() });
+                send(Update::Message { ok: false, text: t!("The toolpath view needs FCam 0.28 or newer").to_owned() });
                 send(Update::PathsOff);
                 loaded = f.run("overview", overview_params(None, false), None).and_then(|r| model::parse(&r));
             }
@@ -313,7 +314,7 @@ fn load_model(f: &mut Fcam, meshes: &mut MeshCache, overview: &mut Overview) {
     paths.model = None;
     paths.model_error = None;
     let Some(frame) = paths.work_frame else {
-        paths.model_error = Some("diese FCam-Version liefert keinen work_frame für die Modellvorschau".to_owned());
+        paths.model_error = Some(t!("this FCam version gives no work_frame for the model preview").to_owned());
         return;
     };
     let selection = f.conn.call("command", json!({"command": "selection.get", "params": {"detail": true}}));
@@ -325,7 +326,7 @@ fn load_model(f: &mut Fcam, meshes: &mut MeshCache, overview: &mut Overview) {
         }
     };
     if model::assembly_selection(&selection) {
-        paths.model_error = Some("Baugruppen werden in der Modellvorschau noch nicht unterstützt; wähle ein Einzelteil".to_owned());
+        paths.model_error = Some(t!("the model preview does not support assemblies yet; select a single part").to_owned());
         return;
     }
     // Nothing selected: the part the job's operations name, else the design's first body, so the
@@ -352,7 +353,7 @@ fn load_model(f: &mut Fcam, meshes: &mut MeshCache, overview: &mut Overview) {
 
 /// The request connection, the event connection (already subscribed) and the port.
 fn connect(port: Option<u16>) -> Result<(Connection, Connection, u16), String> {
-    let dir = control_dir().ok_or_else(|| "kein Ordner für SolidCrafts Steuerdateien".to_owned())?;
+    let dir = control_dir().ok_or_else(|| t!("no folder for SolidCraft's control files").to_owned())?;
     let port = find_port(&dir, port)?;
     let token = read_token(&dir, port)?;
     let mut conn = Connection::open(port, token.clone())?;
@@ -388,7 +389,7 @@ fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Res
     let reply = match action {
         Action::Edit { entry, form } => f.open_form(entry, form)?,
         _ => {
-            let (entry, params) = action.call().ok_or_else(|| "keine FCam-Aktion".to_owned())?;
+            let (entry, params) = action.call().ok_or_else(|| t!("not an FCam action").to_owned())?;
             let expected = if action.edits() { design } else { None };
             f.run(entry, params, expected)?
         }
@@ -398,13 +399,13 @@ fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Res
 
 /// Whether an error means the connection is gone.
 fn lost(e: &str) -> bool {
-    e.starts_with("Verbindung verloren") || e.starts_with("SolidCraft hat die Verbindung geschlossen")
+    e.starts_with(t!("connection lost")) || e.starts_with(t!("SolidCraft closed the connection"))
 }
 
 /// The status line's text for an error from the app or FCam.
 pub fn explain(e: &str) -> String {
     if e.contains("stale_revision") {
-        return "Die Konstruktion hat sich inzwischen geändert: der Baum ist neu geladen, bitte noch einmal klicken".to_owned();
+        return t!("The design has changed meanwhile: the tree is reloaded, please click again").to_owned();
     }
     e.strip_prefix("FCam: ").unwrap_or(e).to_owned()
 }

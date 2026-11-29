@@ -6,12 +6,15 @@
 //! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG] [--programm JOB/AUFSPANNUNG]`: by default
 //! the most recently started SolidCraft; `--bahnen` opens that setup's toolpath view at once,
 //! `--programm` its G-code program. `fcam-fenster --icon DATEI.ico` writes the window's icon as a
-//! Windows icon file and ends (for a desktop shortcut).
+//! Windows icon file and ends (for a desktop shortcut). `--lang CODE` (`en`, `de`, `auto`) shows the
+//! window in that language for this start; otherwise the language chosen in the window, by default
+//! "automatic" (SolidCraft's language, else the system's, else English).
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod app;
 mod control;
+mod i18n;
 mod icon;
 mod model;
 mod palette;
@@ -29,6 +32,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    let choice = setup_value("--lang", std::env::args().skip(1)).unwrap_or_else(i18n::saved_choice);
+    i18n::apply(&choice);
     let port = port_arg(std::env::args().skip(1));
     let paths = paths_arg(std::env::args().skip(1));
     let program = setup_arg("--programm", std::env::args().skip(1));
@@ -40,7 +45,7 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(icon::window())),
         ..Default::default()
     };
-    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program)))))
+    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program, choice)))))
 }
 
 /// `--port N` or `--port=N` among the arguments.

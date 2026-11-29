@@ -10,7 +10,8 @@ the folder named per task. Put the task text below into the review prompt.
 
 - Every user-visible string of `crates/fcam-fenster/src/**` comes from
   `crates/fcam-fenster/locales/*.json`; list literal German or English UI text still in code.
-- `de.json` and `en.json` have the same keys and placeholders; list differences.
+- English is the source text in the code; `de.json` maps it to German. List German entries whose
+  meaning differs from the English, and English that is unclear or inconsistent.
 - English: natural, consistent with the term table in `HANDOFF_CODEX_PLUGIN_ENGLISH.md`; German
   unchanged in meaning from before.
 - Language choice: "automatic" follows SolidCraft's language, else the system's, else English;

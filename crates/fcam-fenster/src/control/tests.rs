@@ -94,7 +94,7 @@ fn an_unknown_fcam_command_runs_the_entry_from_the_installed_folder() {
 fn the_port_and_token_files_are_read_and_checked() {
     let dir = std::env::temp_dir().join(format!("fcam-fenster-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(find_port(&dir, None).unwrap_err().contains("keine laufende SolidCraft"));
+    assert!(find_port(&dir, None).unwrap_err().contains("no running SolidCraft"));
     std::fs::write(dir.join("current.port"), "27882\n").unwrap();
     assert_eq!(find_port(&dir, None), Ok(27882));
     assert_eq!(find_port(&dir, Some(27879)), Ok(27879), "a given port wins");
@@ -109,7 +109,7 @@ fn the_port_and_token_files_are_read_and_checked() {
 
 #[test]
 fn a_missing_fcam_is_said() {
-    assert!(approval_of(&json!({"tools": []})).unwrap_err().contains("nicht installiert"));
+    assert!(approval_of(&json!({"tools": []})).unwrap_err().contains("not installed"));
     assert_eq!(approval_of(&json!({"tools": [{"approval": "A"}]})), Ok("A".to_owned()));
 }
 

@@ -166,7 +166,7 @@ fn the_simulation_is_off_until_the_user_asks_for_it() {
 fn the_simulation_summary_names_volume_cell_and_its_limits() {
     let sim = Simulation { cell: 0.25, removed: 12_345.0, complete: true, ..Simulation::default() };
     let (summary, problems) = simulation_lines(Some(&sim));
-    assert_eq!(summary, "Simulation: 12.345 cm³ abgetragen · Zelle 0.25 mm · Höhenfeld, keine Kollisionsprüfung");
+    assert_eq!(summary, "Simulation: 12.345 cm³ removed · cell 0.25 mm · height field, no collision check");
     assert!(problems.is_empty());
 }
 
@@ -180,7 +180,7 @@ fn an_incomplete_simulation_says_so_and_shows_its_warnings() {
         ..Simulation::default()
     };
     let (summary, problems) = simulation_lines(Some(&sim));
-    assert!(summary.contains("unvollständig"), "{summary}");
+    assert!(summary.contains("incomplete"), "{summary}");
     assert_eq!(problems, vec!["Bearbeitung 2 (Tasche): 3 Eilgänge durch Material".to_owned()]);
 }
 
@@ -188,9 +188,9 @@ fn an_incomplete_simulation_says_so_and_shows_its_warnings() {
 fn a_failed_simulation_shows_why_and_no_volume() {
     let sim = Simulation { error: Some("kein Rohteil".into()), ..Simulation::default() };
     let (summary, problems) = simulation_lines(Some(&sim));
-    assert_eq!(summary, "Simulation: nicht möglich");
+    assert_eq!(summary, "Simulation: not possible");
     assert_eq!(problems, vec!["Simulation: kein Rohteil".to_owned()]);
-    assert_eq!(simulation_lines(None).0, "Simulation: wird berechnet …");
+    assert_eq!(simulation_lines(None).0, "Simulation: computing …");
 }
 
 #[test]

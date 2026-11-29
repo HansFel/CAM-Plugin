@@ -273,6 +273,17 @@ operation silently cuts with another tool. The reply names the operations in `re
 FCam-Fenster has "Nummer ändern …" on every tool. Designs that are not open keep the old number
 of a renumbered machine tool.
 
+From FCam 0.39.5 FCam-Fenster speaks English and German. The English text in the code is the
+source; `crates/fcam-fenster/locales/de.json` maps each English text to its German (a test checks
+that every text of the code is there, with the same `{placeholders}`, and nothing else), and a
+further language is one more file and one line in `crates/fcam-fenster/src/i18n.rs`. The 🌐 list
+at the top of the window chooses the language; "Automatic", the default, takes SolidCraft's
+language (Preferences › General › Language), and when SolidCraft follows the system, the system's,
+else English. The choice is kept in `%APPDATA%\FCam\fenster.json` (`~/.config/fcam/fenster.json`),
+and `--lang en|de|auto` overrides it for one start. Numbers follow the language (`0.5` / `0,5`).
+What the plugin itself writes (the tree's lines, the plugin's messages) stays in the plugin's
+language until the plugin is localised too.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

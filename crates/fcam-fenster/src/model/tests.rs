@@ -32,7 +32,7 @@ fn the_model_mesh_is_checked_before_it_is_drawn() {
     assert_eq!((mesh.body.as_str(), mesh.positions.len(), mesh.triangles.len()), ("Box", 3, 1));
     let mut bad = reply.clone();
     bad["triangles"] = json!([[0, 1, 3]]);
-    assert!(BodyMesh::from_reply(&bad).unwrap_err().contains("fehlenden Punkt"));
+    assert!(BodyMesh::from_reply(&bad).unwrap_err().contains("missing point"));
     let mut bad = reply.clone();
     bad["positions"] = json!([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, f64::NAN, 0.0]]);
     assert!(BodyMesh::from_reply(&bad).is_err());
@@ -53,12 +53,12 @@ fn guided_forms_never_reuse_a_job_or_setup_name() {
 
     let job = &overview.jobs[0];
     let setup = new_setup_form(job);
-    assert_eq!((setup["name"].as_str(), setup["post"].as_str()), (Some("Aufspannung 2"), Some("fanuc")));
+    assert_eq!((setup["name"].as_str(), setup["post"].as_str()), (Some("Setup 1"), Some("fanuc")), "the first free English name");
     assert_eq!(new_operation_form(job), json!({"job": "Platte", "add": true}));
 
     let mut with_second = job.clone();
-    with_second.setups.push(Setup { name: "Aufspannung 2".into(), ..Setup::default() });
-    assert_eq!(new_setup_form(&with_second)["name"], "Aufspannung 3");
+    with_second.setups.push(Setup { name: "Setup 1".into(), ..Setup::default() });
+    assert_eq!(new_setup_form(&with_second)["name"], "Setup 2");
 }
 
 fn sample() -> Value {
@@ -92,10 +92,10 @@ fn an_older_fcam_or_another_format_is_said() {
     assert!(parse(&json!({"Übersicht": []})).unwrap_err().contains("FCam 0.26"));
     let mut v = sample();
     v["data"]["format"] = json!("other");
-    assert!(parse(&v).unwrap_err().contains("Format"));
+    assert!(parse(&v).unwrap_err().contains("format"));
     let mut v = sample();
     v["data"]["version"] = json!(2);
-    assert!(parse(&v).unwrap_err().contains("neueren FCam"));
+    assert!(parse(&v).unwrap_err().contains("newer FCam"));
 }
 
 #[test]
@@ -113,16 +113,21 @@ fn each_action_is_the_job_entrys_fields() {
     let show = Action::Show { job: job.clone(), setup: setup.clone() };
     assert_eq!(show.call(), Some(("job", json!({"job": "Platte", "setup": "Aufspannung 1", "kind": "post", "save": false}))));
     assert!(!show.edits());
-    assert_eq!(show.done(&json!({"gcode": ["G0 X0", "M30"]})), "Programm erzeugt (2 Zeilen), nicht gespeichert");
+    assert_eq!(show.done(&json!({"gcode": ["G0 X0", "M30"]})), "program made (2 lines), not saved");
     assert!(!post.edits() && mv.edits() && Action::Remove { job: job.clone(), setup, number: 1 }.edits());
     let edit = Action::Edit { entry: "rect".into(), form: json!({}) };
     assert_eq!(edit.call(), None);
     assert!(!edit.touches_files() && Action::Edit { entry: "machine".into(), form: json!({}) }.touches_files());
-    assert_eq!(post.done(&json!({"file": "Platte.ngc"})), "Programm geschrieben: cam/Platte.ngc");
+    assert_eq!(post.done(&json!({"file": "Platte.ngc"})), "program written: cam/Platte.ngc");
     assert!(post.done(&json!({"file_note": "ohne Ordner"})).contains("ohne Ordner"));
     assert_eq!(
         post.done(&json!({"file": "Platte.ngc", "sheet": "Platte.einrichteblatt.html"})),
-        "Programm geschrieben: cam/Platte.ngc, Einrichteblatt cam/Platte.einrichteblatt.html"
+        "program written: cam/Platte.ngc, setup sheet cam/Platte.einrichteblatt.html"
+    );
+    assert_eq!(
+        post.done(&json!({"file": "Platte.ngc", "machine_file": "Fräse/Platte.ngc"})),
+        "program written: cam/Platte.ngc, also cam/Fräse/Platte.ngc",
+        "the copy in the machine's own folder"
     );
     assert!(
         post.done(&json!({"file": "Platte.ngc", "sheet_note": "Einrichteblatt nicht gespeichert"})).ends_with("; Einrichteblatt nicht gespeichert")
@@ -177,10 +182,10 @@ fn a_job_is_copied_or_renamed_with_the_job_entry() {
     let copy = Action::CopyJob { job: "Platte".into(), name: "Platte 2".into() };
     assert_eq!(copy.call(), Some(("job", json!({"job": "Platte", "kind": "copy", "name": "Platte 2"}))));
     assert!(copy.edits());
-    assert_eq!(copy.done(&json!({})), "Job „Platte“ als „Platte 2“ kopiert");
+    assert_eq!(copy.done(&json!({})), "job “Platte” copied as “Platte 2”");
     let rename = Action::RenameJob { job: "Platte".into(), name: "Deckel".into() };
     assert_eq!(rename.call().unwrap().1["kind"], "rename_job");
-    assert_eq!(free_job_name(&parse(&sample()).unwrap(), "Platte"), "Platte Kopie");
+    assert_eq!(free_job_name(&parse(&sample()).unwrap(), "Platte"), "Platte copy");
 }
 
 #[test]
@@ -188,11 +193,11 @@ fn tools_and_machines_copy_between_jobs_machines_setups_and_the_library() {
     let into_job = Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job("Platte".into()), only: Some(7) };
     assert_eq!(into_job.call(), Some(("tool", json!({"action": "copy", "ziel": "job", "job": "Platte", "only": 7}))));
     assert!(into_job.edits() && !into_job.touches_files(), "a job is in the design");
-    assert_eq!(into_job.done(&json!({"copied": [7]})), "T7 aus Werkzeugbibliothek nach Job „Platte“ kopiert");
+    assert_eq!(into_job.done(&json!({"copied": [7]})), "T7 copied from tool library to Job “Platte”");
     let set = Action::CopyTools { from: ToolOwner::Job("Platte".into()), to: ToolOwner::Machine("Fräse".into()), only: None };
     assert_eq!(set.call(), Some(("tool", json!({"action": "copy", "from_job": "Platte", "ziel": "machine", "machine": "Fräse"}))));
     assert!(!set.edits() && set.touches_files(), "the machine list is a file");
-    assert_eq!(set.done(&json!({"copied": [1, 2]})), "2 Werkzeuge aus Job „Platte“ nach Maschine „Fräse“ kopiert");
+    assert_eq!(set.done(&json!({"copied": [1, 2]})), "2 tools copied from Job “Platte” to Machine “Fräse”");
     let back = Action::CopyTools { from: ToolOwner::Machine("Fräse".into()), to: ToolOwner::Library, only: None };
     assert_eq!(back.call(), Some(("tool", json!({"action": "copy", "from_machine": "Fräse", "ziel": "library"}))));
 
@@ -292,7 +297,7 @@ fn a_simulated_stock_naming_a_missing_point_is_dropped_and_said() {
     let sim = paths.simulation.unwrap();
     assert!(sim.mesh.is_none(), "unchecked host indices are never drawn");
     assert_eq!(sim.removed, 2000.0, "the numbers still show");
-    assert!(sim.warnings.iter().any(|w| w.contains("fehlenden Punkt")), "{:?}", sim.warnings);
+    assert!(sim.warnings.iter().any(|w| w.contains("missing point")), "{:?}", sim.warnings);
     let empty = parse(&simulated(json!({"positions": [], "triangles": []}))).unwrap();
     assert!(empty.paths.unwrap().simulation.unwrap().mesh.is_none());
 }
@@ -362,12 +367,12 @@ fn renumbering_a_tool_asks_fcam_for_its_owner_and_says_how_many_operations_follo
     assert_eq!(entry, "tool");
     assert_eq!(fields, json!({"action": "renumber", "number": 3, "to_number": 5, "ziel": "job", "job": "Platte"}));
     assert!(job.edits() && !job.touches_files());
-    assert_eq!(job.done(&json!({"renumbered": {"operations": ["1", "2"]}})), "Job „Platte“: T3 ist jetzt T5, 2 Bearbeitungen umgestellt");
+    assert_eq!(job.done(&json!({"renumbered": {"operations": ["1", "2"]}})), "Job “Platte”: T3 is now T5, 2 operations changed");
     let machine = Action::RenumberTool { owner: ToolOwner::Machine("Fräse".into()), from: 1, to: 2 };
     assert_eq!(machine.call().unwrap().1["machine"], "Fräse");
     assert!(machine.edits() && machine.touches_files(), "the machine list and the jobs on it");
     let library = Action::RenumberTool { owner: ToolOwner::Library, from: 1, to: 2 };
     assert_eq!(library.call().unwrap().1["ziel"], "library");
     assert!(!library.edits() && library.touches_files());
-    assert_eq!(library.done(&json!({"renumbered": {"operations": []}})), "Werkzeugbibliothek: T1 ist jetzt T2");
+    assert_eq!(library.done(&json!({"renumbered": {"operations": []}})), "tool library: T1 is now T2");
 }

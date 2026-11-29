@@ -6,6 +6,7 @@
 //! each reply is one line `{"id", "ok", "result"}` or `{"id", "ok": false, "error"}`. A connection
 //! that sent `control.subscribe` also gets event lines `{"event", "params"}` without an id.
 
+use crate::t;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -40,12 +41,12 @@ pub fn find_port(dir: &Path, given: Option<u16>) -> Result<u16, String> {
         return Ok(port);
     }
     let text = std::fs::read_to_string(dir.join("current.port"))
-        .map_err(|_| "keine laufende SolidCraft gefunden (Einstellungen › Assistent › „Let AI agents connect“ muss an sein)".to_owned())?;
+        .map_err(|_| t!("no running SolidCraft found (Preferences › Assistant › “Let AI agents connect” must be on)").to_owned())?;
     parse_port(&text)
 }
 
 pub fn parse_port(text: &str) -> Result<u16, String> {
-    text.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| format!("`current.port` nennt keinen Port: {:?}", text.trim()))
+    text.trim().parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| t!("`current.port` names no port: {text}", text = format!("{:?}", text.trim())))
 }
 
 /// The launch's token for `port`: `SOLIDCRAFT_CONTROL_TOKEN`, else the token file.
@@ -54,9 +55,9 @@ pub fn read_token(dir: &Path, port: u16) -> Result<String, String> {
         return Ok(token.trim().to_owned());
     }
     let path = dir.join(format!("{port}.token"));
-    let token = std::fs::read_to_string(&path).map_err(|e| format!("Token `{}` nicht lesbar: {e}", path.display()))?;
+    let token = std::fs::read_to_string(&path).map_err(|e| t!("token `{path}` not readable: {e}", path = path.display(), e = e))?;
     let token = token.trim().to_owned();
-    if token.is_empty() { Err(format!("Token `{}` ist leer", path.display())) } else { Ok(token) }
+    if token.is_empty() { Err(t!("token `{path}` is empty", path = path.display())) } else { Ok(token) }
 }
 
 /// One authenticated connection. Requests go one at a time; event lines that arrive while
@@ -71,7 +72,7 @@ pub struct Connection {
 
 impl Connection {
     pub fn open(port: u16, token: String) -> Result<Connection, String> {
-        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("SolidCraft auf Port {port} nicht erreichbar: {e}"))?;
+        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| t!("SolidCraft on port {port} not reachable: {e}", port = port, e = e))?;
         stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(|e| e.to_string())?;
         let writer = stream.try_clone().map_err(|e| e.to_string())?;
         Ok(Connection { reader: BufReader::new(stream), writer, token: Some(token), next_id: 1, events: Vec::new() })
@@ -87,7 +88,7 @@ impl Connection {
         }
         let mut line = request.to_string();
         line.push('\n');
-        self.writer.write_all(line.as_bytes()).map_err(|e| format!("Verbindung verloren: {e}"))?;
+        self.writer.write_all(line.as_bytes()).map_err(|e| t!("connection lost: {e}", e = e))?;
         loop {
             let msg = self.read_line()?;
             if msg.get("event").is_some() && msg.get("id").is_none() {
@@ -121,11 +122,11 @@ impl Connection {
 
     fn read_line(&mut self) -> Result<Value, String> {
         let mut line = String::new();
-        let n = self.reader.read_line(&mut line).map_err(|e| format!("Verbindung verloren: {e}"))?;
+        let n = self.reader.read_line(&mut line).map_err(|e| t!("connection lost: {e}", e = e))?;
         if n == 0 {
-            return Err("SolidCraft hat die Verbindung geschlossen".to_owned());
+            return Err(t!("SolidCraft closed the connection").to_owned());
         }
-        serde_json::from_str(&line).map_err(|e| format!("unlesbare Antwort von SolidCraft: {e}"))
+        serde_json::from_str(&line).map_err(|e| t!("unreadable reply from SolidCraft: {e}", e = e))
     }
 }
 
@@ -135,7 +136,7 @@ pub fn reply_result(msg: Value) -> Result<Value, String> {
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     } else {
         let error =
-            msg.get("error").map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned)).unwrap_or_else(|| "unbekannter Fehler".to_owned());
+            msg.get("error").map(|e| e.as_str().map_or_else(|| e.to_string(), str::to_owned)).unwrap_or_else(|| t!("unknown error").to_owned());
         Err(error)
     }
 }
@@ -248,7 +249,7 @@ pub fn approval_of(reply: &Value) -> Result<String, String> {
         .and_then(Value::as_array)
         .and_then(|tools| tools.iter().find_map(|t| t.get("approval").and_then(Value::as_str)))
         .map(str::to_owned)
-        .ok_or_else(|| "FCam ist in dieser SolidCraft nicht installiert oder nicht aktiviert".to_owned())
+        .ok_or_else(|| t!("FCam is not installed or not enabled in this SolidCraft").to_owned())
 }
 
 #[cfg(test)]

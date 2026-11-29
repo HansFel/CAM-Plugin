@@ -2,6 +2,7 @@
 //! `fcam-overview` version 1; FCam 0.28 adds one setup's toolpaths with `paths`), and the FCam
 //! calls the window's buttons make.
 
+use crate::t;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -139,13 +140,13 @@ impl StockMesh {
     /// Bounds and validates host-provided display geometry before fitting or drawing it.
     pub fn validate(&self) -> Result<(), String> {
         if self.positions.is_empty() || self.positions.len() > 8192 || self.triangles.len() > 4096 {
-            return Err("Simulationsnetz ist leer oder überträgt das zulässige Maß".to_owned());
+            return Err(t!("Simulation mesh is empty or exceeds the allowed size").to_owned());
         }
         if self.positions.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("Simulationsnetz enthält einen nicht endlichen Punkt".to_owned());
+            return Err(t!("Simulation mesh has a point that is not finite").to_owned());
         }
         if self.triangles.iter().flatten().any(|i| (*i as usize) >= self.positions.len()) {
-            return Err("Simulationsnetz verweist auf einen fehlenden Punkt".to_owned());
+            return Err(t!("Simulation mesh refers to a missing point").to_owned());
         }
         Ok(())
     }
@@ -164,18 +165,18 @@ pub struct BodyMesh {
 impl BodyMesh {
     /// Validates the bounded `model.mesh` reply instead of trusting host-provided indices.
     pub fn from_reply(reply: &Value) -> Result<BodyMesh, String> {
-        let mesh: BodyMesh = serde_json::from_value(reply.clone()).map_err(|e| format!("Modellnetz unlesbar: {e}"))?;
+        let mesh: BodyMesh = serde_json::from_value(reply.clone()).map_err(|e| t!("Model mesh not readable: {e}", e = e))?;
         if mesh.frame != "component-local-mm" {
-            return Err(format!("unbekanntes Koordinatensystem `{}`", mesh.frame));
+            return Err(t!("unknown coordinate frame `{frame}`", frame = mesh.frame));
         }
         if mesh.positions.is_empty() || mesh.positions.len() > 8192 || mesh.triangles.len() > 16384 {
-            return Err("Modellnetz ist leer oder überträgt das zulässige Maß".to_owned());
+            return Err(t!("Model mesh is empty or exceeds the allowed size").to_owned());
         }
         if mesh.positions.iter().flatten().any(|v| !v.is_finite()) {
-            return Err("Modellnetz enthält einen nicht endlichen Punkt".to_owned());
+            return Err(t!("Model mesh has a point that is not finite").to_owned());
         }
         if mesh.triangles.iter().flatten().any(|i| (*i as usize) >= mesh.positions.len()) {
-            return Err("Modellnetz verweist auf einen fehlenden Punkt".to_owned());
+            return Err(t!("Model mesh refers to a missing point").to_owned());
         }
         Ok(mesh)
     }
@@ -378,9 +379,9 @@ impl ToolOwner {
     /// What a menu says of it.
     pub fn label(&self) -> String {
         match self {
-            ToolOwner::Job(j) => format!("Job „{j}“"),
-            ToolOwner::Machine(m) => format!("Maschine „{m}“"),
-            ToolOwner::Library => "Werkzeugbibliothek".to_owned(),
+            ToolOwner::Job(j) => t!("Job “{name}”", name = j),
+            ToolOwner::Machine(m) => t!("Machine “{name}”", name = m),
+            ToolOwner::Library => t!("tool library").to_owned(),
         }
     }
 
@@ -395,14 +396,14 @@ impl ToolOwner {
 /// The overview from an `overview` result; an older FCam (no `data`) or another format is said.
 pub fn parse(result: &Value) -> Result<Overview, String> {
     let Some(data) = result.get("data") else {
-        return Err("dieses FCam liefert keine Baumdaten: FCam 0.26 oder neuer installieren".to_owned());
+        return Err(t!("this FCam gives no tree data: install FCam 0.26 or newer").to_owned());
     };
-    let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| format!("Baumdaten unlesbar: {e}"))?;
+    let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| t!("tree data not readable: {e}", e = e))?;
     if overview.format != FORMAT {
-        return Err(format!("Baumdaten im falschen Format `{}`", overview.format));
+        return Err(t!("tree data in the wrong format `{format}`", format = overview.format));
     }
     if overview.version > VERSION {
-        return Err(format!("Baumdaten von einem neueren FCam (Version {}): FCam-Fenster erneuern", overview.version));
+        return Err(t!("tree data from a newer FCam (version {version}): update FCam-Fenster", version = overview.version));
     }
     // A simulated stock that fails its bounds is dropped and said so; the tree, the toolpaths and
     // the simulation's numbers still show. Nothing draws host indices it has not checked.
@@ -455,10 +456,10 @@ pub fn new_job_form(overview: &Overview) -> Value {
 /// A name for a copy of job `job` no job of the design has: `<job> Kopie`, then `<job> Kopie 2`, ...
 pub fn free_job_name(overview: &Overview, job: &str) -> String {
     let taken = |name: &str| overview.jobs.iter().any(|j| j.name.eq_ignore_ascii_case(name));
-    let mut name = format!("{job} Kopie");
+    let mut name = t!("{job} copy", job = job);
     let mut n = 2u32;
     while taken(&name) {
-        name = format!("{job} Kopie {n}");
+        name = t!("{job} copy {n}", job = job, n = n);
         n = n.saturating_add(1);
     }
     name
@@ -468,7 +469,7 @@ pub fn free_job_name(overview: &Overview, job: &str) -> String {
 pub fn new_setup_form(job: &Job) -> Value {
     let mut n = 1usize;
     let name = loop {
-        let candidate = format!("Aufspannung {n}");
+        let candidate = t!("Setup {n}", n = n);
         if !job.setups.iter().any(|s| s.name == candidate) {
             break candidate;
         }
@@ -725,65 +726,72 @@ impl Action {
     /// What the status line says once it is done.
     pub fn done(&self, result: &Value) -> String {
         match self {
-            Action::Edit { .. } => "Formular in SolidCraft geöffnet".to_owned(),
-            Action::Skip { number, skip: true, .. } => format!("Bearbeitung {number} übersprungen"),
-            Action::Skip { number, skip: false, .. } => format!("Bearbeitung {number} wieder dabei"),
-            Action::Move { number, to, .. } => format!("Bearbeitung {number} an Stelle {to}"),
-            Action::Remove { number, .. } => format!("Bearbeitung {number} entfernt"),
-            Action::RemoveTool { job: Some(job), number } => format!("T{number} aus dem Job „{job}“ entfernt"),
-            Action::RemoveTool { job: None, number } => format!("T{number} aus der Werkzeugbibliothek entfernt"),
-            Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
-            Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
-            Action::SetTool { number, tool, .. } => format!("Bearbeitung {number} fräst jetzt mit T{tool}"),
-            Action::DeleteJob { job } => format!("Job „{job}“ gelöscht (Rückgängig in SolidCraft holt ihn zurück)"),
-            Action::CopyJob { job, name } => format!("Job „{job}“ als „{name}“ kopiert"),
-            Action::RenameJob { job, name } => format!("Job „{job}“ heißt jetzt „{name}“"),
+            Action::Edit { .. } => t!("form opened in SolidCraft").to_owned(),
+            Action::Skip { number, skip: true, .. } => t!("operation {number} skipped", number = number),
+            Action::Skip { number, skip: false, .. } => t!("operation {number} included again", number = number),
+            Action::Move { number, to, .. } => t!("operation {number} moved to place {to}", number = number, to = to),
+            Action::Remove { number, .. } => t!("operation {number} removed", number = number),
+            Action::RemoveTool { job: Some(job), number } => t!("T{number} removed from job “{job}”", number = number, job = job),
+            Action::RemoveTool { job: None, number } => t!("T{number} removed from the tool library", number = number),
+            Action::RemoveMachine { name } => t!("machine “{name}” removed", name = name),
+            Action::Current { setup, .. } => t!("“{setup}” is the current setup", setup = setup),
+            Action::SetTool { number, tool, .. } => t!("operation {number} now cuts with T{tool}", number = number, tool = tool),
+            Action::DeleteJob { job } => t!("job “{job}” deleted (Undo in SolidCraft brings it back)", job = job),
+            Action::CopyJob { job, name } => t!("job “{job}” copied as “{name}”", job = job, name = name),
+            Action::RenameJob { job, name } => t!("job “{job}” is now called “{name}”", job = job, name = name),
             Action::SetMachine { job, machine: Some(m) } => {
-                format!("Job „{job}“ läuft jetzt auf „{m}“; alle Aufspannungen schreiben für ihre Steuerung")
+                t!("job “{job}” now runs on “{machine}”; every setup posts for its control", job = job, machine = m)
             }
-            Action::SetMachine { job, machine: None } => format!("Job „{job}“ hat keine Maschine mehr"),
+            Action::SetMachine { job, machine: None } => t!("job “{job}” has no machine any more", job = job),
             Action::SetSetupMachine { setup, machine: Some(m), .. } => {
-                format!("„{setup}“ läuft jetzt auf „{m}“, mit ihrer Steuerung und ihrem Werkzeugsatz")
+                t!("“{setup}” now runs on “{machine}”, with its control and its tool set", setup = setup, machine = m)
             }
-            Action::SetSetupMachine { setup, machine: None, .. } => format!("„{setup}“ läuft wieder auf der Maschine des Jobs"),
-            Action::RemoveMachineTool { machine, number } => format!("T{number} aus dem Werkzeugsatz von „{machine}“ entfernt"),
+            Action::SetSetupMachine { setup, machine: None, .. } => t!("“{setup}” runs on the job's machine again", setup = setup),
+            Action::RemoveMachineTool { machine, number } => {
+                t!("T{number} removed from the tool set of “{machine}”", number = number, machine = machine)
+            }
             Action::CopyTools { from, to, only } => {
                 let what = match only {
                     Some(n) => format!("T{n}"),
                     None => match result.get("copied").and_then(Value::as_array) {
-                        Some(list) => format!("{} Werkzeuge", list.len()),
-                        None => "die Werkzeuge".to_owned(),
+                        Some(list) => t!("{n} tools", n = list.len()),
+                        None => t!("the tools").to_owned(),
                     },
                 };
-                format!("{what} aus {} nach {} kopiert", from.label(), to.label())
+                t!("{what} copied from {from} to {to}", what = what, from = from.label(), to = to.label())
             }
-            Action::CopyMachine { from, name } => format!("Maschine „{name}“ als Kopie von „{from}“ angelegt"),
+            Action::CopyMachine { from, name } => t!("machine “{name}” added as a copy of “{from}”", name = name, from = from),
             Action::RenumberTool { owner, from, to } => {
                 let ops = result.pointer("/renumbered/operations").and_then(Value::as_array).map_or(0, Vec::len);
                 let follow = match ops {
                     0 => String::new(),
-                    1 => ", 1 Bearbeitung umgestellt".to_owned(),
-                    n => format!(", {n} Bearbeitungen umgestellt"),
+                    1 => t!(", 1 operation changed").to_owned(),
+                    n => t!(", {n} operations changed", n = n),
                 };
-                format!("{}: T{from} ist jetzt T{to}{follow}", owner.label())
+                t!("{owner}: T{from} is now T{to}{follow}", owner = owner.label(), from = from, to = to, follow = follow)
             }
             Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
-                Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
-                None => "Programm erzeugt, nicht gespeichert".to_owned(),
+                Some(lines) => t!("program made ({n} lines), not saved", n = lines.len()),
+                None => t!("program made, not saved").to_owned(),
             },
             Action::Post { .. } => match result.get("file").and_then(Value::as_str) {
                 Some(file) => {
                     // FCam 0.29 on writes the setup sheet beside it.
                     let sheet = match (result.get("sheet").and_then(Value::as_str), result.get("sheet_note").and_then(Value::as_str)) {
-                        (Some(sheet), _) => format!(", Einrichteblatt cam/{sheet}"),
+                        (Some(sheet), _) => t!(", setup sheet cam/{sheet}", sheet = sheet),
                         (None, Some(note)) => format!("; {note}"),
                         (None, None) => String::new(),
                     };
-                    format!("Programm geschrieben: cam/{file}{sheet}")
+                    let machine = match (result.get("machine_file").and_then(Value::as_str), result.get("machine_note").and_then(Value::as_str)) {
+                        (Some(copy), _) => t!(", also cam/{copy}", copy = copy),
+                        (None, Some(note)) => format!("; {note}"),
+                        (None, None) => String::new(),
+                    };
+                    t!("program written: cam/{file}{sheet}{machine}", file = file, sheet = sheet, machine = machine)
                 }
                 None => {
-                    let note = result.get("file_note").and_then(Value::as_str).unwrap_or("nicht in den Ordner geschrieben");
-                    format!("Programm erzeugt, aber {note}")
+                    let note = result.get("file_note").and_then(Value::as_str).unwrap_or(t!("not written into the folder"));
+                    t!("program made, but {note}", note = note)
                 }
             },
         }

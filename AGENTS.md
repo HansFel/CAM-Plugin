@@ -22,8 +22,10 @@ alter a toolpath or a program needs a test that pins the motion, not only the te
 
 - Code, comments, identifiers, commit messages from now on, `README.md` and the user guide:
   **English**.
-- FCam-Fenster's UI text lives in `crates/fcam-fenster/locales/<lang>.json` (German and English
-  first). Every user-visible string goes through the catalog; no literal UI text in code.
+- FCam-Fenster's UI text is English in the code, always through `t!("…")` (or `n!("…")` in a
+  `const`, shown with `i18n::tr`); `crates/fcam-fenster/locales/<lang>.json` maps each English text
+  to its translation. The test `every_catalog_translates_exactly_the_texts_of_the_code...` fails
+  for a text without translation, so add the German with every new or changed text.
 - The plugin speaks English (manifest titles, descriptions, messages). See
   `docs/ai/HANDOFF_CODEX_PLUGIN_ENGLISH.md` for the plan to localise its messages.
 
