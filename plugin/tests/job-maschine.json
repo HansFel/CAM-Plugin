@@ -1,0 +1,8 @@
+{
+  "entry": "job",
+  "description": "Der Job läuft auf der Fräse aus der Maschinenliste im cam-Ordner.",
+  "design": "fixtures/platte-kontur.sc",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": true, "from": "fixtures/cam"}]},
+  "params": {"job": "Platte", "kind": "machine", "machine": "Fräse"},
+  "expect": {"reply": {"result": {"machine": "Fräse"}}}
+}

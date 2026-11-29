@@ -71,13 +71,30 @@ fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
         lines: vec!["G21".into(), "M30".into()],
         check: None,
         seconds: None,
+        sheet: None,
+        machine_folder: None,
     };
-    let path = write_to(&program, &dir.join("neu")).expect("written, the folder made");
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap(),
-        "G21
-M30
-"
-    );
+    let what = write_to(&program, &dir.join("neu")).expect("written, the folder made");
+    assert_eq!(what, dir.join("neu").join("Platte.ngc").display().to_string());
+    assert_eq!(std::fs::read_to_string(dir.join("neu").join("Platte.ngc")).unwrap(), "G21\nM30\n");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_program_for_a_machine_with_a_whole_folder_brings_its_sheet_and_both_are_written_there() {
+    let dir = std::env::temp_dir().join(format!("fcam-fenster-blatt-{}", std::process::id()));
+    let reply = json!({"gcode": ["G21", "M30"], "program_file": "Platte.ngc", "file": "Platte.ngc",
+        "machine_folder": dir.to_str().unwrap(), "sheet_file": "Platte.einrichteblatt.html", "sheet_html": "<html>Blatt</html>"});
+    let p = Program::from_reply("Platte", "Oben", &reply).unwrap();
+    assert_eq!(p.machine_folder.as_deref(), Some(dir.as_path()));
+    assert_eq!(p.sheet, Some(("Platte.einrichteblatt.html".to_owned(), "<html>Blatt</html>".to_owned())));
+    let what = write_to(&p, &dir).unwrap();
+    assert!(what.ends_with("mit Einrichteblatt"), "{what}");
+    assert_eq!(std::fs::read_to_string(dir.join("Platte.ngc")).unwrap(), "G21\nM30\n");
+    assert_eq!(std::fs::read_to_string(dir.join("Platte.einrichteblatt.html")).unwrap(), "<html>Blatt</html>");
+    std::fs::remove_dir_all(&dir).unwrap();
+    // A folder name in `cam` is FCam's own business; a sheet name with a folder in it is ignored.
+    let reply = json!({"gcode": ["M30"], "machine_folder": "Fräse", "sheet_file": "../x.html", "sheet_html": "x"});
+    let p = Program::from_reply("Platte", "Oben", &reply).unwrap();
+    assert!(p.machine_folder.is_none() && p.sheet.is_none());
 }

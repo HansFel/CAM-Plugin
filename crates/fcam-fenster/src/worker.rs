@@ -170,13 +170,28 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     let outcome = act(f, &action, design.as_ref());
                     send(Update::Busy(false));
                     match outcome {
-                        Ok((text, reply)) => {
+                        Ok((mut text, reply)) => {
+                            let mut ok = true;
                             if let Action::Show { job, setup } | Action::Post { job, setup } = &action
                                 && let Some(program) = Program::from_reply(job, setup, &reply)
                             {
+                                // A machine with a whole folder path: FCam wrote into `cam`, the
+                                // window also writes the program and its sheet into that folder.
+                                if matches!(action, Action::Post { .. })
+                                    && reply.get("file").is_some()
+                                    && let Some(folder) = &program.machine_folder
+                                {
+                                    match crate::program::write_to(&program, folder) {
+                                        Ok(what) => text.push_str(&format!("; auch {what}")),
+                                        Err(e) => {
+                                            ok = false;
+                                            text.push_str(&format!("; Maschinenordner: {e}"));
+                                        }
+                                    }
+                                }
                                 send(Update::Program(Box::new(program)));
                             }
-                            send(Update::Message { ok: true, text });
+                            send(Update::Message { ok, text });
                         }
                         Err(e) => {
                             if lost(&e) {

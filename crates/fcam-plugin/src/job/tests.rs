@@ -1473,3 +1473,40 @@ fn a_job_runs_on_a_machine_of_the_list_and_its_programs_are_checked_against_it()
     let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "setup": "Aufspannung 1", "save": false})).unwrap();
     assert_eq!(posted["program_file"], "Platte Aufspannung 1.ngc");
 }
+
+#[test]
+fn a_machine_with_its_own_folder_gets_the_program_and_the_sheet_there_too() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let cam = |folder: &Folder| folder.files.keys().filter(|(g, _)| g == "cam").map(|(_, p)| p.clone()).collect::<Vec<_>>();
+    // A folder name: the plugin writes a copy into `cam/<folder>/`, the program and its sheet.
+    let fraese = json!({"name": "Fräse", "kind": "mill", "post": "linuxcnc", "folder": "Fräse"});
+    run(&mut folder, "machine", fraese).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Fräse"})).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert_eq!((posted["file"].as_str(), posted["sheet"].as_str()), (Some("Platte.ngc"), Some("Platte.einrichteblatt.html")), "{posted}");
+    assert_eq!(posted["machine_file"], "Fräse/Platte.ngc", "{posted}");
+    assert_eq!(posted["machine_sheet"], "Fräse/Platte.einrichteblatt.html", "{posted}");
+    let written = cam(&folder);
+    assert!(written.contains(&"Fräse/Platte.ngc".to_owned()) && written.contains(&"Platte.ngc".to_owned()), "{written:?}");
+    assert_eq!(folder.files[&("cam".into(), "Fräse/Platte.ngc".into())], folder.files[&("cam".into(), "Platte.ngc".into())], "the same text");
+    assert!(posted.get("sheet_html").is_none() && posted.get("copy_to").is_none(), "nothing internal in the reply");
+    // A whole path is outside the grant: the reply carries the sheet for FCam-Fenster.
+    folder.files.retain(|(g, p), _| g != "cam" || !p.starts_with("Fräse/"));
+    a_machine(&mut folder, "Routron", "linuxcnc", 300.0);
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"})).unwrap();
+    for save in [true, false] {
+        let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": save})).unwrap();
+        assert_eq!(posted["machine_folder"], r"C:\CNC\Routron");
+        assert_eq!(posted["sheet_file"], "Platte.einrichteblatt.html", "{posted}");
+        assert!(posted["sheet_html"].as_str().unwrap().contains("Einrichteblatt Platte.nc"), "save {save}");
+        assert!(posted.get("machine_file").is_none());
+    }
+    assert!(!cam(&folder).iter().any(|p| p.contains('/') || p.contains('\\')), "nothing outside the cam folder itself");
+    // A machine without a folder of its own writes only into `cam`, and the reply has no sheet.
+    run(&mut folder, "machine", json!({"name": "Ohne", "kind": "mill", "post": "linuxcnc"})).unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Ohne"})).unwrap();
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert!(posted.get("sheet_html").is_none() && posted.get("machine_file").is_none(), "{posted}");
+    assert!(!cam(&folder).iter().any(|p| p.contains('/')));
+}

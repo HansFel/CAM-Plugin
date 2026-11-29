@@ -1892,6 +1892,12 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         if let Ok(folder) = crate::machines::program_folder(entry) {
             result["machine_folder"] = json!(folder);
         }
+        // Taken out again before the reply: where the program and its sheet are also written.
+        match crate::machines::copy_to(entry) {
+            Some(crate::machines::CopyTo::Cam(folder)) => result[COPY_TO] = json!({"cam": folder}),
+            Some(crate::machines::CopyTo::Path(folder)) => result[COPY_TO] = json!({"path": folder}),
+            None => {}
+        }
     }
     // The sheet: the tools in the order the program first uses them, the stock as it resolves now
     // (a job without a model has none to show).
@@ -1940,6 +1946,9 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
 
 /// The key a posted job's setup sheet travels under from [`post_job`] to the file it is written to.
 pub(crate) const SHEET_HTML: &str = "sheet_html";
+/// The key the machine's own program folder travels under from [`post_job`] to the writes:
+/// `{"cam": folder}` or `{"path": folder}` (see [`crate::machines::CopyTo`]).
+pub(crate) const COPY_TO: &str = "copy_to";
 /// Chord error for arcs when the sheet looks for the lowest point and the travel (mm).
 const SHEET_TOLERANCE: f64 = 0.05;
 

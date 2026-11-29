@@ -334,10 +334,21 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
     };
     // A posted job's setup sheet is written beside its program, never shown in the reply.
     let sheet_page = result.as_object_mut().and_then(|fields| fields.remove(job::SHEET_HTML)).and_then(|v| v.as_str().map(str::to_owned));
+    let copy_to = result.as_object_mut().and_then(|fields| fields.remove(job::COPY_TO));
+    let in_cam = copy_to.as_ref().and_then(|c| c.get("cam")).and_then(Value::as_str).map(str::to_owned);
+    // A whole machine folder is outside the plugin's grant: the reply carries the sheet, and
+    // FCam-Fenster writes the program and the sheet there.
+    if copy_to.as_ref().is_some_and(|c| c.get("path").is_some())
+        && let (Some(page), Some(program)) = (&sheet_page, result.get("program_file").and_then(Value::as_str))
+    {
+        result["sheet_file"] = json!(sheet::file_name(program));
+        result[job::SHEET_HTML] = json!(page);
+    }
     if let Some(name) = file.filter(|_| save) {
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
         host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
         write_sheet(host, &mut result, &name, sheet_page.as_deref());
+        write_machine_copy(host, &mut result, in_cam.as_deref(), &name, &text, sheet_page.as_deref());
         result["file"] = Value::String(name);
     } else if let Some(name) = result.get("program_file").and_then(Value::as_str).map(str::to_owned)
         && let Some(text) = program_text(&result)
@@ -350,6 +361,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             match host.write_file(job::CAM_GRANT, &name, text.as_bytes()) {
                 Ok(()) => {
                     write_sheet(host, &mut result, &name, sheet_page.as_deref());
+                    write_machine_copy(host, &mut result, in_cam.as_deref(), &name, &text, sheet_page.as_deref());
                     result["file"] = Value::String(name);
                 }
                 Err(e) => result["file_note"] = json!(format!("nicht gespeichert ({}): {}", name, e.reason)),
@@ -367,6 +379,26 @@ fn write_sheet(host: &mut dyn Host, result: &mut Value, program: &str, page: Opt
     match host.write_file(job::CAM_GRANT, &name, page.as_bytes()) {
         Ok(()) => result["sheet"] = Value::String(name),
         Err(e) => result["sheet_note"] = json!(format!("Einrichteblatt nicht gespeichert ({name}): {}", e.reason)),
+    }
+}
+
+/// Writes the program and its sheet also into the machine's own folder in `cam` (`folder/name`),
+/// and says so in the reply (`machine_file`, `machine_sheet`) or why not (`machine_note`); what is
+/// written in `cam` itself stays either way.
+fn write_machine_copy(host: &mut dyn Host, result: &mut Value, folder: Option<&str>, name: &str, text: &str, page: Option<&str>) {
+    let Some(folder) = folder else { return };
+    let file = format!("{folder}/{name}");
+    if let Err(e) = host.write_file(job::CAM_GRANT, &file, text.as_bytes()) {
+        result["machine_note"] = json!(format!("nicht in den Maschinenordner geschrieben ({file}): {}", e.reason));
+        return;
+    }
+    result["machine_file"] = Value::String(file.clone());
+    if let Some(page) = page {
+        let sheet = sheet::file_name(&file);
+        match host.write_file(job::CAM_GRANT, &sheet, page.as_bytes()) {
+            Ok(()) => result["machine_sheet"] = Value::String(sheet),
+            Err(e) => result["machine_note"] = json!(format!("Einrichteblatt nicht in den Maschinenordner geschrieben ({sheet}): {}", e.reason)),
+        }
     }
 }
 

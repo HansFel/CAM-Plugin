@@ -206,10 +206,17 @@ feed before it is written, and it gets the machine's program ending; the reply n
 `machine_folder`. The setup form's hint lists the machines and takes the machine's control as the
 post's default. FCam-Fenster shows "Maschine:" on each job as a list to choose from, and writes
 only into the job's own machine's folder. The program folder ("Programmordner") is a plain
-name (a folder in the `cam` folder; empty: the machine's name) or, from FCam 0.38.1, a whole path
-such as `C:\CNC\Fräse` or `\\nas\cnc`, without `..`. The plugin writes only into the `cam` folder,
-so a whole path is for FCam-Fenster: its program panel then has "Nach `Maschine` schreiben", which
-writes exactly the shown program there under its name (making the folder if needed, no setup sheet).
+name (a folder in the `cam` folder) or, from FCam 0.38.1, a whole path such as `C:\CNC\Fräse` or
+`\\nas\cnc`, without `..`. The plugin writes only into the `cam` folder, so a whole path is for
+FCam-Fenster: its program panel then has "Nach `Maschine` schreiben", which writes exactly the
+shown program there under its name (making the folder if needed). From FCam 0.39.3 a machine's
+own folder gets every program and its setup sheet as well, beside the copy in `cam` itself: a
+folder name is written by the plugin as `cam/<folder>/` (the reply names `machine_file` and
+`machine_sheet`, or why not in `machine_note`); for a whole path the reply carries the sheet
+(`sheet_file`, `sheet_html`), and FCam-Fenster's "Programm schreiben" writes the program and the
+sheet into that folder, as does "Nach `Maschine` schreiben". A machine without a folder of its
+own writes only into `cam`. "Programm schreiben" in SolidCraft's own dialog cannot reach a whole
+path; use FCam-Fenster for that.
 From FCam 0.38.2 the machine form's name field says which machines there are and whether the name
 is one of them (Run changes it, and its values come in as defaults) or new (Run adds it).
 FCam-Fenster's machines section has a name field with the machines as a list and as suggestions
@@ -386,7 +393,8 @@ real host (path of the CLI in `SOLIDCRAFT_CLI`, or on PATH). The fixtures are de
 each other: `platte.sc` (a 100 × 60 × 10 plate, from `fixtures/platte.json` with
 `solidcraft-cli run … --save`), then the design each of the cases `setup` (job "Platte"), `tool`
 (T1), `tool-bohrer` (T2) and `rect` leaves, saved with `plugin test … --out DIR` as
-`platte-job.sc`, `platte-werkzeug.sc`, `platte-bohrer.sc` and `platte-kontur.sc`. When the job
-format changes, rebuild them in that order.
+`platte-job.sc`, `platte-werkzeug.sc`, `platte-bohrer.sc` and `platte-kontur.sc`, and
+`job-maschine` (the job on the machine "Fräse" of `fixtures/cam`, whose folder is `Fräse`) as
+`platte-maschine.sc`, which `job-post` writes. When the job format changes, rebuild them in that order.
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

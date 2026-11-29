@@ -79,7 +79,8 @@ pub(crate) fn follows_job(name: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct MachineEntry {
     pub(crate) machine: Machine,
-    /// The sub-folder of `cam/programme/` its programs are written to; default: its name.
+    /// Its own program folder: a folder in `cam` (each program and its sheet are also written
+    /// there) or a whole path (FCam-Fenster writes them there); none: only `cam` itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) folder: Option<String>,
     /// The ending its programs get; default: the post's.
@@ -121,7 +122,7 @@ pub(crate) struct MachineInput {
     power: Option<f64>,
     /// A built-in post; empty: `plasma` for a plasma table, else `linuxcnc`.
     post: Option<String>,
-    /// The sub-folder of `cam/programme/` its programs go to; empty: its name.
+    /// Its own program folder, a folder in `cam` or a whole path; empty: none.
     folder: Option<String>,
     /// The ending its programs get; empty: the post's.
     program_ending: Option<String>,
@@ -700,6 +701,22 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
         return Err(refuse(field, format!("`{name}` ist unter Windows ein Gerätename; wähle einen anderen {what}")));
     }
     Ok(name.to_owned())
+}
+
+/// Where a machine's programs go besides the `cam` folder: only a machine whose program folder is
+/// given has one. A folder name is written by the plugin as `cam/<folder>/`; a whole path is for
+/// FCam-Fenster, which the plugin cannot reach outside its grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyTo {
+    Cam(String),
+    Path(String),
+}
+
+/// The machine's own program folder, when it has one ([`CopyTo`]).
+pub(crate) fn copy_to(entry: &MachineEntry) -> Option<CopyTo> {
+    let given = entry.folder.as_deref()?;
+    let folder = program_folder(entry).ok()?;
+    Some(if is_full_path(given) { CopyTo::Path(folder) } else { CopyTo::Cam(folder) })
 }
 
 /// Whether a program folder is a whole path (`C:\CNC\Fräse`, `\\nas\cnc`, `/home/cnc`) rather

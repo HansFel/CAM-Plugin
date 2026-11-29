@@ -1,0 +1,11 @@
+{
+  "format": "fcam-machines",
+  "version": 1,
+  "machines": [
+    {
+      "machine": {"name": "Fräse", "x": [-300.0, 300.0], "y": [-200.0, 200.0], "z": [-100.0, 20.0],
+        "spindle_min": 1000.0, "spindle_max": 24000.0, "max_feed": 5000.0, "post": "linuxcnc"},
+      "folder": "Fräse"
+    }
+  ]
+}

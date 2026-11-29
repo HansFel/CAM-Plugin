@@ -188,7 +188,7 @@ impl eframe::App for FcamWindow {
                 Some(Click::WriteTo(i)) => {
                     if let Some((_, folder)) = targets.get(i) {
                         self.message = Some(match program::write_to(&shown, folder) {
-                            Ok(path) => (true, format!("Programm geschrieben: {}", path.display())),
+                            Ok(what) => (true, format!("Programm geschrieben: {what}")),
                             Err(e) => (false, e),
                         });
                     }

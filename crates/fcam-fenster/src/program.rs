@@ -19,6 +19,11 @@ pub struct Program {
     /// Whether it read back within its tolerance, and the line saying so.
     pub check: Option<(bool, String)>,
     pub seconds: Option<f64>,
+    /// The setup sheet `(file name, page)`, when the setup's machine has a whole folder path
+    /// (FCam 0.39.3 on): FCam cannot write there, so the window writes it beside the program.
+    pub sheet: Option<(String, String)>,
+    /// That machine's folder: "Programm schreiben" also writes the program and its sheet there.
+    pub machine_folder: Option<PathBuf>,
 }
 
 /// What a click in the program panel asks for.
@@ -49,6 +54,11 @@ impl Program {
             lines,
             check: reply.get("readback").and_then(check_line),
             seconds: reply.get("seconds").and_then(Value::as_f64),
+            sheet: match (reply.get("sheet_file").and_then(Value::as_str), reply.get("sheet_html").and_then(Value::as_str)) {
+                (Some(file), Some(page)) if !file.is_empty() && !file.contains(['/', '\\']) => Some((file.to_owned(), page.to_owned())),
+                _ => None,
+            },
+            machine_folder: reply.get("machine_folder").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_absolute()),
         })
     }
 
@@ -143,7 +153,8 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
             }
         });
         for (i, (machine, folder)) in targets.iter().enumerate() {
-            let hover = format!("genau diesen Text als {} (Maschine „{machine}“, ohne Einrichteblatt)", folder.join(&program.name).display());
+            let sheet = if program.sheet.is_some() { "mit dem Einrichteblatt daneben" } else { "ohne Einrichteblatt" };
+            let hover = format!("genau diesen Text als {} (Maschine „{machine}“, {sheet})", folder.join(&program.name).display());
             if ui.small_button(format!("Nach {machine} schreiben")).on_hover_text(hover).clicked() {
                 click = Some(Click::WriteTo(i));
             }
@@ -199,12 +210,16 @@ pub fn targets(machines: &[crate::model::MachineRow], job_machine: Option<&str>)
         .collect()
 }
 
-/// Writes `program`'s text as its name into `folder`, making the folder when it is not there.
-pub fn write_to(program: &Program, folder: &Path) -> Result<PathBuf, String> {
+/// Writes `program`'s text as its name into `folder`, and its setup sheet beside it when it has
+/// one, making the folder when it is not there; says what it wrote.
+pub fn write_to(program: &Program, folder: &Path) -> Result<String, String> {
     std::fs::create_dir_all(folder).map_err(|e| format!("Ordner {} nicht angelegt: {e}", folder.display()))?;
     let path = folder.join(&program.name);
     std::fs::write(&path, program.text()).map_err(|e| format!("nicht gespeichert ({}): {e}", path.display()))?;
-    Ok(path)
+    let Some((name, page)) = &program.sheet else { return Ok(path.display().to_string()) };
+    let sheet = folder.join(name);
+    std::fs::write(&sheet, page).map_err(|e| format!("{} geschrieben, das Einrichteblatt nicht ({}): {e}", path.display(), sheet.display()))?;
+    Ok(format!("{} mit Einrichteblatt", path.display()))
 }
 
 /// Asks where to save `program` and writes its text there; `Ok(None)` when the dialog was
