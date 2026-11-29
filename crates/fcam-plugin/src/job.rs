@@ -1021,6 +1021,8 @@ pub(crate) struct ToolEntryInput {
     from_machine: Option<String>,
     /// `action: copy`: only this tool; none: every one.
     only: Option<u32>,
+    /// `action: renumber`: the number tool `number` gets.
+    to_number: Option<u32>,
     /// Copies tool `number` from the library into the job as it is there; the other tool fields
     /// stay empty.
     #[serde(default)]
@@ -1041,6 +1043,9 @@ pub(crate) enum ToolAction {
     TakeSuitable,
     /// Copies the tools of a job, a machine's tool set or the library into the target (`ziel`).
     Copy,
+    /// Gives tool `number` of the job, of a machine's tool set or of the library (`ziel`) the
+    /// number `to_number`, and the operations that cut with it follow.
+    Renumber,
 }
 
 /// Where the `tool` entry acts.
@@ -1125,6 +1130,7 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
         ToolAction::List => return crate::toolpick::list(host, &input.job),
         ToolAction::TakeSuitable => return crate::toolpick::take_suitable(host, &input.job),
         ToolAction::Copy => return copy_tools(host, &input),
+        ToolAction::Renumber => return renumber_tool(host, &input),
         ToolAction::Define => {}
     }
     match input.ziel {
@@ -1329,6 +1335,147 @@ fn copy_tools(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, Entr
         }
     };
     Ok(json!({"copied": numbers, "from": source, "to": target}))
+}
+
+/// The numbers `action: renumber` changes: tool `number` to `to_number`.
+fn renumber_numbers(input: &ToolEntryInput) -> Result<(u32, u32), EntryError> {
+    let from = input.number;
+    let to = input.to_number.ok_or_else(|| refuse("to_number", "welche neue Nummer? Gib sie unter „Neue Nummer“ an"))?;
+    if !(1..=9999).contains(&to) {
+        return Err(refuse("to_number", "die neue Nummer liegt zwischen 1 und 9999"));
+    }
+    if to == from {
+        return Err(refuse("to_number", format!("T{from} hat schon diese Nummer")));
+    }
+    Ok((from, to))
+}
+
+/// Gives operation `op` tool `to` when it cuts with `from`, and names it in `changed`.
+fn renumber_op(op: &mut OperationRecord, from: u32, to: u32, place: String, changed: &mut Vec<String>) {
+    if op_tool(op) == u64::from(from) {
+        op.params.insert("tool_number".into(), json!(to));
+        changed.push(place);
+    }
+}
+
+/// `tool` with `action: renumber`: tool `number` of the target `ziel` names gets the number
+/// `to_number`, a number free there; each operation that cuts with exactly that tool follows in
+/// the same change. The job's own tool: the operations of its setups that take it from the job
+/// (a setup whose machine has its own T`number` keeps that one). A machine's tool: the setups of
+/// this design's jobs that run on it. The library's: no operation, as jobs keep their own copies;
+/// and the library stays as it is when a job's or a machine's tool is renumbered.
+fn renumber_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
+    let (from, to) = renumber_numbers(input)?;
+    match input.ziel {
+        ToolTarget::Job => {
+            let mut job = load(host, &input.job)?;
+            let Some(k) = job.tools.iter().position(|t| t.number == from) else {
+                let machine = job.setups.iter().find(|s| job.in_machine_set(s, from)).and_then(|s| job.runs_on(s));
+                return Err(refuse(
+                    "number",
+                    match machine {
+                        Some(m) => {
+                            format!("T{from} ist nicht im Job `{}`: es kommt aus dem Werkzeugsatz von `{m}`; dafür Ziel „Maschine“ wählen", job.name)
+                        }
+                        None => format!("T{from} ist nicht im Job `{}`", job.name),
+                    },
+                ));
+            };
+            if job.tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Job `{}`", job.name)));
+            }
+            if let Some(s) = job.setups.iter().find(|s| job.in_machine_set(s, to)) {
+                let machine = job.runs_on(s).unwrap_or_default();
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Werkzeugsatz von `{machine}`, auf der `{}` läuft", s.name)));
+            }
+            let mut changed = Vec::new();
+            let several = job.setups.len() > 1;
+            for s in 0..job.setups.len() {
+                if job.in_machine_set(&job.setups[s], from) {
+                    continue;
+                }
+                let setup = &mut job.setups[s];
+                for (i, op) in setup.operations.iter_mut().enumerate() {
+                    let place = if several { format!("{} {}", setup.name, i + 1) } else { (i + 1).to_string() };
+                    renumber_op(op, from, to, place, &mut changed);
+                }
+            }
+            job.tools[k].number = to;
+            job.tools.sort_by_key(|t| t.number);
+            save(host, &job)?;
+            let mut reply = summary(&job);
+            reply["renumbered"] = json!({"from": from, "to": to, "operations": changed});
+            Ok(reply)
+        }
+        ToolTarget::Machine => {
+            let name = target_machine(input)?;
+            let mut list = machines::load(host)?;
+            let i = machine_index(&list, name)?;
+            let machine = list.machines[i].machine.name.clone();
+            let tools = &list.machines[i].tools;
+            let k = tools
+                .iter()
+                .position(|t| t.number == from)
+                .ok_or_else(|| refuse("number", format!("T{from} ist nicht im Werkzeugsatz von `{machine}`")))?;
+            if tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Werkzeugsatz von `{machine}`")));
+            }
+            // The jobs of this design with a setup on the machine: T`to` must be free there too,
+            // or their operations with it would cut with the machine's tool from now on.
+            let document = read_document(host)?;
+            let names: Vec<String> = document.get(JOBS).and_then(Value::as_object).map(|jobs| jobs.keys().cloned().collect()).unwrap_or_default();
+            let mut changed_jobs = Vec::new();
+            let mut changed = Vec::new();
+            for name in names {
+                let Ok(mut job) = load(host, &name) else { continue };
+                let on: Vec<usize> =
+                    (0..job.setups.len()).filter(|&s| job.runs_on(&job.setups[s]).is_some_and(|m| m.eq_ignore_ascii_case(&machine))).collect();
+                if on.is_empty() {
+                    continue;
+                }
+                if job.tools.iter().any(|t| t.number == to) {
+                    return Err(refuse("to_number", format!("T{to} gibt es schon im Job `{}`, der auf `{machine}` läuft", job.name)));
+                }
+                let before = changed.len();
+                for s in on {
+                    let setup = &mut job.setups[s];
+                    for (n, op) in setup.operations.iter_mut().enumerate() {
+                        let place = format!("{} in „{}“ von Job „{}“", n + 1, setup.name, job.name);
+                        renumber_op(op, from, to, place, &mut changed);
+                    }
+                }
+                if changed.len() > before {
+                    changed_jobs.push(job);
+                }
+            }
+            let tools = &mut list.machines[i].tools;
+            tools[k].number = to;
+            tools.sort_by_key(|t| t.number);
+            machines::check_tools(&machine, &list.machines[i].tools)?;
+            machines::save(host, &list)?;
+            for job in &changed_jobs {
+                save(host, job)?;
+            }
+            let mut reply = machine_set_reply(&list.machines[i]);
+            reply["renumbered"] = json!({"from": from, "to": to, "operations": changed});
+            Ok(reply)
+        }
+        ToolTarget::Library => {
+            let mut lib = library::load(host)?;
+            let k = lib
+                .tools
+                .iter()
+                .position(|t| t.number == from)
+                .ok_or_else(|| refuse("number", format!("T{from} ist nicht in der Werkzeugbibliothek")))?;
+            if lib.tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon in der Werkzeugbibliothek")));
+            }
+            lib.tools[k].number = to;
+            lib.tools.sort_by_key(|t| t.number);
+            library::save(host, &lib)?;
+            Ok(json!({"library": library::TOOLS_FILE, "renumbered": {"from": from, "to": to, "operations": []}}))
+        }
+    }
 }
 
 /// A tool changed through the `tool` entry keeps what the entry's fields do not set, so a form

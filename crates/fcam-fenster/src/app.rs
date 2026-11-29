@@ -38,6 +38,9 @@ pub struct FcamWindow {
     machine_name: String,
     /// The job whose name field is open for "Duplizieren" or "Umbenennen", and what is typed there.
     job_name: Option<(String, String)>,
+    /// The tool (its key as in [`FcamWindow::tool`]) whose "Nummer ändern" field is open, and
+    /// what is typed there.
+    renumber: Option<(String, String)>,
     /// The installed FCam plugin's version, once the app named it.
     plugin: Option<String>,
 }
@@ -72,6 +75,7 @@ impl FcamWindow {
             program_query: String::new(),
             machine_name: String::new(),
             job_name: None,
+            renumber: None,
             plugin: None,
         }
     }
@@ -306,6 +310,7 @@ impl FcamWindow {
             }
             self.copy_menu(ui, "Kopieren nach …", owner, Some(t.number), targets);
             let key = format!("werkzeug/{}/{}", owner.label(), t.number);
+            self.renumber_field(ui, owner, t.number, &key);
             let (action, hint) = match owner {
                 ToolOwner::Job(job) => {
                     (Action::RemoveTool { job: Some(job.clone()), number: t.number }, "FCam lehnt ab, solange eine Bearbeitung es braucht")
@@ -318,6 +323,44 @@ impl FcamWindow {
             };
             self.remove_button(ui, key, action, hint);
         });
+    }
+
+    /// "Nummer ändern …" on tool `number` of `owner`: opens a field for the new number; FCam
+    /// refuses a number taken there, and the operations with the tool follow.
+    fn renumber_field(&mut self, ui: &mut egui::Ui, owner: &ToolOwner, number: u32, key: &str) {
+        let mut send = None;
+        match &mut self.renumber {
+            Some((open, typed)) if open == key => {
+                ui.label("neue Nummer T");
+                ui.add(egui::TextEdit::singleline(typed).desired_width(48.0));
+                let to = typed.trim().parse::<u32>().ok().filter(|n| (1..=9999).contains(n) && *n != number);
+                let hover = match owner {
+                    ToolOwner::Library => "nur in der Werkzeugbibliothek; Jobs behalten ihre Kopien".to_owned(),
+                    _ => format!("die Bearbeitungen mit T{number} wechseln mit; die Werkzeugbibliothek bleibt, wie sie ist"),
+                };
+                if ui.add_enabled(to.is_some(), palette::small_button(ui, "Umnummerieren", palette::CHANGE)).on_hover_text(hover).clicked()
+                    && let Some(to) = to
+                {
+                    send = Some(Action::RenumberTool { owner: owner.clone(), from: number, to });
+                }
+                if ui.small_button("Abbrechen").clicked() {
+                    self.renumber = None;
+                }
+            }
+            _ => {
+                if ui
+                    .add(palette::small_button(ui, "Nummer ändern …", palette::CHANGE))
+                    .on_hover_text("gibt dem Werkzeug eine andere Nummer; die Bearbeitungen damit wechseln mit")
+                    .clicked()
+                {
+                    self.renumber = Some((key.to_owned(), String::new()));
+                }
+            }
+        }
+        if let Some(action) = send {
+            self.renumber = None;
+            self.send(action);
+        }
     }
 
     /// A menu that copies the tools of `from` (or its tool `only`) to one of `targets`.

@@ -1,0 +1,7 @@
+{
+  "entry": "tool",
+  "description": "Nummer ändern: T1 des Jobs wird T5, die Rechteckkontur schneidet danach mit T5.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"job": "Platte", "action": "renumber", "number": 1, "to_number": 5},
+  "expect": {"reply": {"result": {"renumbered": {"from": 1, "to": 5, "operations": ["1"]}}}}
+}

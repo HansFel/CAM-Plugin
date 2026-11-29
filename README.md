@@ -261,6 +261,18 @@ copy of the whole job (setups, operations, tools, machine) under that name, and
 design has, in any case, is refused. FCam-Fenster has "Duplizieren / Umbenennen …" on every job,
 which opens a name field starting at a free "`Job` Kopie".
 
+From FCam 0.39.4 a tool gets another number with `tool` `action: renumber`, `number` and
+`to_number` ("Nummer ändern"), and the operations cutting with it follow in the same change.
+With `ziel: job` it is the job's own tool (the operations of its setups that take it from the
+job; a setup whose machine has its own tool under that number keeps that one); with
+`ziel: machine` a machine's tool set and the operations on it in every job of the design; with
+`ziel: library` the library alone, as jobs keep their own copies. The library stays as it is when
+a job's or a machine's tool is renumbered. A number already used there is refused, and for a job
+also one of the tool sets of its setups' machines (and for a machine one of the jobs on it), so no
+operation silently cuts with another tool. The reply names the operations in `renumbered`.
+FCam-Fenster has "Nummer ändern …" on every tool. Designs that are not open keep the old number
+of a renumbered machine tool.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

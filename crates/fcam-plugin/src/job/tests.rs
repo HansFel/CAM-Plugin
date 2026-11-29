@@ -1510,3 +1510,59 @@ fn a_machine_with_its_own_folder_gets_the_program_and_the_sheet_there_too() {
     assert!(posted.get("sheet_html").is_none() && posted.get("machine_file").is_none(), "{posted}");
     assert!(!cam(&folder).iter().any(|p| p.contains('/')));
 }
+
+#[test]
+fn a_tool_gets_a_new_number_and_its_operations_follow_while_the_library_stays() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "length": 20}))).unwrap();
+    let ops = |folder: &Folder| -> Vec<u64> {
+        folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().iter().map(|o| o["params"]["tool_number"].as_u64().unwrap_or(1)).collect()
+    };
+    assert_eq!(ops(&folder), [1, 1]);
+    // The library has its own T1, which stays as it is.
+    run(&mut folder, "tool", json!({"ziel": "library", "number": 1, "kind": "flat_endmill", "diameter": 10, "flute_length": 25})).unwrap();
+    let library = folder.files[&("cam".into(), crate::library::TOOLS_FILE.into())].clone();
+    let renumber = |number: u32, to: Value| json!({"job": "Platte", "action": "renumber", "number": number, "to_number": to});
+    let done = run(&mut folder, "tool", renumber(1, json!(5))).unwrap();
+    assert_eq!(done["renumbered"], json!({"from": 1, "to": 5, "operations": ["1", "2"]}));
+    assert_eq!(ops(&folder), [5, 5], "both operations follow");
+    let tools: Vec<u64> = folder.job("Platte")["tools"].as_array().unwrap().iter().map(|t| t["number"].as_u64().unwrap()).collect();
+    assert_eq!(tools, [2, 5]);
+    assert_eq!(folder.job("Platte")["tools"][1]["diameter"], 6.0, "the same tool under its new number");
+    assert_eq!(folder.files[&("cam".into(), crate::library::TOOLS_FILE.into())], library, "the library is untouched");
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    // Refused: a number the job has, the same number, none, a tool the job does not have.
+    for (number, to, field, says) in [
+        (5, json!(2), "to_number", "T2 gibt es schon"),
+        (5, json!(5), "to_number", "schon diese Nummer"),
+        (5, Value::Null, "to_number", "welche neue Nummer"),
+        (9, json!(3), "number", "T9 ist nicht im Job"),
+    ] {
+        let e = run(&mut folder, "tool", renumber(number, to)).unwrap_err();
+        assert_eq!(e.field, field);
+        assert!(e.reason.contains(says), "{}", e.reason);
+    }
+    // A machine's tool set: the setups on it follow, and T`to` must be free in their jobs too.
+    run(&mut folder, "machine", json!({"name": "Fräse", "kind": "mill", "post": "linuxcnc"})).unwrap();
+    run(&mut folder, "tool", json!({"ziel": "machine", "machine": "Fräse", "number": 3, "kind": "flat_endmill", "diameter": 4, "flute_length": 12}))
+        .unwrap();
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Fräse"})).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "tool_number": 3}))).unwrap();
+    let e = run(&mut folder, "tool", json!({"ziel": "machine", "machine": "Fräse", "action": "renumber", "number": 3, "to_number": 5})).unwrap_err();
+    assert!(e.reason.contains("T5 gibt es schon im Job `Platte`"), "{}", e.reason);
+    let e = run(&mut folder, "tool", renumber(5, json!(3))).unwrap_err();
+    assert!(e.reason.contains("Werkzeugsatz von `Fräse`"), "{}", e.reason);
+    let e = run(&mut folder, "tool", renumber(3, json!(7))).unwrap_err();
+    assert!(e.reason.contains("Ziel „Maschine“"), "{}", e.reason);
+    let done = run(&mut folder, "tool", json!({"ziel": "machine", "machine": "fräse", "action": "renumber", "number": 3, "to_number": 7})).unwrap();
+    assert_eq!(done["renumbered"]["operations"], json!(["3 in „Aufspannung 1“ von Job „Platte“"]));
+    assert_eq!(done["tools"][0]["number"], 7);
+    assert_eq!(ops(&folder), [5, 5, 7]);
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+    // The library's own: only the list.
+    let done = run(&mut folder, "tool", json!({"ziel": "library", "action": "renumber", "number": 1, "to_number": 4})).unwrap();
+    assert_eq!(done["renumbered"]["to"], 4);
+    assert_eq!(crate::library::load(&mut folder).unwrap().tools[0].number, 4);
+    assert_eq!(ops(&folder), [5, 5, 7]);
+}

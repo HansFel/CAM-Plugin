@@ -354,3 +354,20 @@ fn a_job_is_given_its_machine_through_the_job_entry() {
     v["data"]["jobs"][0]["machine"] = json!("Routron");
     assert_eq!(super::parse(&v).unwrap().jobs[0].machine.as_deref(), Some("Routron"));
 }
+
+#[test]
+fn renumbering_a_tool_asks_fcam_for_its_owner_and_says_how_many_operations_followed() {
+    let job = Action::RenumberTool { owner: ToolOwner::Job("Platte".into()), from: 3, to: 5 };
+    let (entry, fields) = job.call().unwrap();
+    assert_eq!(entry, "tool");
+    assert_eq!(fields, json!({"action": "renumber", "number": 3, "to_number": 5, "ziel": "job", "job": "Platte"}));
+    assert!(job.edits() && !job.touches_files());
+    assert_eq!(job.done(&json!({"renumbered": {"operations": ["1", "2"]}})), "Job „Platte“: T3 ist jetzt T5, 2 Bearbeitungen umgestellt");
+    let machine = Action::RenumberTool { owner: ToolOwner::Machine("Fräse".into()), from: 1, to: 2 };
+    assert_eq!(machine.call().unwrap().1["machine"], "Fräse");
+    assert!(machine.edits() && machine.touches_files(), "the machine list and the jobs on it");
+    let library = Action::RenumberTool { owner: ToolOwner::Library, from: 1, to: 2 };
+    assert_eq!(library.call().unwrap().1["ziel"], "library");
+    assert!(!library.edits() && library.touches_files());
+    assert_eq!(library.done(&json!({"renumbered": {"operations": []}})), "Werkzeugbibliothek: T1 ist jetzt T2");
+}

@@ -536,6 +536,13 @@ pub enum Action {
         to: ToolOwner,
         only: Option<u32>,
     },
+    /// Give tool `from` of `owner` the number `to`; the operations cutting with it follow (FCam
+    /// 0.39.4 on). The library stays as it is unless it is the owner.
+    RenumberTool {
+        owner: ToolOwner,
+        from: u32,
+        to: u32,
+    },
     /// Add machine `name` as a copy of machine `from`, with its tool set.
     CopyMachine {
         from: String,
@@ -657,6 +664,21 @@ impl Action {
                 }
                 ("tool", fields)
             }
+            Action::RenumberTool { owner, from, to } => {
+                let mut fields = json!({"action": "renumber", "number": from, "to_number": to});
+                match owner {
+                    ToolOwner::Job(j) => {
+                        fields["ziel"] = json!("job");
+                        fields["job"] = json!(j);
+                    }
+                    ToolOwner::Machine(m) => {
+                        fields["ziel"] = json!("machine");
+                        fields["machine"] = json!(m);
+                    }
+                    ToolOwner::Library => fields["ziel"] = json!("library"),
+                }
+                ("tool", fields)
+            }
             Action::CopyMachine { from, name } => ("machine", json!({"name": name, "copy_from": from})),
             Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
             Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
@@ -671,6 +693,8 @@ impl Action {
     pub fn edits(&self) -> bool {
         match self {
             Action::CopyTools { to, .. } => matches!(to, ToolOwner::Job(_)),
+            // A machine's tool takes the operations of the design's jobs on it along.
+            Action::RenumberTool { owner, .. } => !matches!(owner, ToolOwner::Library),
             _ => !matches!(
                 self,
                 Action::Edit { .. }
@@ -693,6 +717,7 @@ impl Action {
                 true
             }
             Action::CopyTools { to, .. } => !matches!(to, ToolOwner::Job(_)),
+            Action::RenumberTool { owner, .. } => !matches!(owner, ToolOwner::Job(_)),
             _ => false,
         }
     }
@@ -733,6 +758,15 @@ impl Action {
                 format!("{what} aus {} nach {} kopiert", from.label(), to.label())
             }
             Action::CopyMachine { from, name } => format!("Maschine „{name}“ als Kopie von „{from}“ angelegt"),
+            Action::RenumberTool { owner, from, to } => {
+                let ops = result.pointer("/renumbered/operations").and_then(Value::as_array).map_or(0, Vec::len);
+                let follow = match ops {
+                    0 => String::new(),
+                    1 => ", 1 Bearbeitung umgestellt".to_owned(),
+                    n => format!(", {n} Bearbeitungen umgestellt"),
+                };
+                format!("{}: T{from} ist jetzt T{to}{follow}", owner.label())
+            }
             Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
                 Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
                 None => "Programm erzeugt, nicht gespeichert".to_owned(),
