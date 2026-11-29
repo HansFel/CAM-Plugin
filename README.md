@@ -9,6 +9,10 @@ FCam is meant to run as a SolidCraft plugin (`craft:plugin`, RFC 0002/0015). It 
 project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
 <https://github.com/tangency-labs/solidcraft> for SolidCraft itself.
 
+**Generated G-code moves a real machine: read [`SAFETY.md`](SAFETY.md) before you run a program.**
+Where the project is going: [`GOALS.md`](GOALS.md). Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md).
+No warranty, privacy and legal notes: [`DISCLAIMER.md`](DISCLAIMER.md); imprint: [`IMPRINT.md`](IMPRINT.md).
+
 | Crate | What it is |
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
