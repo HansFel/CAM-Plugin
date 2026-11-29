@@ -3,8 +3,8 @@
 //! setup whose "Bahnen zeigen" was clicked.
 
 use crate::model::{
-    Action, Job, MachineRow, Operation, Overview, Setup, ToolRow, new_job_form, new_operation_form, new_operation_form_with, new_setup_form,
-    new_tools, suits,
+    Action, Job, MachineRow, Operation, Overview, Setup, ToolOwner, ToolRow, new_job_form, new_operation_form, new_operation_form_with,
+    new_setup_form, new_tools, setup_tools, suits,
 };
 use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
@@ -167,8 +167,12 @@ impl eframe::App for FcamWindow {
                 .overview
                 .as_ref()
                 .map(|o| {
-                    let machine = o.jobs.iter().find(|j| j.name == shown.job).and_then(|j| j.machine.as_deref());
-                    program::targets(&o.machines.machines, machine)
+                    // The machine the shown setup runs on: its own, else the job's.
+                    let machine = o.jobs.iter().find(|j| j.name == shown.job).and_then(|j| {
+                        let setup = j.setups.iter().find(|s| s.name == shown.setup);
+                        setup.and_then(|s| s.runs_on.clone()).or_else(|| j.machine.clone())
+                    });
+                    program::targets(&o.machines.machines, machine.as_deref())
                 })
                 .unwrap_or_default();
             egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
@@ -239,7 +243,7 @@ impl FcamWindow {
             self.job(ui, overview, job);
         }
         ui.add_space(6.0);
-        let jobs: Vec<String> = overview.jobs.iter().filter(|j| j.error.is_none()).map(|j| j.name.clone()).collect();
+        let targets = ToolOwner::all(overview);
         palette::section(ui, palette::LIBRARY, false, |ui| {
             let title = palette::heading(format!("Werkzeugbibliothek ({})", overview.library.tools.len()), palette::LIBRARY);
             egui::CollapsingHeader::new(title).id_salt("bibliothek").show(ui, |ui| {
@@ -255,7 +259,7 @@ impl FcamWindow {
                     self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "library"}) });
                 }
                 for t in &overview.library.tools {
-                    self.tool(ui, None, t, &jobs, palette::LIBRARY);
+                    self.tool(ui, &ToolOwner::Library, t, &targets, palette::LIBRARY);
                 }
             });
         });
@@ -271,15 +275,15 @@ impl FcamWindow {
                     ui.weak("keine");
                 }
                 for m in &overview.machines.machines {
-                    self.machine(ui, m);
+                    self.machine(ui, overview, m);
                 }
             });
         });
     }
 
-    /// One tool of job `job`, or of the library when `job` is `None` (then with "In den Job" for
-    /// each of `jobs`); its number as a badge in `accent`.
-    fn tool(&mut self, ui: &mut egui::Ui, job: Option<&str>, t: &ToolRow, jobs: &[String], accent: egui::Color32) {
+    /// One tool kept at `owner` (a job, a machine's tool set or the library), its number as a badge
+    /// in `accent`, with "Kopieren nach …" to each of `targets` but `owner`.
+    fn tool(&mut self, ui: &mut egui::Ui, owner: &ToolOwner, t: &ToolRow, targets: &[ToolOwner], accent: egui::Color32) {
         ui.horizontal_wrapped(|ui| {
             palette::badge(ui, format!("T{}", t.number), accent);
             ui.label(t.line.strip_prefix(&format!("T{} ", t.number)).unwrap_or(&t.line));
@@ -297,20 +301,39 @@ impl FcamWindow {
                     ui.weak("(Art nicht im Formular)").on_hover_text("diese Werkzeugart bietet das Formular nicht an");
                 }
             }
-            if job.is_none() && !jobs.is_empty() {
-                ui.menu_button(RichText::new("In den Job …").color(palette::TOOLS), |ui| {
-                    for name in jobs {
-                        if ui.button(format!("„{name}“")).on_hover_text(format!("ersetzt ein T{} im Job", t.number)).clicked() {
-                            self.send(Action::TakeTool { job: name.clone(), number: t.number });
-                            ui.close();
-                        }
-                    }
-                });
-            }
-            let key = format!("werkzeug/{}/{}", job.unwrap_or("Bibliothek"), t.number);
-            let action = Action::RemoveTool { job: job.map(str::to_owned), number: t.number };
-            let hint = if job.is_some() { "FCam lehnt ab, solange eine Bearbeitung es braucht" } else { "aus der persönlichen Werkzeugliste" };
+            self.copy_menu(ui, "Kopieren nach …", owner, Some(t.number), targets);
+            let key = format!("werkzeug/{}/{}", owner.label(), t.number);
+            let (action, hint) = match owner {
+                ToolOwner::Job(job) => {
+                    (Action::RemoveTool { job: Some(job.clone()), number: t.number }, "FCam lehnt ab, solange eine Bearbeitung es braucht")
+                }
+                ToolOwner::Machine(machine) => (
+                    Action::RemoveMachineTool { machine: machine.clone(), number: t.number },
+                    "aus dem Werkzeugsatz; FCam lehnt ab, solange eine Bearbeitung es braucht",
+                ),
+                ToolOwner::Library => (Action::RemoveTool { job: None, number: t.number }, "aus der persönlichen Werkzeugliste"),
+            };
             self.remove_button(ui, key, action, hint);
+        });
+    }
+
+    /// A menu that copies the tools of `from` (or its tool `only`) to one of `targets`.
+    fn copy_menu(&mut self, ui: &mut egui::Ui, title: &str, from: &ToolOwner, only: Option<u32>, targets: &[ToolOwner]) {
+        let others: Vec<&ToolOwner> = targets.iter().filter(|t| *t != from).collect();
+        if others.is_empty() {
+            return;
+        }
+        let hover = match only {
+            Some(n) => format!("ersetzt dort ein T{n}"),
+            None => "ersetzt dort die Werkzeuge gleicher Nummer".to_owned(),
+        };
+        ui.menu_button(RichText::new(title).color(palette::TOOLS), |ui| {
+            for to in others {
+                if ui.button(to.label()).on_hover_text(&hover).clicked() {
+                    self.send(Action::CopyTools { from: from.clone(), to: to.clone(), only });
+                    ui.close();
+                }
+            }
         });
     }
 
@@ -363,7 +386,7 @@ impl FcamWindow {
         }
     }
 
-    fn machine(&mut self, ui: &mut egui::Ui, m: &MachineRow) {
+    fn machine(&mut self, ui: &mut egui::Ui, overview: &Overview, m: &MachineRow) {
         ui.horizontal_wrapped(|ui| {
             ui.label(&m.line);
             if let Some(form) = &m.form
@@ -374,7 +397,42 @@ impl FcamWindow {
             {
                 self.send(Action::Edit { entry: "machine".into(), form: form.clone() });
             }
+            // A copy takes the name typed above, when no machine has it.
+            let name = self.machine_name.trim().to_owned();
+            let free = !name.is_empty() && !overview.machines.machines.iter().any(|o| o.name.eq_ignore_ascii_case(&name));
+            let label = if free { format!("Kopieren als „{name}“") } else { "Kopieren als …".to_owned() };
+            if ui
+                .add_enabled(free, palette::small_button(ui, &label, palette::MACHINES))
+                .on_hover_text("eine neue Maschine mit denselben Werten, Werkzeugsatz, Ordner und Endung")
+                .on_disabled_hover_text("oben bei „Name:“ einen neuen Namen eingeben")
+                .clicked()
+            {
+                self.send(Action::CopyMachine { from: m.name.clone(), name });
+            }
             self.remove_button(ui, format!("maschine/{}", m.name), Action::RemoveMachine { name: m.name.clone() }, "aus der Maschinenliste");
+        });
+        let owner = ToolOwner::Machine(m.name.clone());
+        let targets = ToolOwner::all(overview);
+        let title = RichText::new(format!("Werkzeugsatz ({})", m.tools.len())).color(palette::TOOLS);
+        egui::CollapsingHeader::new(title).id_salt(("werkzeugsatz", &m.name)).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(palette::small_button(ui, "+ Neues Werkzeug", palette::TOOLS))
+                    .on_hover_text("öffnet das Werkzeug-Formular in SolidCraft, für den Werkzeugsatz dieser Maschine")
+                    .clicked()
+                {
+                    self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "machine", "machine": m.name}) });
+                }
+                if !m.tools.is_empty() {
+                    self.copy_menu(ui, "Ganzen Satz kopieren nach …", &owner, None, &targets);
+                }
+            });
+            if m.tools.is_empty() {
+                ui.weak("leer: Aufspannungen auf dieser Maschine schneiden mit den Werkzeugen ihres Jobs");
+            }
+            for t in &m.tools {
+                self.tool(ui, &owner, t, &targets, palette::MACHINES);
+            }
         });
     }
 
@@ -419,8 +477,14 @@ impl FcamWindow {
                         {
                             self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
                         }
+                        let owner = ToolOwner::Job(job.name.clone());
+                        let targets = ToolOwner::all(overview);
+                        if !job.tools.is_empty() {
+                            self.copy_menu(ui, "Alle kopieren nach …", &owner, None, &targets);
+                        }
+                        ui.weak("Eine Aufspannung auf einer Maschine nimmt zuerst deren Werkzeugsatz, diese hier für die übrigen Nummern.");
                         for t in &job.tools {
-                            self.tool(ui, Some(&job.name), t, &[], palette::TOOLS);
+                            self.tool(ui, &owner, t, &targets, palette::TOOLS);
                         }
                     });
                 });
@@ -433,6 +497,7 @@ impl FcamWindow {
     fn job_machine(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job) {
         let machines = &overview.machines.machines;
         let mut chosen: Option<Option<String>> = None;
+        let mut sends = Vec::new();
         ui.horizontal_wrapped(|ui| {
             ui.label("Maschine:");
             let shown = job.machine.clone().unwrap_or_else(|| "keine".to_owned());
@@ -463,11 +528,62 @@ impl FcamWindow {
             {
                 ui.colored_label(palette::REMOVE, "steht nicht in der Maschinenliste");
             }
+            if let Some(machine) = &job.machine {
+                copy_machine_menu(ui, overview, job, None, machine, &mut sends);
+            }
         });
         if let Some(machine) = chosen
             && machine != job.machine
         {
             self.send(Action::SetMachine { job: job.name.clone(), machine });
+        }
+        for action in sends {
+            self.send(action);
+        }
+    }
+
+    /// The machine the setup runs on: the job's, or one of the list chosen for this setup alone;
+    /// and a menu that copies it to other setups and jobs.
+    fn setup_machine(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: &Setup) {
+        let machines = &overview.machines.machines;
+        let mut sends = Vec::new();
+        let set = |machine: Option<String>| Action::SetSetupMachine { job: job.name.clone(), setup: setup.name.clone(), machine };
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Maschine:");
+            let follow = format!("wie Job ({})", job.machine.as_deref().unwrap_or("keine"));
+            let shown = setup.machine.clone().unwrap_or_else(|| follow.clone());
+            egui::ComboBox::from_id_salt(("aufspannung-maschine", &job.name, &setup.name)).selected_text(shown).show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(setup.machine.is_none(), &follow)
+                    .on_hover_text("die Maschine des Jobs; wechselt der Job sie, folgt diese Aufspannung")
+                    .clicked()
+                    && setup.machine.is_some()
+                {
+                    sends.push(set(None));
+                }
+                for m in machines {
+                    let selected = setup.machine.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&m.name));
+                    if ui
+                        .selectable_label(selected, &m.line)
+                        .on_hover_text("nur für diese Aufspannung: ihre Steuerung und ihr Werkzeugsatz gelten hier")
+                        .clicked()
+                        && !selected
+                    {
+                        sends.push(set(Some(m.name.clone())));
+                    }
+                }
+            });
+            if let Some(name) = &setup.machine
+                && !machines.iter().any(|m| m.name.eq_ignore_ascii_case(name))
+            {
+                ui.colored_label(palette::REMOVE, "steht nicht in der Maschinenliste");
+            }
+            if let Some(machine) = setup.runs_on.as_ref().or(setup.machine.as_ref()) {
+                copy_machine_menu(ui, overview, job, Some(setup), machine, &mut sends);
+            }
+        });
+        for action in sends {
+            self.send(action);
         }
     }
 
@@ -500,6 +616,7 @@ impl FcamWindow {
                     for line in &setup.about {
                         ui.weak(line);
                     }
+                    self.setup_machine(ui, overview, job, setup);
                     ui.horizontal_wrapped(|ui| {
                         if setup.form.is_object()
                             && ui
@@ -518,7 +635,7 @@ impl FcamWindow {
                             self.send(Action::Current { job: job.name.clone(), setup: setup.name.clone() });
                         }
                         if setup.current {
-                            self.new_operation_menu(ui, overview, job);
+                            self.new_operation_menu(ui, overview, job, setup);
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
@@ -562,7 +679,7 @@ impl FcamWindow {
         });
     }
     /// The operation entries as one guided menu. New operations go only to the setup marked current.
-    fn new_operation_menu(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job) {
+    fn new_operation_menu(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: &Setup) {
         const ENTRIES: &[(&str, &str)] = &[
             ("sketch", "Kontur / Tasche aus Skizze oder Modell"),
             ("rect", "Rechteck: Kontur oder Tasche"),
@@ -586,10 +703,10 @@ impl FcamWindow {
                     continue;
                 }
                 ui.menu_button(RichText::new(format!("● {label}")).color(colour), |ui| {
-                    ui.label(RichText::new("Werkzeug des Jobs:").small().weak());
+                    ui.label(RichText::new("Werkzeug der Aufspannung (Maschine, dann Job):").small().weak());
                     let wanted: Vec<&str> = kinds.iter().map(|k| k.kind.as_str()).collect();
                     let mut any = false;
-                    for t in &job.tools {
+                    for t in setup_tools(job, setup) {
                         let fit = kinds.iter().find(|k| k.kind == t.kind);
                         any |= fit.is_some();
                         // "Aus Skizze" also takes its sketch from a list of the design's sketches.
@@ -631,7 +748,7 @@ impl FcamWindow {
                         }
                     }
                     if !any {
-                        ui.colored_label(palette::REMOVE, "kein passendes Werkzeug im Job; unter „Werkzeuge des Jobs“ anlegen");
+                        ui.colored_label(palette::REMOVE, "kein passendes Werkzeug in Maschine oder Job; im Werkzeugsatz oder unter „Werkzeuge des Jobs“ anlegen");
                     }
                     ui.separator();
                     if ui.button("Werkzeug im Formular wählen …").clicked() {
@@ -648,7 +765,8 @@ impl FcamWindow {
     /// The operation's tool as a list of the job's tools: those of a kind it cuts with can be
     /// chosen, the others are greyed. FCam checks that the operation plans with the chosen one.
     fn tool_choice(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation) {
-        let current = job.tools.iter().find(|t| u64::from(t.number) == op.tool);
+        let tools = setup_tools(job, setup);
+        let current = tools.iter().find(|t| u64::from(t.number) == op.tool);
         let shown = current.map_or_else(|| format!("T{} – nicht im Job", op.tool), |t| t.line.clone());
         let mut chosen = None;
         egui::ComboBox::from_id_salt(("werkzeug", &job.name, &setup.name, op.number))
@@ -656,7 +774,7 @@ impl FcamWindow {
             .truncate()
             .width(ui.available_width().clamp(160.0, 420.0))
             .show_ui(ui, |ui| {
-                for t in &job.tools {
+                for t in tools {
                     let fits = suits(&op.kinds, &t.kind);
                     let selected = u64::from(t.number) == op.tool;
                     let row = ui.add_enabled(fits, egui::Button::selectable(selected, t.line.as_str()));
@@ -665,8 +783,8 @@ impl FcamWindow {
                         chosen = Some(t.number);
                     }
                 }
-                if job.tools.is_empty() {
-                    ui.weak("der Job hat keine Werkzeuge");
+                if tools.is_empty() {
+                    ui.weak("weder Maschine noch Job haben Werkzeuge");
                 }
             })
             .response
@@ -727,4 +845,53 @@ impl FcamWindow {
         });
         ui.add_space(4.0);
     }
+}
+
+/// "Kopieren nach …" for `machine`, the machine of `job` (or of its `setup`): into the job's other
+/// setups, as another job's machine, or into a setup of another job, each as an action in `sends`.
+fn copy_machine_menu(ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: Option<&Setup>, machine: &str, sends: &mut Vec<Action>) {
+    let to_setup = |job: &Job, s: &Setup| Action::SetSetupMachine { job: job.name.clone(), setup: s.name.clone(), machine: Some(machine.to_owned()) };
+    let to_job = |job: &Job| Action::SetMachine { job: job.name.clone(), machine: Some(machine.to_owned()) };
+    ui.menu_button(RichText::new("Kopieren nach …").color(palette::MACHINES), |ui| {
+        let siblings: Vec<&Setup> = job.setups.iter().filter(|s| setup.is_none_or(|own| own.name != s.name)).collect();
+        if !siblings.is_empty() {
+            let all = if setup.is_some() { "alle anderen Aufspannungen dieses Jobs" } else { "fest in jede Aufspannung dieses Jobs" };
+            if ui.button(all).on_hover_text("als eigene Maschine der Aufspannung: sie bleibt, auch wenn der Job die Maschine wechselt").clicked() {
+                sends.extend(siblings.iter().map(|s| to_setup(job, s)));
+                ui.close();
+            }
+            for s in &siblings {
+                if ui.button(format!("Aufspannung „{}“", s.name)).clicked() {
+                    sends.push(to_setup(job, s));
+                    ui.close();
+                }
+            }
+            ui.separator();
+        }
+        if setup.is_some()
+            && ui.button(format!("als Maschine des Jobs „{}“", job.name)).on_hover_text("Aufspannungen ohne eigene Maschine folgen ihr").clicked()
+        {
+            sends.push(to_job(job));
+            ui.close();
+        }
+        let others: Vec<&Job> = overview.jobs.iter().filter(|j| j.error.is_none() && j.name != job.name).collect();
+        if others.len() > 1 && ui.button("als Maschine aller anderen Jobs").clicked() {
+            sends.extend(others.iter().map(|j| to_job(j)));
+            ui.close();
+        }
+        for other in others {
+            ui.menu_button(format!("Job „{}“", other.name), |ui| {
+                if ui.button("als Maschine des Jobs").on_hover_text("seine Aufspannungen ohne eigene Maschine folgen ihr").clicked() {
+                    sends.push(to_job(other));
+                    ui.close();
+                }
+                for s in &other.setups {
+                    if ui.button(format!("Aufspannung „{}“", s.name)).clicked() {
+                        sends.push(to_setup(other, s));
+                        ui.close();
+                    }
+                }
+            });
+        }
+    });
 }

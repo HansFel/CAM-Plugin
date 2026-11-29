@@ -5,11 +5,15 @@
 //! fastest feed, power, post, the plasma torch data and the folder its programs go to. A missing
 //! file is an empty list, so the first `machine` call creates it.
 //!
+//! Each machine also keeps its tool set (FCam 0.39 on): the tools in its magazine by number. A
+//! setup that runs on the machine cuts with them; a tool of the job's own stands in for a number
+//! the machine has no tool for.
+//!
 //! A program is checked against its machine before it is written ([`check_program`]): the spindle
 //! speed and every feed through [`Machine::overload`], and how far an operation reaches through
 //! [`fcam_core::reach`]. Refusals name the operation, what it asks for and the machine's limit.
 
-use fcam_core::{MAX_MACHINE_NAME, Machine, MachineKind, Move, Overload, Post, Program, ToolKind, reach};
+use fcam_core::{MAX_MACHINE_NAME, Machine, MachineKind, Move, Overload, Post, Program, Tool, ToolKind, reach};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,8 +26,11 @@ pub(crate) const MACHINES_FILE: &str = "maschinen.fcam-machines.json";
 pub(crate) const MAX_MACHINES: usize = 100;
 
 const FORMAT: &str = "fcam-machines";
-/// 1: one row per machine, the machine as `fcam_core::Machine`.
-const VERSION: u32 = 1;
+/// 1: one row per machine, the machine as `fcam_core::Machine`; 2: a machine may keep its tool
+/// set (`tools`). A list without tool sets is still written as version 1.
+const VERSION: u32 = 2;
+/// Most tools in one machine's tool set.
+pub(crate) const MAX_MACHINE_TOOLS: usize = 100;
 /// The host writes at most 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
 /// Longest program folder name.
@@ -57,8 +64,15 @@ pub(crate) const MACHINE_KEYS: &[&str] = &[
     "pierce_height",
     "cut_height",
     "pierce_delay",
+    "copy_from",
     "remove",
 ];
+
+/// What a setup's or the `setup` form's machine field says to follow the job's machine.
+pub(crate) fn follows_job(name: &str) -> bool {
+    let name = name.trim();
+    ["job", "wie job", "keine", "-"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
 
 /// One row of the list: the machine and where its programs go.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -71,6 +85,9 @@ pub(crate) struct MachineEntry {
     /// The ending its programs get; default: the post's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) program_ending: Option<String>,
+    /// Its tool set: the tools in its magazine, by number (FCam 0.39 on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tools: Vec<Tool>,
 }
 
 /// The machine list as it is saved.
@@ -118,6 +135,8 @@ pub(crate) struct MachineInput {
     cut_height: Option<f64>,
     /// Plasma only: the wait at the pierce height (s).
     pierce_delay: Option<f64>,
+    /// Adds `name` as a copy of this machine, with its tool set; the other fields stay unused.
+    copy_from: Option<String>,
     #[serde(default)]
     remove: bool,
 }
@@ -136,17 +155,20 @@ pub(crate) fn load(host: &mut dyn Host) -> Result<MachineList, EntryError> {
         Ok(bytes) => bytes,
         // SolidCraft answers a read of a missing file with "no such file" on `path`; only that
         // answer means "no list yet". Any other read error stays an error.
-        Err(e) if is_missing(&e) => return Ok(MachineList { format: FORMAT.into(), version: VERSION, machines: Vec::new() }),
+        Err(e) if is_missing(&e) => return Ok(MachineList { format: FORMAT.into(), version: 1, machines: Vec::new() }),
         Err(e) => return Err(e),
     };
     parse(&bytes)
 }
 
-/// Writes the list as pretty JSON with LF; a list that does not pass [`check`] is not written.
+/// Writes the list as pretty JSON with LF; a list that does not pass [`check`] is not written. A
+/// list without tool sets is written as version 1, so an FCam before 0.39 still reads it.
 pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryError> {
     check(list)?;
+    let mut list = list.clone();
+    list.version = if list.machines.iter().any(|m| !m.tools.is_empty()) { VERSION } else { 1 };
     let mut text =
-        serde_json::to_string_pretty(list).map_err(|e| refuse("machine", format!("die Maschinenliste lässt sich nicht schreiben: {e}")))?;
+        serde_json::to_string_pretty(&list).map_err(|e| refuse("machine", format!("die Maschinenliste lässt sich nicht schreiben: {e}")))?;
     text.push('\n');
     if text.len() > MAX_BYTES {
         return Err(refuse("machine", "die Maschinenliste wäre größer als 1 MiB"));
@@ -158,6 +180,12 @@ pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryE
 pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value, EntryError> {
     let mut list = load(host)?;
     let name = checked_name(&input.name)?;
+    if let Some(source) = input.copy_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if input.remove {
+            return Err(refuse("copy_from", "kopieren und entfernen gehen nicht zusammen"));
+        }
+        return copy(host, list, source, name);
+    }
     if input.remove {
         let before = list.machines.len();
         list.machines.retain(|entry| entry.machine.name != name);
@@ -170,13 +198,18 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
         if existing.is_none() && list.machines.len() >= MAX_MACHINES {
             return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
         }
+        if existing.is_none() {
+            check_new_name(&list, &entry.machine.name)?;
+        }
         match existing {
             Some(i) => {
-                // The entry has no fields for a rotary axis: a changed machine of the same kind keeps its own.
+                // The entry has no fields for a rotary axis or the tool set: a changed machine
+                // keeps its own (the axis only while it stays of the same kind).
                 let mut entry = entry;
                 if list.machines[i].machine.kind == entry.machine.kind {
                     entry.machine.a = list.machines[i].machine.a;
                 }
+                entry.tools = std::mem::take(&mut list.machines[i].tools);
                 list.machines[i] = entry;
             }
             None => list.machines.push(entry),
@@ -185,6 +218,47 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
     }
     save(host, &list)?;
     Ok(summary(&list))
+}
+
+/// A name a new machine may take: none of the list's in any case, and none of the words a setup's
+/// machine field takes for "as the job".
+fn check_new_name(list: &MachineList, name: &str) -> Result<(), EntryError> {
+    if follows_job(name) {
+        return Err(refuse("name", format!("`{name}` heißt im Feld „Maschine“ einer Aufspannung „wie der Job“; wähle einen anderen Namen")));
+    }
+    if let Some(m) = list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name)) {
+        return Err(refuse("name", format!("die Maschinenliste hat schon `{}`", m.machine.name)));
+    }
+    Ok(())
+}
+
+/// Adds `name` as a copy of machine `source` with its tool set, its folder and its ending.
+fn copy(host: &mut dyn Host, mut list: MachineList, source: &str, name: String) -> Result<Value, EntryError> {
+    let from = find(&list, source).cloned().ok_or_else(|| refuse("copy_from", missing(&list, source)))?;
+    if list.machines.len() >= MAX_MACHINES {
+        return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
+    }
+    check_new_name(&list, &name)?;
+    let mut entry = from;
+    entry.machine.name = name;
+    program_folder(&entry)?;
+    list.machines.push(entry);
+    list.machines.sort_by(|a, b| a.machine.name.cmp(&b.machine.name));
+    save(host, &list)?;
+    Ok(summary(&list))
+}
+
+/// The machine of the list named `name`, in any case.
+pub(crate) fn find<'a>(list: &'a MachineList, name: &str) -> Option<&'a MachineEntry> {
+    list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// That the list has no machine `name`, naming those it has.
+pub(crate) fn missing(list: &MachineList, name: &str) -> String {
+    let names: Vec<String> = list.machines.iter().map(|m| format!("`{}`", m.machine.name)).collect();
+    let there =
+        if names.is_empty() { "sie ist leer; lege Maschinen mit „Maschine“ an".to_owned() } else { format!("sie hat {}", names.join(", ")) };
+    format!("die Maschinenliste hat keine Maschine `{}`; {there}", name.trim())
 }
 
 /// The `machine` dialog's hook: on `name`, the machines there are and whether the name is one of
@@ -424,7 +498,7 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
         Some(ending) => Some(checked_ending(ending)?),
         None => None,
     };
-    let entry = MachineEntry { machine, folder, program_ending };
+    let entry = MachineEntry { machine, folder, program_ending, tools: Vec::new() };
     // The folder a program is written to is checked now, not only when it is written.
     program_folder(&entry)?;
     Ok(entry)
@@ -463,6 +537,21 @@ fn check(list: &MachineList) -> Result<(), EntryError> {
         program_folder(entry)?;
         if let Some(ending) = &entry.program_ending {
             checked_ending(ending)?;
+        }
+        check_tools(&entry.machine.name, &entry.tools)?;
+    }
+    Ok(())
+}
+
+/// A machine's tool set: at most [`MAX_MACHINE_TOOLS`] sound tools, each number once.
+pub(crate) fn check_tools(machine: &str, tools: &[Tool]) -> Result<(), EntryError> {
+    if tools.len() > MAX_MACHINE_TOOLS {
+        return Err(refuse("tools", format!("der Werkzeugsatz von `{machine}` hat höchstens {MAX_MACHINE_TOOLS} Werkzeuge")));
+    }
+    for (i, tool) in tools.iter().enumerate() {
+        tool.validate().map_err(|e| refuse("tools", format!("`{machine}` T{}: {e}", tool.number)))?;
+        if tools[..i].iter().any(|t| t.number == tool.number) {
+            return Err(refuse("tools", format!("T{} steht zweimal im Werkzeugsatz von `{machine}`", tool.number)));
         }
     }
     Ok(())

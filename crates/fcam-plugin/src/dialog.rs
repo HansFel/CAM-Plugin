@@ -215,7 +215,10 @@ fn setup_refusal(host: &mut dyn Host, values: &Map<String, Value>) -> Option<(St
 fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
     // The machine typed in this dialog, else the job's: its control is the setup's.
-    let typed = values.get("machine").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("keine"));
+    let asked = values.get("machine").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+    // `job` (or `keine`) in the field: the setup runs on the job's machine.
+    let follows = asked.is_some_and(crate::machines::follows_job);
+    let typed = asked.filter(|n| !crate::machines::follows_job(n));
     let machines = crate::machines::load(host).ok();
     if let Some(list) = &machines {
         let names: Vec<&str> = list.machines.iter().map(|m| m.machine.name.as_str()).collect();
@@ -250,11 +253,14 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     let Some(found) = job::from_document(&document, name) else { return Ok(reply) };
     let Ok(found) = found else { return Ok(reply) };
     let wanted = values.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&found.current);
-    if let Some(setup) = found.setups.iter().find(|s| s.name == wanted) {
+    let setup = found.setups.iter().find(|s| s.name == wanted);
+    if let Some(setup) = setup {
         reply.insert("post".into(), json!({"default": setup.post}));
         reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
     }
-    set_post(&mut reply, machine_post(found.machine.as_deref()));
+    // The machine the setup runs on: its own, else the job's.
+    let own = if follows { None } else { setup.and_then(|s| s.machine.as_deref()) };
+    set_post(&mut reply, machine_post(own.or(found.machine.as_deref())));
     Ok(reply)
 }
 
@@ -270,21 +276,28 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
         warn(&mut reply, "job", &format!("diese Konstruktion hat keinen Job `{name}`; mit „Aufspannung“ und „Neuer Job“ anlegen"));
         return Ok(reply);
     };
-    let Ok(found) = found else { return Ok(reply) };
+    let Ok(mut found) = found else { return Ok(reply) };
     let Some(number) = values.get("tool_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
         return Ok(reply);
     };
+    // The current setup's tools: its machine's tool set, then the job's own.
+    job::attach_machines(host, &mut found);
+    let Ok(setup) = found.current() else { return Ok(reply) };
+    let tools = found.tools_of(setup);
     let kinds = job::tool_kinds(entry, values);
-    let others: Vec<String> = found
-        .tools
+    let others: Vec<String> = tools
         .iter()
         .filter(|t| t.number != number && kinds.contains(&t.kind))
         .map(|t| format!("T{} {} Ø{}", t.number, job::kind_name(t.kind), job::mm(t.diameter)))
         .collect();
     let also = if others.is_empty() { String::new() } else { format!(" · passend im Job auch: {}", others.join(", ")) };
-    match found.tools.iter().find(|t| t.number == number) {
+    match tools.iter().find(|t| t.number == number) {
         Some(tool) if kinds.contains(&tool.kind) => {
-            reply.insert("tool_number".into(), json!({"hint": hint(format!("im Job: {}{also}", job::tool_line(tool)))}));
+            let place = match found.runs_on(setup) {
+                Some(m) if found.in_machine_set(setup, number) => format!("Maschine {m}"),
+                _ => "im Job".to_owned(),
+            };
+            reply.insert("tool_number".into(), json!({"hint": hint(format!("{place}: {}{also}", job::tool_line(tool)))}));
         }
         Some(tool) => {
             let wanted: Vec<String> = kinds.iter().map(|k| job::kind_name(*k)).collect();

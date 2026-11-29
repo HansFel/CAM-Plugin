@@ -216,6 +216,38 @@ FCam-Fenster's machines section has a name field with the machines as a list and
 while typing; "Neue Maschine" opens the form with the typed name, or "Maschine ändern" the machine
 of that name.
 
+From FCam 0.39.0 the job's machine is the default for its setups, and a setup may run on a machine
+of its own (`machine` in the setup; an FCam before 0.39.0 refuses such a job). For an existing
+setup, the `setup` entry's `machine` is now the setup's own machine: empty: unchanged; `job` or
+`keine`: back to the job's. For a new job it is still the job's machine. `job` with
+`kind: setup_machine`, `setup` and `machine` sets it as well. A setup posts for the control of
+the machine it runs on and is checked against that machine. When the job changes its machine,
+only the setups without one of their own follow.
+
+Each machine keeps a tool set (`tools` in the machine list, which is then written as version 2;
+a list without tool sets stays version 1). Use `tool` with `ziel: machine` and `machine` to
+define, change, remove or take a tool from the library into it. Removing a tool is refused while
+an operation on that machine uses it and its job has no tool of its own under that number. A
+setup cuts with its machine's tool set first and with the job's own tools for the numbers the set
+lacks. Its spindle speeds are held to that machine's spindle. Changing a machine in its form keeps
+its tool set.
+
+Tools and machines can be copied:
+
+- `tool` with `action: copy` copies every tool, or tool `only`, from a job (`from_job`), a
+  machine's tool set (`from_machine`) or the library (neither) into the job, the machine or the
+  library that `ziel` names. A tool under the same number is replaced.
+- `machine` with `copy_from` adds `name` as a copy of that machine, with its tool set, folder and
+  ending. A name in the list or one of the words meaning "as the job" is refused.
+
+FCam-Fenster shows "Maschine:" on every setup ("wie Job (…)" or a machine of the list). There and
+on the job, "Kopieren nach …" copies the machine into the job's other setups, as another job's
+machine, or into a setup of another job. Each machine has its "Werkzeugsatz" with
+"+ Neues Werkzeug". Every tool (job, tool set, library) has "Kopieren nach …", and a whole set has
+"Ganzen Satz kopieren nach …" / "Alle kopieren nach …". "Kopieren als „Name“" copies a machine
+under the name typed in the machines' name field. An operation's tool list and "+ Neue
+Bearbeitung" offer the tools of the setup's machine and job.
+
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its
 lead; ramping with holding tabs is explicitly unsupported and refused rather than becoming a plunge.

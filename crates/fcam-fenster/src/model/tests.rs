@@ -164,13 +164,51 @@ fn tools_and_machines_are_the_tool_and_machine_entrys_fields() {
     let in_library = Action::RemoveTool { job: None, number: 3 };
     assert_eq!(in_library.call(), Some(("tool", json!({"ziel": "library", "number": 3, "remove": true}))));
     assert!(!in_library.edits() && in_library.touches_files());
-    let take = Action::TakeTool { job: "Platte".into(), number: 7 };
-    assert_eq!(take.call(), Some(("tool", json!({"job": "Platte", "number": 7, "take": true}))));
-    assert!(take.edits());
-    assert_eq!(take.done(&json!({})), "T7 in den Job „Platte“ übernommen");
     let machine = Action::RemoveMachine { name: "Fräse".into() };
     assert_eq!(machine.call(), Some(("machine", json!({"name": "Fräse", "remove": true}))));
     assert!(!machine.edits() && machine.touches_files());
+    let in_set = Action::RemoveMachineTool { machine: "Fräse".into(), number: 4 };
+    assert_eq!(in_set.call(), Some(("tool", json!({"ziel": "machine", "machine": "Fräse", "number": 4, "remove": true}))));
+    assert!(!in_set.edits() && in_set.touches_files());
+}
+
+#[test]
+fn tools_and_machines_copy_between_jobs_machines_setups_and_the_library() {
+    let into_job = Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job("Platte".into()), only: Some(7) };
+    assert_eq!(into_job.call(), Some(("tool", json!({"action": "copy", "ziel": "job", "job": "Platte", "only": 7}))));
+    assert!(into_job.edits() && !into_job.touches_files(), "a job is in the design");
+    assert_eq!(into_job.done(&json!({"copied": [7]})), "T7 aus Werkzeugbibliothek nach Job „Platte“ kopiert");
+    let set = Action::CopyTools { from: ToolOwner::Job("Platte".into()), to: ToolOwner::Machine("Fräse".into()), only: None };
+    assert_eq!(set.call(), Some(("tool", json!({"action": "copy", "from_job": "Platte", "ziel": "machine", "machine": "Fräse"}))));
+    assert!(!set.edits() && set.touches_files(), "the machine list is a file");
+    assert_eq!(set.done(&json!({"copied": [1, 2]})), "2 Werkzeuge aus Job „Platte“ nach Maschine „Fräse“ kopiert");
+    let back = Action::CopyTools { from: ToolOwner::Machine("Fräse".into()), to: ToolOwner::Library, only: None };
+    assert_eq!(back.call(), Some(("tool", json!({"action": "copy", "from_machine": "Fräse", "ziel": "library"}))));
+
+    let copy = Action::CopyMachine { from: "Fräse".into(), name: "Fräse 2".into() };
+    assert_eq!(copy.call(), Some(("machine", json!({"name": "Fräse 2", "copy_from": "Fräse"}))));
+    assert!(!copy.edits() && copy.touches_files());
+    let own = Action::SetSetupMachine { job: "Platte".into(), setup: "Unten".into(), machine: Some("Fräse".into()) };
+    assert_eq!(own.call(), Some(("job", json!({"job": "Platte", "setup": "Unten", "kind": "setup_machine", "machine": "Fräse"}))));
+    assert!(own.edits());
+    let follow = Action::SetSetupMachine { job: "Platte".into(), setup: "Unten".into(), machine: None };
+    assert_eq!(follow.call().unwrap().1["machine"], "job", "back on the job's machine");
+
+    // Every place tools go, and a setup's own list before the job's.
+    let mut v = sample();
+    v["data"]["jobs"][0]["setups"][0]["tools"] = json!([{"number": 4, "kind": "drill", "line": "T4", "from": "machine"}]);
+    v["data"]["jobs"][0]["setups"][0]["runs_on"] = json!("Fräse");
+    let o = parse(&v).unwrap();
+    let job = &o.jobs[0];
+    assert_eq!(setup_tools(job, &job.setups[0]).iter().map(|t| t.number).collect::<Vec<_>>(), [4]);
+    assert_eq!(job.setups[0].runs_on.as_deref(), Some("Fräse"));
+    let owners = ToolOwner::all(&o);
+    assert_eq!(owners.first(), Some(&ToolOwner::Job("Platte".into())));
+    assert_eq!(owners.last(), Some(&ToolOwner::Library));
+    let mut older = sample();
+    older["data"]["jobs"][0]["setups"][0].as_object_mut().unwrap().remove("tools");
+    let o = parse(&older).unwrap();
+    assert_eq!(setup_tools(&o.jobs[0], &o.jobs[0].setups[0]).len(), o.jobs[0].tools.len(), "an older FCam: the job's tools");
 }
 
 #[test]
@@ -278,6 +316,7 @@ fn the_machine_name_field_suggests_the_machines_there_and_opens_a_new_one_by_its
         name: name.into(),
         line: format!("{name} · mill"),
         form: Some(serde_json::json!({"name": name, "max_feed": 5000})),
+        tools: Vec::new(),
     };
     let rows = [row("Routron"), row("Fräse 1"), row("Fräse 2")];
     let (exact, similar) = machine_matches(&rows, "");

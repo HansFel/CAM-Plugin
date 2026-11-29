@@ -56,6 +56,7 @@ fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
         name: name.into(),
         line: String::new(),
         form: Some(folder.map_or_else(|| json!({"name": name}), |f| json!({"name": name, "folder": f}))),
+        tools: Vec::new(),
     };
     let rows = [row("Routron", Some(dir.to_str().unwrap())), row("Alt", Some("nc")), row("Ohne", None)];
     let found = targets(&rows, None);

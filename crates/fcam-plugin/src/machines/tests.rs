@@ -177,7 +177,7 @@ fn the_list_holds_at_most_a_hundred_machines() {
     for i in 0..MAX_MACHINES {
         let mut machine = Machine::new(format!("M{i}"));
         machine.post = Some("linuxcnc".into());
-        list.machines.push(MachineEntry { machine, folder: None, program_ending: None });
+        list.machines.push(MachineEntry { machine, folder: None, program_ending: None, tools: Vec::new() });
     }
     save(&mut folder, &list).expect("a full list is saved");
     let e = run(&mut folder, mill()).unwrap_err();
@@ -354,7 +354,7 @@ fn a_torch_belongs_to_a_plasma_table_only() {
 #[test]
 fn a_file_of_another_format_a_newer_version_or_a_broken_list_is_refused() {
     let cases: &[(&str, &str)] = &[
-        (r#"{"format":"fcam-machines","version":2,"machines":[]}"#, "neueren FCam"),
+        (r#"{"format":"fcam-machines","version":3,"machines":[]}"#, "neueren FCam"),
         (r#"{"format":"fcam-machines","version":1,"machines":[],"extra":1}"#, "beschädigt"),
         (r#"{"format":"other","version":1,"machines":[]}"#, "keine FCam-Maschinenliste"),
         (r#"{"format":"fcam-machines","machines":[]}"#, "keine Version"),
@@ -374,7 +374,7 @@ fn a_duplicate_name_is_refused() {
     let mut folder = Folder::default();
     let mut machine = Machine::new("Doppelt");
     machine.post = Some("linuxcnc".into());
-    let entry = MachineEntry { machine, folder: None, program_ending: None };
+    let entry = MachineEntry { machine, folder: None, program_ending: None, tools: Vec::new() };
     let list = MachineList { format: "fcam-machines".into(), version: 1, machines: vec![entry.clone(), entry] };
     let e = save(&mut folder, &list).unwrap_err();
     assert_eq!(e.field, "name");

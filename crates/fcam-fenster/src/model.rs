@@ -286,8 +286,23 @@ pub struct Setup {
     /// The fully prefilled `setup` form for editing this setup without resetting its fields.
     #[serde(default)]
     pub form: Value,
+    /// Its own machine (FCam 0.39 on); none: the job's.
+    #[serde(default)]
+    pub machine: Option<String>,
+    /// The machine it runs on: its own, else the job's (FCam 0.39 on).
+    #[serde(default)]
+    pub runs_on: Option<String>,
+    /// The tools it cuts with: its machine's tool set and the job's own (FCam 0.39 on; none from
+    /// an older FCam, which has the job's tools only).
+    #[serde(default)]
+    pub tools: Option<Vec<ToolRow>>,
     #[serde(default)]
     pub operations: Vec<Operation>,
+}
+
+/// The tools `setup` cuts with: its own list from FCam 0.39 on, else the job's.
+pub fn setup_tools<'a>(job: &'a Job, setup: &'a Setup) -> &'a [ToolRow] {
+    setup.tools.as_deref().unwrap_or(&job.tools)
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -318,6 +333,9 @@ pub struct ToolRow {
     /// form does not offer.
     #[serde(default)]
     pub form: Option<Value>,
+    /// In a setup's list: where it is kept, `machine` (the tool set) or `job` (FCam 0.39 on).
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -343,6 +361,35 @@ pub struct MachineRow {
     /// The fields the `machine` form opens with to change it (FCam 0.27 on).
     #[serde(default)]
     pub form: Option<Value>,
+    /// Its tool set (FCam 0.39 on).
+    #[serde(default)]
+    pub tools: Vec<ToolRow>,
+}
+
+/// Where tools are kept: a job, a machine's tool set, or the personal library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolOwner {
+    Job(String),
+    Machine(String),
+    Library,
+}
+
+impl ToolOwner {
+    /// What a menu says of it.
+    pub fn label(&self) -> String {
+        match self {
+            ToolOwner::Job(j) => format!("Job „{j}“"),
+            ToolOwner::Machine(m) => format!("Maschine „{m}“"),
+            ToolOwner::Library => "Werkzeugbibliothek".to_owned(),
+        }
+    }
+
+    /// Every place tools can be copied to in `overview`: its jobs, its machines and the library.
+    pub fn all(overview: &Overview) -> Vec<ToolOwner> {
+        let jobs = overview.jobs.iter().filter(|j| j.error.is_none()).map(|j| ToolOwner::Job(j.name.clone()));
+        let machines = overview.machines.machines.iter().map(|m| ToolOwner::Machine(m.name.clone()));
+        jobs.chain(machines).chain([ToolOwner::Library]).collect()
+    }
 }
 
 /// The overview from an `overview` result; an older FCam (no `data`) or another format is said.
@@ -466,10 +513,21 @@ pub enum Action {
         job: Option<String>,
         number: u32,
     },
-    /// Copy library tool `number` into job `job` (replacing the job's tool of that number).
-    TakeTool {
-        job: String,
+    /// Remove tool `number` from machine `machine`'s tool set.
+    RemoveMachineTool {
+        machine: String,
         number: u32,
+    },
+    /// Copy every tool of `from` (or tool `only`) to `to`, in place of tools under the same numbers.
+    CopyTools {
+        from: ToolOwner,
+        to: ToolOwner,
+        only: Option<u32>,
+    },
+    /// Add machine `name` as a copy of machine `from`, with its tool set.
+    CopyMachine {
+        from: String,
+        name: String,
     },
     RemoveMachine {
         name: String,
@@ -511,6 +569,12 @@ pub enum Action {
         job: String,
         machine: Option<String>,
     },
+    /// The setup runs on machine `machine` from now on; `None`: on the job's.
+    SetSetupMachine {
+        job: String,
+        setup: String,
+        machine: Option<String>,
+    },
     /// Write the setup's program into the `cam` folder.
     Post {
         job: String,
@@ -540,11 +604,40 @@ impl Action {
             }
             Action::DeleteJob { job } => ("job", json!({"job": job, "kind": "delete"})),
             Action::SetMachine { job, machine } => ("job", json!({"job": job, "kind": "machine", "machine": machine.as_deref().unwrap_or_default()})),
+            Action::SetSetupMachine { job, setup, machine } => {
+                ("job", json!({"job": job, "setup": setup, "kind": "setup_machine", "machine": machine.as_deref().unwrap_or("job")}))
+            }
+            Action::RemoveMachineTool { machine, number } => {
+                ("tool", json!({"ziel": "machine", "machine": machine, "number": number, "remove": true}))
+            }
+            Action::CopyTools { from, to, only } => {
+                let mut fields = json!({"action": "copy"});
+                match from {
+                    ToolOwner::Job(j) => fields["from_job"] = json!(j),
+                    ToolOwner::Machine(m) => fields["from_machine"] = json!(m),
+                    ToolOwner::Library => {}
+                }
+                match to {
+                    ToolOwner::Job(j) => {
+                        fields["ziel"] = json!("job");
+                        fields["job"] = json!(j);
+                    }
+                    ToolOwner::Machine(m) => {
+                        fields["ziel"] = json!("machine");
+                        fields["machine"] = json!(m);
+                    }
+                    ToolOwner::Library => fields["ziel"] = json!("library"),
+                }
+                if let Some(n) = only {
+                    fields["only"] = json!(n);
+                }
+                ("tool", fields)
+            }
+            Action::CopyMachine { from, name } => ("machine", json!({"name": name, "copy_from": from})),
             Action::Post { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": true})),
             Action::Show { job, setup } => ("job", json!({"job": job, "setup": setup, "kind": "post", "save": false})),
             Action::RemoveTool { job: Some(job), number } => ("tool", json!({"job": job, "number": number, "remove": true})),
             Action::RemoveTool { job: None, number } => ("tool", json!({"ziel": "library", "number": number, "remove": true})),
-            Action::TakeTool { job, number } => ("tool", json!({"job": job, "number": number, "take": true})),
             Action::RemoveMachine { name } => ("machine", json!({"name": name, "remove": true})),
         })
     }
@@ -552,10 +645,19 @@ impl Action {
     /// Whether the action changes the design (and so is sent with the revision it was made on).
     /// The library and the machine list are files in the `cam` folder, not the design.
     pub fn edits(&self) -> bool {
-        !matches!(
-            self,
-            Action::Edit { .. } | Action::Post { .. } | Action::Show { .. } | Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. }
-        )
+        match self {
+            Action::CopyTools { to, .. } => matches!(to, ToolOwner::Job(_)),
+            _ => !matches!(
+                self,
+                Action::Edit { .. }
+                    | Action::Post { .. }
+                    | Action::Show { .. }
+                    | Action::RemoveTool { job: None, .. }
+                    | Action::RemoveMachine { .. }
+                    | Action::RemoveMachineTool { .. }
+                    | Action::CopyMachine { .. }
+            ),
+        }
     }
 
     /// Whether the action may change the `cam` folder's lists, which send no design event: the
@@ -563,7 +665,10 @@ impl Action {
     pub fn touches_files(&self) -> bool {
         match self {
             Action::Edit { entry, .. } => entry == "tool" || entry == "machine",
-            Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. } => true,
+            Action::RemoveTool { job: None, .. } | Action::RemoveMachine { .. } | Action::RemoveMachineTool { .. } | Action::CopyMachine { .. } => {
+                true
+            }
+            Action::CopyTools { to, .. } => !matches!(to, ToolOwner::Job(_)),
             _ => false,
         }
     }
@@ -578,7 +683,6 @@ impl Action {
             Action::Remove { number, .. } => format!("Bearbeitung {number} entfernt"),
             Action::RemoveTool { job: Some(job), number } => format!("T{number} aus dem Job „{job}“ entfernt"),
             Action::RemoveTool { job: None, number } => format!("T{number} aus der Werkzeugbibliothek entfernt"),
-            Action::TakeTool { job, number } => format!("T{number} in den Job „{job}“ übernommen"),
             Action::RemoveMachine { name } => format!("Maschine „{name}“ entfernt"),
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
             Action::SetTool { number, tool, .. } => format!("Bearbeitung {number} fräst jetzt mit T{tool}"),
@@ -587,6 +691,22 @@ impl Action {
                 format!("Job „{job}“ läuft jetzt auf „{m}“; alle Aufspannungen schreiben für ihre Steuerung")
             }
             Action::SetMachine { job, machine: None } => format!("Job „{job}“ hat keine Maschine mehr"),
+            Action::SetSetupMachine { setup, machine: Some(m), .. } => {
+                format!("„{setup}“ läuft jetzt auf „{m}“, mit ihrer Steuerung und ihrem Werkzeugsatz")
+            }
+            Action::SetSetupMachine { setup, machine: None, .. } => format!("„{setup}“ läuft wieder auf der Maschine des Jobs"),
+            Action::RemoveMachineTool { machine, number } => format!("T{number} aus dem Werkzeugsatz von „{machine}“ entfernt"),
+            Action::CopyTools { from, to, only } => {
+                let what = match only {
+                    Some(n) => format!("T{n}"),
+                    None => match result.get("copied").and_then(Value::as_array) {
+                        Some(list) => format!("{} Werkzeuge", list.len()),
+                        None => "die Werkzeuge".to_owned(),
+                    },
+                };
+                format!("{what} aus {} nach {} kopiert", from.label(), to.label())
+            }
+            Action::CopyMachine { from, name } => format!("Maschine „{name}“ als Kopie von „{from}“ angelegt"),
             Action::Show { .. } => match result.get("gcode").and_then(Value::as_array) {
                 Some(lines) => format!("Programm erzeugt ({} Zeilen), nicht gespeichert", lines.len()),
                 None => "Programm erzeugt, nicht gespeichert".to_owned(),
