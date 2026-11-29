@@ -1,5 +1,9 @@
 # Builds FCam's plugin package: target\package\fcam-<version>.zip with plugin.json and fcam.wasm.
 # Needs the wasm32-unknown-unknown target and wasm-tools (path in $env:WASM_TOOLS, or on PATH).
+# target\package\fcam also gets the icons and the host test cases (plugin\tests); the zip has no tests.
+# -Test runs them afterwards with `solidcraft-cli plugin test --require-cases`
+# (path in $env:SOLIDCRAFT_CLI, or on PATH).
+param([switch]$Test)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 $wt = if ($env:WASM_TOOLS) { $env:WASM_TOOLS } else { 'wasm-tools' }
@@ -10,6 +14,12 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 & $wt component new target\wasm32-unknown-unknown\release\fcam_plugin.wasm -o "$dir\fcam.wasm"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item plugin\plugin.json "$dir\plugin.json"
+# robocopy /MIR keeps the folder exactly like the source; exit codes below 8 are success.
+foreach ($sub in 'icons', 'tests') {
+    robocopy "plugin\$sub" "$dir\$sub" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+    if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
+}
+$global:LASTEXITCODE = 0
 $version = (Get-Content plugin\plugin.json -Raw | ConvertFrom-Json).version
 $zip = "target\package\fcam-$version.zip"
 if (Test-Path $zip) { Remove-Item $zip }
@@ -30,3 +40,10 @@ try {
     $archive.Dispose()
 }
 "package: $zip"
+if ($Test) {
+    $cli = if ($env:SOLIDCRAFT_CLI) { $env:SOLIDCRAFT_CLI } else { 'solidcraft-cli' }
+    & $cli plugin check $zip
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    & $cli plugin test $dir --require-cases
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}

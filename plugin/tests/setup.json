@@ -1,0 +1,10 @@
+{
+  "entry": "setup",
+  "description": "Ein neuer Job auf der Platte: eine Aufspannung mit LinuxCNC, gespeichert in der Konstruktion.",
+  "design": "fixtures/platte.sc",
+  "params": {"job": "Platte", "new": true, "post": "linuxcnc"},
+  "expect": {
+    "reply": {"result": {"job": "Platte", "current": "Aufspannung 1", "setup": {"post": "linuxcnc"}}},
+    "model": {"body_count": 1}
+  }
+}

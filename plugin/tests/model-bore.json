@@ -1,0 +1,7 @@
+{
+  "entry": "model-bore",
+  "description": "Ohne Auswahl im Modell wird nichts angelegt, die Meldung sagt was fehlt.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"job": "Platte"},
+  "expect": {"error": "invalid_input"}
+}

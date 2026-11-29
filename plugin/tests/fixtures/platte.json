@@ -1,0 +1,6 @@
+{
+  "commands": [
+    {"command": "file.new", "params": {"name": "FCam Testplatte"}},
+    {"command": "solid.box", "params": {"length": 100, "width": 60, "height": 10, "body_name": "Platte"}}
+  ]
+}

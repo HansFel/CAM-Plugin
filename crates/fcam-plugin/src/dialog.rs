@@ -135,8 +135,39 @@ impl Host for Dry<'_> {
     }
 }
 
+/// The app as the hook gets it: SolidCraft gives the hook no folder grants, and a refused file read
+/// fails the whole call, also the Run the hook runs before (SolidCraft 0.51: "Hook code receives a
+/// scratch host with no file or edit grants"). So no file is asked for: a read is answered here as
+/// a failed command, and the machine list and the tool library are left out of the hints.
+struct NoFiles<'a> {
+    host: &'a mut dyn Host,
+}
+
+impl Host for NoFiles<'_> {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.host.run(command, args)
+    }
+
+    fn write_file(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), EntryError> {
+        Err(EntryError::host("files.write-file", "the dialog hook writes no files"))
+    }
+
+    fn read_file(&mut self, _: &str, _: &str) -> Result<Vec<u8>, EntryError> {
+        Err(EntryError::host(job::READ_FILE, "the dialog hook has no folder grant"))
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.document_part(offset, len)
+    }
+
+    fn open_form(&mut self, _: &str, _: Value) -> Result<(), EntryError> {
+        Ok(())
+    }
+}
+
 /// The reply to `update-fields` for `entry` with the dialog's `values` (a JSON object).
 pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> Result<String, EntryError> {
+    let host = &mut NoFiles { host };
     let values: Value = serde_json::from_str(values).map_err(|e| refuse("values", format!("not JSON: {e}")))?;
     let Value::Object(values) = values else {
         return Err(refuse("values", "the values must be a JSON object"));

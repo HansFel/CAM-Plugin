@@ -1,0 +1,6 @@
+{
+  "entry": "overview",
+  "description": "Die Übersicht über die Jobs der Konstruktion.",
+  "design": "fixtures/platte-job.sc",
+  "params": {}
+}

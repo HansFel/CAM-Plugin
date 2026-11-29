@@ -16,6 +16,45 @@ fn hook(host: &mut Design, entry: &str, values: Value) -> Value {
     serde_json::from_str(&update_fields(host, entry, &values.to_string()).unwrap()).unwrap()
 }
 
+/// The design's FCam data, and a `cam` folder that counts every read: SolidCraft gives the hook no
+/// folder grant, and a refused read fails the Run the hook runs before.
+#[derive(Default)]
+struct Watched {
+    design: Design,
+    reads: Vec<String>,
+}
+
+impl Host for Watched {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.design.run(command, args)
+    }
+
+    fn read_file(&mut self, _: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.reads.push(path.to_owned());
+        Err(EntryError::host(crate::job::READ_FILE, "path: no such file"))
+    }
+}
+
+#[test]
+fn the_hook_reads_no_file_as_the_app_gives_it_no_folder() {
+    let mut host = Watched::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    host.design.0.job("Platte");
+    host.reads.clear();
+    let cases = [
+        ("setup", json!({"job": "Platte", "name": "Unten", "machine": "Routron"})),
+        ("setup", json!({"job": "Platte", "new": true, "machine": "Routron"})),
+        ("machine", json!({"name": "Routron"})),
+        ("tool", json!({"job": "Platte", "number": 1, "diameter": 6, "material": "aluminium"})),
+        ("rect", json!({"job": "Platte", "tool_number": 1})),
+        ("model-holes", json!({"job": "Platte"})),
+    ];
+    for (entry, values) in cases {
+        update_fields(&mut host, entry, &values.to_string()).unwrap();
+        assert!(host.reads.is_empty(), "{entry}: the hook read {:?}", host.reads);
+    }
+}
+
 #[test]
 fn the_tool_dialog_suggests_the_feed_and_speed_the_entry_fills_in() {
     let mut host = Design::default();

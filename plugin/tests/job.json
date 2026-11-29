@@ -1,0 +1,7 @@
+{
+  "entry": "job",
+  "description": "Die Aufspannungen und Operationen des Jobs auflisten.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"job": "Platte", "kind": "list"},
+  "expect": {"reply": {"result": {"job": "Platte"}}}
+}

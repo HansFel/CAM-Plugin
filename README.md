@@ -254,6 +254,14 @@ copy of the whole job (setups, operations, tools, machine) under that name, and
 design has, in any case, is refused. FCam-Fenster has "Duplizieren / Umbenennen …" on every job,
 which opens a name field starting at a free "`Job` Kopie".
 
+FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
+hook on a scratch host without file grants, and a refused read of the machine list there failed
+the whole run in the app ("permission denied"). The hook now reads no file at all; the machine
+names it suggested in the dialog are gone there, FCam-Fenster still offers them. The manifest
+names the oldest SolidCraft it needs (`"min_host_version": "0.50.0"`) and where its updates come
+from (`"updates": {"github": "HansFel/CAM-Plugin"}`): SolidCraft looks for a GitHub release tagged
+`v<version>` with the plugin zip attached.
+
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its
 lead; ramping with holding tabs is explicitly unsupported and refused rather than becoming a plunge.
@@ -372,5 +380,13 @@ The commands have their own icons (`plugin/icons/`, packed as `fcam/icons/`), sh
 ribbon, in the menus and in the dialog's header.
 
 `scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json`, `fcam.wasm` and the icons).
+`scripts/package.ps1 -Test` then runs `solidcraft-cli plugin check` on the zip and
+`plugin test target/package/fcam --require-cases`, which runs every case in `plugin/tests/` on the
+real host (path of the CLI in `SOLIDCRAFT_CLI`, or on PATH). The fixtures are designs that build on
+each other: `platte.sc` (a 100 × 60 × 10 plate, from `fixtures/platte.json` with
+`solidcraft-cli run … --save`), then the design each of the cases `setup` (job "Platte"), `tool`
+(T1), `tool-bohrer` (T2) and `rect` leaves, saved with `plugin test … --out DIR` as
+`platte-job.sc`, `platte-werkzeug.sc`, `platte-bohrer.sc` and `platte-kontur.sc`. When the job
+format changes, rebuild them in that order.
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.

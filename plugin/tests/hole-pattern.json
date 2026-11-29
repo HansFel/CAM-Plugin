@@ -1,0 +1,6 @@
+{
+  "entry": "hole-pattern",
+  "description": "Ein Lochbild 2x2 mit dem Bohrer T2.",
+  "design": "fixtures/platte-bohrer.sc",
+  "params": {"job": "Platte", "x": 20, "y": 15, "columns": 2, "rows": 2, "spacing_x": 60, "spacing_y": 30, "depth": 5, "tool_number": 2}
+}

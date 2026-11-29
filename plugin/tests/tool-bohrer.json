@@ -1,0 +1,7 @@
+{
+  "entry": "tool",
+  "description": "Ein Bohrer T2 (5 mm) neben dem Schaftfräser T1.",
+  "design": "fixtures/platte-werkzeug.sc",
+  "params": {"job": "Platte", "number": 2, "kind": "drill", "diameter": 5, "flute_length": 40, "tip_angle": 118},
+  "expect": {"model": {"body_count": 1}}
+}

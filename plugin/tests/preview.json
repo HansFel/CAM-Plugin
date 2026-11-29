@@ -1,0 +1,6 @@
+{
+  "entry": "preview",
+  "description": "Die Vorschau der Rechteckkontur.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"job": "Platte"}
+}
