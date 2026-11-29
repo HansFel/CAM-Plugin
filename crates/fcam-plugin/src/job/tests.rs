@@ -1385,6 +1385,31 @@ fn a_machine_keeps_its_tool_set_and_tools_and_machines_copy_between_jobs_machine
     assert!(setup["tools"].as_array().unwrap().iter().all(|t| t["from"] == "machine"), "{setup}");
 }
 
+#[test]
+fn a_job_is_copied_and_renamed_with_everything_in_it() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Unten"})).unwrap();
+    let copied = run(&mut folder, "job", json!({"job": "Platte", "kind": "copy", "name": "Platte 2"})).unwrap();
+    assert_eq!((copied["job"].as_str(), copied["copied_from"].as_str()), (Some("Platte 2"), Some("Platte")));
+    let (a, mut b) = (folder.job("Platte"), folder.job("Platte 2"));
+    assert_eq!(b["name"], "Platte 2");
+    b["name"] = json!("Platte");
+    assert_eq!(a, b, "everything but the name is the same");
+    // A name in use (in any case), an empty one or a file name FCam can't keep is refused.
+    for (name, needle) in [("platte", "schon einen Job `Platte`"), ("", "fehlt"), ("a/b", "einfacher Name")] {
+        let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "copy", "name": name})).unwrap_err();
+        assert_eq!(e.field, "name", "{name}");
+        assert!(e.reason.contains(needle), "{name}: {}", e.reason);
+    }
+    let renamed = run(&mut folder, "job", json!({"job": "Platte 2", "kind": "rename_job", "name": "Deckel"})).unwrap();
+    assert_eq!(renamed["renamed_from"], "Platte 2");
+    let shown = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    let names: Vec<&str> = shown["data"]["jobs"].as_array().unwrap().iter().map(|j| j["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Deckel", "Platte"]);
+    assert_eq!(folder.job("Deckel")["setups"].as_array().unwrap().len(), 2);
+}
+
 /// A mill of the machine list, ±300 × ±200 mm, Z −100 to 0, posting for `post`.
 fn a_machine(folder: &mut Folder, name: &str, post: &str, x: f64) {
     let machine = json!({

@@ -1450,7 +1450,7 @@ pub(crate) struct JobInput {
     number: Option<usize>,
     /// `move`: where it goes, counted from 1.
     to: Option<usize>,
-    /// `rename`: its new name.
+    /// `rename`: the operation's new name; `copy` and `rename_job`: the job's.
     name: Option<String>,
     /// `tool`: the job's tool the operation cuts with from now on.
     tool: Option<u32>,
@@ -1487,11 +1487,18 @@ pub(crate) enum JobKind {
     /// job's), and takes its control.
     #[serde(rename = "setup_machine")]
     SetupMachine,
+    /// Copies the whole job (setups, operations, tools, machine) as a new job named `name`.
+    Copy,
+    /// Gives the job the name `name`.
+    #[serde(rename = "rename_job")]
+    RenameJob,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
-    if input.kind == JobKind::Delete {
-        return delete(host, &input.job);
+    match input.kind {
+        JobKind::Delete => return delete(host, &input.job),
+        JobKind::Copy | JobKind::RenameJob => return copy_job(host, &input.job, input.name.as_deref(), input.kind == JobKind::RenameJob),
+        _ => {}
     }
     let mut job = load(host, &input.job)?;
     let s = job.setup_index(input.setup.as_deref())?;
@@ -1556,7 +1563,7 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
         }
         JobKind::Machine => set_machine(host, &mut job, input.machine.as_deref())?,
         JobKind::SetupMachine => set_setup_machine(host, &mut job, s, input.machine.as_deref())?,
-        JobKind::Delete => unreachable!("handled before the job is read"),
+        JobKind::Delete | JobKind::Copy | JobKind::RenameJob => unreachable!("handled before the job is read"),
     }
     save(host, &job)?;
     Ok(summary(&job))
@@ -1636,6 +1643,38 @@ fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Optio
     crate::toolpick::plans(host, job, s, zero, &op.entry, &params)
         .map_err(|e| refuse("tool", format!("„{}“ plant mit T{number} nicht: {}", op.name, e.reason)))?;
     Ok(params)
+}
+
+/// `job` with `kind: copy` (or `rename_job`, then the old one goes): job `from` as a new job named
+/// `to`, with all its setups, operations, tools and machines; one undo step. A name another job of
+/// the design has (in any case) is refused.
+fn copy_job(host: &mut dyn Host, from: &str, to: Option<&str>, rename: bool) -> Result<Value, EntryError> {
+    let to = to.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| refuse("name", "der neue Name des Jobs fehlt"))?;
+    job_file(to).map_err(|e| EntryError { field: "name".into(), ..e })?;
+    let mut job = load(host, from)?;
+    let old = job.name.clone();
+    let document = read_document(host)?;
+    let taken = document
+        .get(JOBS)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+        .find(|k| k.eq_ignore_ascii_case(to) && !(rename && k.as_str() == old));
+    if let Some(taken) = taken {
+        return Err(refuse("name", format!("diese Konstruktion hat schon einen Job `{taken}`")));
+    }
+    if to == old {
+        return Err(refuse("name", format!("der Job heißt schon `{old}`")));
+    }
+    job.name = to.to_owned();
+    if rename {
+        host.run(STORAGE_PATCH, json!({"patch": {JOBS: {old.as_str(): null}}}))?;
+    }
+    save(host, &job)?;
+    let mut reply = summary(&job);
+    reply[if rename { "renamed_from" } else { "copied_from" }] = json!(old);
+    Ok(reply)
 }
 
 /// `job` with `kind: delete`: the job `name` leaves the design, with all its setups, operations

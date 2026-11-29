@@ -3,8 +3,8 @@
 //! setup whose "Bahnen zeigen" was clicked.
 
 use crate::model::{
-    Action, Job, MachineRow, Operation, Overview, Setup, ToolOwner, ToolRow, new_job_form, new_operation_form, new_operation_form_with,
-    new_setup_form, new_tools, setup_tools, suits,
+    Action, Job, MachineRow, Operation, Overview, Setup, ToolOwner, ToolRow, free_job_name, new_job_form, new_operation_form,
+    new_operation_form_with, new_setup_form, new_tools, setup_tools, suits,
 };
 use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
@@ -36,6 +36,8 @@ pub struct FcamWindow {
     program_query: String,
     /// What is typed in the machines' name field.
     machine_name: String,
+    /// The job whose name field is open for "Duplizieren" or "Umbenennen", and what is typed there.
+    job_name: Option<(String, String)>,
     /// The installed FCam plugin's version, once the app named it.
     plugin: Option<String>,
 }
@@ -69,6 +71,7 @@ impl FcamWindow {
             program: None,
             program_query: String::new(),
             machine_name: String::new(),
+            job_name: None,
             plugin: None,
         }
     }
@@ -452,6 +455,9 @@ impl FcamWindow {
             let title = palette::heading(format!("Job „{}“", job.name), palette::JOB).size(16.0);
             egui::CollapsingHeader::new(title).id_salt(("job", &job.name)).default_open(true).show(ui, |ui| {
                 self.delete_job_button(ui, job);
+                if job.error.is_none() {
+                    self.job_name_row(ui, overview, job);
+                }
                 if let Some(e) = &job.error {
                     ui.colored_label(palette::REMOVE, e);
                     return;
@@ -583,6 +589,50 @@ impl FcamWindow {
             }
         });
         for action in sends {
+            self.send(action);
+        }
+    }
+
+    /// "Duplizieren / Umbenennen …", which opens a name field (a free `<job> Kopie` to start with)
+    /// with "Duplizieren" (a copy of the whole job under that name) and "Umbenennen".
+    fn job_name_row(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job) {
+        let mut send = None;
+        ui.horizontal_wrapped(|ui| match &mut self.job_name {
+            Some((open, typed)) if *open == job.name => {
+                ui.label("Neuer Name:");
+                ui.add(egui::TextEdit::singleline(typed).desired_width(200.0));
+                let name = typed.trim().to_owned();
+                let taken = overview.jobs.iter().any(|j| j.name.eq_ignore_ascii_case(&name) && j.name != job.name);
+                let fine = !name.is_empty() && !taken && name != job.name;
+                if ui
+                    .add_enabled(fine, palette::small_button(ui, "Duplizieren", palette::JOB))
+                    .on_hover_text("ein neuer Job mit allen Aufspannungen, Bearbeitungen, Werkzeugen und der Maschine")
+                    .clicked()
+                {
+                    send = Some(Action::CopyJob { job: job.name.clone(), name: name.clone() });
+                }
+                if ui.add_enabled(fine, palette::small_button(ui, "Umbenennen", palette::CHANGE)).clicked() {
+                    send = Some(Action::RenameJob { job: job.name.clone(), name: name.clone() });
+                }
+                if taken {
+                    ui.colored_label(palette::REMOVE, "diesen Namen hat schon ein Job");
+                }
+                if ui.small_button("Abbrechen").clicked() {
+                    self.job_name = None;
+                }
+            }
+            _ => {
+                if ui
+                    .add(palette::small_button(ui, "Duplizieren / Umbenennen …", palette::JOB))
+                    .on_hover_text("öffnet ein Namensfeld für eine Kopie des Jobs oder seinen neuen Namen")
+                    .clicked()
+                {
+                    self.job_name = Some((job.name.clone(), free_job_name(overview, &job.name)));
+                }
+            }
+        });
+        if let Some(action) = send {
+            self.job_name = None;
             self.send(action);
         }
     }

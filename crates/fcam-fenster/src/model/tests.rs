@@ -173,6 +173,17 @@ fn tools_and_machines_are_the_tool_and_machine_entrys_fields() {
 }
 
 #[test]
+fn a_job_is_copied_or_renamed_with_the_job_entry() {
+    let copy = Action::CopyJob { job: "Platte".into(), name: "Platte 2".into() };
+    assert_eq!(copy.call(), Some(("job", json!({"job": "Platte", "kind": "copy", "name": "Platte 2"}))));
+    assert!(copy.edits());
+    assert_eq!(copy.done(&json!({})), "Job „Platte“ als „Platte 2“ kopiert");
+    let rename = Action::RenameJob { job: "Platte".into(), name: "Deckel".into() };
+    assert_eq!(rename.call().unwrap().1["kind"], "rename_job");
+    assert_eq!(free_job_name(&parse(&sample()).unwrap(), "Platte"), "Platte Kopie");
+}
+
+#[test]
 fn tools_and_machines_copy_between_jobs_machines_setups_and_the_library() {
     let into_job = Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job("Platte".into()), only: Some(7) };
     assert_eq!(into_job.call(), Some(("tool", json!({"action": "copy", "ziel": "job", "job": "Platte", "only": 7}))));

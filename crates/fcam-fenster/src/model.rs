@@ -452,6 +452,18 @@ pub fn new_job_form(overview: &Overview) -> Value {
     json!({"job": name, "new": true})
 }
 
+/// A name for a copy of job `job` no job of the design has: `<job> Kopie`, then `<job> Kopie 2`, ...
+pub fn free_job_name(overview: &Overview, job: &str) -> String {
+    let taken = |name: &str| overview.jobs.iter().any(|j| j.name.eq_ignore_ascii_case(name));
+    let mut name = format!("{job} Kopie");
+    let mut n = 2u32;
+    while taken(&name) {
+        name = format!("{job} Kopie {n}");
+        n = n.saturating_add(1);
+    }
+    name
+}
+
 /// A new setup in `job`, with the first free `Aufspannung N` name and the current setup's post.
 pub fn new_setup_form(job: &Job) -> Value {
     let mut n = 1usize;
@@ -564,6 +576,16 @@ pub enum Action {
     DeleteJob {
         job: String,
     },
+    /// Copy the whole job as a new job `name`.
+    CopyJob {
+        job: String,
+        name: String,
+    },
+    /// Give the job the name `name`.
+    RenameJob {
+        job: String,
+        name: String,
+    },
     /// The job runs on machine `machine` of the machine list from now on; `None`: on none.
     SetMachine {
         job: String,
@@ -603,6 +625,8 @@ impl Action {
                 ("job", json!({"job": job, "setup": setup, "kind": "tool", "number": number, "tool": tool}))
             }
             Action::DeleteJob { job } => ("job", json!({"job": job, "kind": "delete"})),
+            Action::CopyJob { job, name } => ("job", json!({"job": job, "kind": "copy", "name": name})),
+            Action::RenameJob { job, name } => ("job", json!({"job": job, "kind": "rename_job", "name": name})),
             Action::SetMachine { job, machine } => ("job", json!({"job": job, "kind": "machine", "machine": machine.as_deref().unwrap_or_default()})),
             Action::SetSetupMachine { job, setup, machine } => {
                 ("job", json!({"job": job, "setup": setup, "kind": "setup_machine", "machine": machine.as_deref().unwrap_or("job")}))
@@ -687,6 +711,8 @@ impl Action {
             Action::Current { setup, .. } => format!("„{setup}“ ist die aktuelle Aufspannung"),
             Action::SetTool { number, tool, .. } => format!("Bearbeitung {number} fräst jetzt mit T{tool}"),
             Action::DeleteJob { job } => format!("Job „{job}“ gelöscht (Rückgängig in SolidCraft holt ihn zurück)"),
+            Action::CopyJob { job, name } => format!("Job „{job}“ als „{name}“ kopiert"),
+            Action::RenameJob { job, name } => format!("Job „{job}“ heißt jetzt „{name}“"),
             Action::SetMachine { job, machine: Some(m) } => {
                 format!("Job „{job}“ läuft jetzt auf „{m}“; alle Aufspannungen schreiben für ihre Steuerung")
             }

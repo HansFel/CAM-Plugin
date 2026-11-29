@@ -248,6 +248,12 @@ machine, or into a setup of another job. Each machine has its "Werkzeugsatz" wit
 under the name typed in the machines' name field. An operation's tool list and "+ Neue
 Bearbeitung" offer the tools of the setup's machine and job.
 
+From FCam 0.39.1 a job can be duplicated and renamed. `job` with `kind: copy` and `name` adds a
+copy of the whole job (setups, operations, tools, machine) under that name, and
+`kind: rename_job` with `name` renames the job. Each is one undo step. A name another job of the
+design has, in any case, is refused. FCam-Fenster has "Duplizieren / Umbenennen …" on every job,
+which opens a name field starting at a free "`Job` Kopie".
+
 The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
 arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its
 lead; ramping with holding tabs is explicitly unsupported and refused rather than becoming a plunge.
