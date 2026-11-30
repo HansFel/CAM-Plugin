@@ -13,6 +13,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 # The window: egui on OpenGL, without the wgpu backend, web or system fonts.
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+# Only for its emoji faces (NotoEmoji, emoji-icon-font; OFL and MIT), which eframe does not switch
+# on: without them the window's 🌐, ✔ and ⚠ show as empty boxes. The same egui as eframe's.
+egui = { version = "0.37.0", default-features = false, features = ["monochrome_emoji_fonts"] }
 # "Speichern unter …": the system's own file dialog (MIT).
 rfd = "0.17.2"
 # "Automatic" language: the system's language when SolidCraft names none (MIT OR Apache-2.0).

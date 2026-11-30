@@ -19,6 +19,7 @@ mod icon;
 mod model;
 mod palette;
 mod program;
+mod style;
 mod version;
 mod view;
 mod view3d;
@@ -45,7 +46,14 @@ fn main() -> eframe::Result {
             .with_icon(std::sync::Arc::new(icon::window())),
         ..Default::default()
     };
-    eframe::run_native("FCam-Fenster", options, Box::new(move |cc| Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program, choice)))))
+    eframe::run_native(
+        "FCam-Fenster",
+        options,
+        Box::new(move |cc| {
+            style::install(&cc.egui_ctx);
+            Ok(Box::new(app::FcamWindow::new(&cc.egui_ctx, port, paths, program, choice)))
+        }),
+    )
 }
 
 /// `--port N` or `--port=N` among the arguments.

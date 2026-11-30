@@ -9,7 +9,7 @@ use crate::model::{
 use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
 use crate::worker::{self, PathsFor, Request, Update};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 
 use crate::palette;
 use crate::t;
@@ -159,53 +159,67 @@ impl FcamWindow {
 impl eframe::App for FcamWindow {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.take_updates();
-        egui::Panel::top("verbindung").show(ui, |ui| {
+        // The bars above and below the tree sit on the raised card tone, the tree on the panel's.
+        let bar = egui::Frame::new().fill(ui.visuals().faint_bg_color).inner_margin(egui::Margin::symmetric(10, 6));
+        egui::Panel::top("verbindung").frame(bar).show(ui, |ui| {
             ui.horizontal(|ui| {
-                let colour = if self.connected { Color32::from_rgb(60, 150, 80) } else { Color32::from_rgb(200, 70, 50) };
-                ui.label(RichText::new(&self.connection).color(colour));
+                ui.label(RichText::new("FCam").family(egui::FontFamily::Name(crate::style::SEMIBOLD.into())).size(18.0));
+                palette::status(ui, self.connected, &self.connection);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                });
             });
             let fit = crate::version::fit(self.plugin.as_deref());
             let text = RichText::new(crate::version::line(self.plugin.as_deref())).small();
             match fit {
                 crate::version::Fit::PluginOlder | crate::version::Fit::PluginNewer => {
-                    ui.label(text.color(Color32::from_rgb(210, 140, 30)));
+                    ui.label(text.color(crate::style::WARN));
                 }
                 _ => {
                     ui.label(text.weak());
                 }
             }
-            ui.horizontal(|ui| {
-                if ui.add_enabled(self.connected, egui::Button::new(t!("Reload"))).clicked() {
-                    let _ = self.requests.send(Request::Refresh);
-                }
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
                 if let Some(form) = self.overview.as_ref().map(new_job_form)
                     && ui
-                        .add_enabled(self.connected && !self.busy, palette::button(ui, t!("New job"), palette::JOB))
+                        .add_enabled(self.connected && !self.busy, palette::primary(ui, t!("New job")))
                         .on_hover_text(t!("opens the setup form in SolidCraft for a new job with a free name"))
                         .clicked()
                 {
                     self.send(Action::Edit { entry: "setup".into(), form });
                 }
+                if ui.add_enabled(self.connected, egui::Button::new(t!("Reload"))).clicked() {
+                    let _ = self.requests.send(Request::Refresh);
+                }
+                ui.separator();
                 self.language_choice(ui);
                 if ui.checkbox(&mut self.on_top, t!("Always on top")).changed() {
                     let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
                 }
-                if self.busy {
-                    ui.spinner();
-                }
             });
         });
-        egui::Panel::bottom("meldung").show(ui, |ui| match &self.message {
-            Some((true, text)) => {
-                ui.label(RichText::new(text).color(Color32::from_rgb(60, 150, 80)));
-            }
-            Some((false, text)) => {
-                ui.label(RichText::new(text).color(Color32::from_rgb(200, 70, 50)));
-            }
-            None => {
-                ui.weak(t!("“Change” opens the FCam form in SolidCraft; each change to a job is one step in the history (Undo)."));
-            }
+        egui::Panel::bottom("meldung").frame(bar).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| match &self.message {
+                Some((true, text)) => {
+                    palette::dot(ui, crate::style::OK);
+                    ui.label(RichText::new(text).small());
+                }
+                Some((false, text)) => {
+                    palette::dot(ui, crate::style::ERROR);
+                    ui.label(RichText::new(text).small().color(crate::style::ERROR));
+                }
+                None => {
+                    ui.label(
+                        RichText::new(t!("“Change” opens the FCam form in SolidCraft; each change to a job is one step in the history (Undo)."))
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
         });
         if let Some(shown) = self.program.clone() {
             let mut click = None;
@@ -281,7 +295,7 @@ impl FcamWindow {
     fn tree(&mut self, ui: &mut egui::Ui, overview: &Overview) {
         if overview.jobs.is_empty() {
             ui.weak(t!("This design has no FCam job yet. Start with one click; the work zero and the stock follow in the SolidCraft form."));
-            if ui.add(palette::button(ui, t!("Create the first job"), palette::JOB)).clicked() {
+            if ui.add(palette::primary(ui, t!("Create the first job"))).clicked() {
                 self.send(Action::Edit { entry: "setup".into(), form: new_job_form(overview) });
             }
         }
@@ -291,7 +305,7 @@ impl FcamWindow {
         ui.add_space(6.0);
         let targets = ToolOwner::all(overview);
         palette::section(ui, palette::LIBRARY, false, |ui| {
-            let title = palette::heading(t!("Tool library ({n})", n = overview.library.tools.len()), palette::LIBRARY);
+            let title = palette::heading(t!("Tool library ({n})", n = overview.library.tools.len()));
             egui::CollapsingHeader::new(title).id_salt("bibliothek").show(ui, |ui| {
                 if let Some(e) = &overview.library.error {
                     ui.colored_label(palette::REMOVE, t!("not readable: {e}", e = e));
@@ -310,7 +324,7 @@ impl FcamWindow {
             });
         });
         palette::section(ui, palette::MACHINES, false, |ui| {
-            let title = palette::heading(t!("Machines ({n})", n = overview.machines.machines.len()), palette::MACHINES);
+            let title = palette::heading(t!("Machines ({n})", n = overview.machines.machines.len()));
             egui::CollapsingHeader::new(title).id_salt("maschinen").show(ui, |ui| {
                 if let Some(e) = &overview.machines.error {
                     ui.colored_label(palette::REMOVE, t!("not readable: {e}", e = e));
@@ -412,7 +426,7 @@ impl FcamWindow {
             Some(n) => t!("replaces a T{n} there", n = n),
             None => t!("replaces the tools with the same numbers there").to_owned(),
         };
-        ui.menu_button(RichText::new(title).color(palette::TOOLS), |ui| {
+        ui.menu_button(title, |ui| {
             for to in others {
                 if ui.button(to.label()).on_hover_text(&hover).clicked() {
                     self.send(Action::CopyTools { from: from.clone(), to: to.clone(), only });
@@ -498,7 +512,7 @@ impl FcamWindow {
         });
         let owner = ToolOwner::Machine(m.name.clone());
         let targets = ToolOwner::all(overview);
-        let title = RichText::new(t!("Tool set ({n})", n = m.tools.len())).color(palette::TOOLS);
+        let title = palette::heading(t!("Tool set ({n})", n = m.tools.len()));
         egui::CollapsingHeader::new(title).id_salt(("werkzeugsatz", &m.name)).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -534,7 +548,7 @@ impl FcamWindow {
 
     fn job(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job) {
         palette::section(ui, palette::JOB, false, |ui| {
-            let title = palette::heading(t!("Job “{name}”", name = job.name), palette::JOB).size(16.0);
+            let title = palette::heading(t!("Job “{name}”", name = job.name)).size(16.0);
             egui::CollapsingHeader::new(title).id_salt(("job", &job.name)).default_open(true).show(ui, |ui| {
                 self.delete_job_button(ui, job);
                 if job.error.is_none() {
@@ -556,7 +570,7 @@ impl FcamWindow {
                     self.send(Action::Edit { entry: "setup".into(), form: new_setup_form(job) });
                 }
                 palette::section(ui, palette::TOOLS, false, |ui| {
-                    let title = palette::heading(t!("Tools of the job ({n})", n = job.tools.len()), palette::TOOLS);
+                    let title = palette::heading(t!("Tools of the job ({n})", n = job.tools.len()));
                     egui::CollapsingHeader::new(title).id_salt(("werkzeuge", &job.name)).show(ui, |ui| {
                         if ui
                             .add(palette::small_button(ui, t!("+ New tool"), palette::TOOLS))
@@ -742,7 +756,7 @@ impl FcamWindow {
     fn setup(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: &Setup) {
         palette::section(ui, palette::SETUP, setup.current, |ui| {
             let title = if setup.current { t!("{name} (current)", name = setup.name) } else { setup.name.clone() };
-            egui::CollapsingHeader::new(palette::heading(title, palette::SETUP)).id_salt(("setup", &job.name, &setup.name)).default_open(true).show(
+            egui::CollapsingHeader::new(palette::heading(title)).id_salt(("setup", &job.name, &setup.name)).default_open(true).show(
                 ui,
                 |ui| {
                     for line in &setup.about {
@@ -773,7 +787,7 @@ impl FcamWindow {
                     ui.horizontal_wrapped(|ui| {
                         let can_post = setup.operations.iter().any(|o| !o.skip);
                         if ui
-                            .add_enabled(can_post, palette::button(ui, t!("Write program"), palette::PROGRAM))
+                            .add_enabled(can_post, palette::primary(ui, t!("Write program")))
                             .on_hover_text(t!("into the `cam` folder, under the job's name, with the setup sheet (FCam 0.29) beside it; also into the machine's own folder"))
                             .clicked()
                         {
@@ -822,7 +836,7 @@ impl FcamWindow {
             ("sketch-slot", t!("Slot from sketch curves")),
             ("sketch-edge", t!("Chamfer or engraving")),
         ];
-        ui.menu_button(RichText::new(t!("+ New operation")).strong().color(palette::SETUP), |ui| {
+        ui.menu_button(RichText::new(t!("+ New operation")).strong().color(crate::style::accent(ui)), |ui| {
             for (entry, label) in &entries {
                 let (colour, _) = palette::operation(entry);
                 let kinds = new_tools(overview, entry);
@@ -846,7 +860,7 @@ impl FcamWindow {
                             && *entry == "sketch"
                             && !overview.sketches.is_empty()
                         {
-                            ui.menu_button(RichText::new(&t.line).color(palette::TOOLS), |ui| {
+                            ui.menu_button(&t.line, |ui| {
                                 let form = new_operation_form_with(job, t.number, &fit.set);
                                 if ui
                                     .button(t!("Choose curves or profiles in the form …"))
@@ -871,7 +885,7 @@ impl FcamWindow {
                             });
                             continue;
                         }
-                        let row = ui.add_enabled(fit.is_some(), egui::Button::new(RichText::new(&t.line).color(palette::TOOLS)));
+                        let row = ui.add_enabled(fit.is_some(), egui::Button::new(t.line.as_str()));
                         let row = row.on_disabled_hover_text(t!("does not fit: this needs {kinds}", kinds = wanted.join(t!(" or "))));
                         if let Some(fit) = fit
                             && row.clicked()
@@ -906,7 +920,7 @@ impl FcamWindow {
         let shown = current.map_or_else(|| t!("T{number} – not in the job", number = op.tool), |t| t.line.clone());
         let mut chosen = None;
         egui::ComboBox::from_id_salt(("werkzeug", &job.name, &setup.name, op.number))
-            .selected_text(RichText::new(shown).color(palette::TOOLS))
+            .selected_text(shown)
             .truncate()
             .width(ui.available_width().clamp(160.0, 420.0))
             .show_ui(ui, |ui| {
@@ -992,7 +1006,7 @@ impl FcamWindow {
 fn copy_machine_menu(ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: Option<&Setup>, machine: &str, sends: &mut Vec<Action>) {
     let to_setup = |job: &Job, s: &Setup| Action::SetSetupMachine { job: job.name.clone(), setup: s.name.clone(), machine: Some(machine.to_owned()) };
     let to_job = |job: &Job| Action::SetMachine { job: job.name.clone(), machine: Some(machine.to_owned()) };
-    ui.menu_button(RichText::new(t!("Copy to …")).color(palette::MACHINES), |ui| {
+    ui.menu_button(t!("Copy to …"), |ui| {
         let siblings: Vec<&Setup> = job.setups.iter().filter(|s| setup.is_none_or(|own| own.name != s.name)).collect();
         if !siblings.is_empty() {
             let all = if setup.is_some() { t!("every other setup of this job") } else { t!("fixed into every setup of this job") };

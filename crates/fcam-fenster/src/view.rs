@@ -223,7 +223,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         return None;
     };
     if let Some(e) = &paths.error {
-        ui.colored_label(Color32::from_rgb(200, 70, 50), t!("Toolpaths: {e}", e = e));
+        ui.colored_label(crate::style::ERROR, t!("Toolpaths: {e}", e = e));
         ui.allocate_space(ui.available_size());
         return None;
     }
@@ -302,7 +302,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
                 None => ui.weak(t!("select the model in SolidCraft; the toolpaths stay as they are")),
             };
             if let Some(e) = &paths.model_error {
-                ui.colored_label(Color32::from_rgb(200, 70, 50), t!("Model: {e}", e = e));
+                ui.colored_label(crate::style::ERROR, t!("Model: {e}", e = e));
             }
         });
     }
@@ -313,7 +313,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
             ui.weak(summary);
         });
         for p in problems {
-            ui.colored_label(Color32::from_rgb(200, 70, 50), p);
+            ui.colored_label(crate::style::ERROR, p);
         }
     }
     let size = ui.available_size().max(Vec2::new(120.0, 120.0));
@@ -424,7 +424,7 @@ fn legend(ui: &mut egui::Ui, state: &mut ViewState, op: &PathOperation) -> Optio
         }
     }
     if op.error.is_some() {
-        ui.colored_label(Color32::from_rgb(200, 70, 50), t!("no toolpath"));
+        ui.colored_label(crate::style::ERROR, t!("no toolpath"));
     }
     response.hovered().then_some(op.number)
 }

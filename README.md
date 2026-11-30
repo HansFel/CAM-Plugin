@@ -288,6 +288,16 @@ and `--lang en|de|auto` overrides it for one start. Numbers follow the language 
 What the plugin itself writes (the tree's lines, the plugin's messages) stays in the plugin's
 language until the plugin is localised too.
 
+FCam 0.39.6 gives FCam-Fenster a calmer, CAD-style look of its own (`crates/fcam-fenster/src/style.rs`):
+neutral graphite or paper surfaces in the system's dark or light theme, thin borders, one blue
+accent, and IBM Plex Sans and Mono (SIL OFL 1.1, `crates/fcam-fenster/fonts/`). Each section of
+the tree is a neutral card with a stripe of its colour at the left edge (job blue, setup teal,
+tools amber, machines violet; the current setup framed in its colour). The top bar shows the
+connection as a green or red pill, "New job" and "Write program" are the filled primary buttons,
+"Remove" stays red, and the status line below shows a coloured dot with the message. egui's emoji
+faces are switched on, so 🌐, ✔ and ⚠ no longer show as empty boxes. The look is FCam's own; no
+SolidCraft theme, UI kit or look material is used. The plugin is unchanged apart from its version.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

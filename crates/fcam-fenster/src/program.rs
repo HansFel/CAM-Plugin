@@ -3,7 +3,7 @@
 //! its toolpaths, and saved into the `cam` folder (through FCam) or anywhere (a file dialog).
 
 use crate::t;
-use eframe::egui::{self, Color32, RichText, TextStyle};
+use eframe::egui::{self, RichText, TextStyle};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -136,11 +136,11 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
     });
     ui.horizontal_wrapped(|ui| {
         match &program.written {
-            Some(path) => ui.label(RichText::new(t!("written: {path}", path = path)).color(Color32::from_rgb(60, 150, 80))),
+            Some(path) => ui.label(RichText::new(t!("written: {path}", path = path)).color(crate::style::OK)),
             None => ui.weak(t!("not saved")),
         };
         if let Some((ok, line)) = &program.check {
-            let colour = if *ok { Color32::from_rgb(60, 150, 80) } else { Color32::from_rgb(200, 70, 50) };
+            let colour = if *ok { crate::style::OK } else { crate::style::ERROR };
             ui.label(RichText::new(line).color(colour));
         }
     });

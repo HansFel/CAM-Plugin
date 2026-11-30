@@ -9,6 +9,7 @@ project goals and legal pages). Reserve a task by filling in owner, branch and d
 | T2 | Plugin in English: manifest, messages, replies; German kept as a catalog for FCam-Fenster's `lang` | Codex | `codex/plugin-english` in `C:\dev\fcam-plugin-english` | open — `HANDOFF_CODEX_PLUGIN_ENGLISH.md` |
 | T3 | User guide in English (`docs/guide/`), for people installing and using the plugin | Codex | after T2, same worktree | open — `HANDOFF_CODEX_USER_GUIDE.md` |
 | T4 | Repo pages: project goals, safety notice and disclaimer, imprint template, contributing | Claude (drafts) | main worktree | review (2026-11-29): `GOALS.md`, `SAFETY.md`, `DISCLAIMER.md`, `IMPRINT.md` (template, maintainer fills in), `CONTRIBUTING.md` |
+| T5 | FCam-Fenster in a calmer, professional CAD look (own theme, IBM Plex fonts, neutral cards, toolbar and status bar); FCam's own design, not SolidCraft's brand material | Claude | `kimi/fcam-0.33-simulation` in `C:\dev\fcam-simulation` | review (2026-11-30, FCam 0.39.6): `src/style.rs`, neutral cards in `palette.rs`, top and status bar in `app.rs` |
 | R1 | Review T1 (missing catalog keys, untranslated strings, wrong German/English) | Mistral | read-only | open |
 | R2 | Review T2 (meaning kept in every message, tests, manifest) | Mistral | read-only | waits for T2 |
 | R3 | Review T3 and T4 (clarity for new users; legal pages complete, no personal data) | Mistral | read-only | T4 part open now; T3 part waits for T3 |

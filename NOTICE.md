@@ -27,3 +27,7 @@ maintainers.
   (`crates/craft-plugin/wit/plugin.wit` in <https://github.com/tangency-labs/solidcraft>, MIT OR
   Apache-2.0, copyright the SolidCraft contributors), copied unchanged so FCam's bindings match
   the app's.
+- `crates/fcam-fenster/fonts/` holds IBM Plex Sans (variable) and IBM Plex Mono Regular, copyright
+  IBM Corp., under the SIL Open Font License 1.1 (the `OFL.txt` beside each font). FCam-Fenster's
+  colours, sizes and layout are FCam's own (`crates/fcam-fenster/src/style.rs`); no SolidCraft
+  theme, UI kit or look material is used.
