@@ -180,3 +180,33 @@ fn a_corner_radius_end_mill_faces_with_lanes_no_wider_than_its_flat() {
     let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 10, "corner_radius": 6})).unwrap_err();
     assert_eq!(e.field, "corner_radius");
 }
+
+#[test]
+fn the_strategy_and_the_direction_reach_the_program() {
+    let base = json!({"body": "Body1", "depth": 1, "tool_diameter": 6});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        gcode(&run(&mut plate(false), p).unwrap())
+    };
+    // Along Y: every cutting lane keeps its X and the lanes reach past the stock in Y
+    // ([-10, 10] plus the Ø6 tool's radius and its 3 mm overrun).
+    let along_y = feed_ends(&with(json!({"direction": "y"})));
+    let max_y = along_y.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!((max_y - 16.0).abs() < 1e-6, "{along_y:?}");
+    // One-way: every lane is cut in the same direction, so there are as many lanes as plunges
+    // and the program goes up between them.
+    let one_way = with(json!({"strategy": "one-way"}));
+    let zigzag = with(json!({}));
+    let rapids = |g: &str| g.lines().filter(|l| l.trim_start().starts_with("G0")).count();
+    assert!(rapids(&one_way) > rapids(&zigzag) + 2, "one-way goes back above the stock:\n{one_way}");
+    // The spirals cut rings: the program differs from the lanes and from each other.
+    let (inward, outward) = (with(json!({"strategy": "spiral-in"})), with(json!({"strategy": "spiral-out"})));
+    assert!(inward != zigzag && outward != zigzag && inward != outward);
+    // An angle only with `direction` `angle`; out of range is refused on its field.
+    assert_ne!(with(json!({"direction": "angle", "angle": 30})), zigzag);
+    let err = run(&mut plate(false), json!({"body": "Body1", "depth": 1, "tool_diameter": 6, "direction": "angle", "angle": 400})).unwrap_err();
+    assert_eq!(err.field, "angle");
+    let err = run(&mut plate(false), json!({"body": "Body1", "depth": 1, "tool_diameter": 6, "strategy": "spiral"})).unwrap_err();
+    assert!(err.reason.contains("spiral-in"), "the refusal names the strategies: {err:?}");
+}

@@ -24,6 +24,8 @@ pub(crate) const PICKS: &str = "geometry";
 /// The second selection field of the entries that cut to a depth: the one face, edge or point
 /// whose height is the cut's bottom ([`depth_pick`]).
 pub(crate) const DEPTH_AT: &str = "depth_at";
+/// The selection field where the cut's top is picked on the model (the `sketch` entry).
+pub(crate) const TOP_AT: &str = "top_at";
 /// Most picks one operation takes.
 const MAX_PICKS: usize = 2_000;
 
@@ -393,20 +395,31 @@ pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) ->
     Ok(axes)
 }
 
-/// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]): the model Z
-/// (in the setup's turned frame, as every reply) of the one picked horizontal planar face,
-/// straight horizontal model edge, vertex or sketch point. `None` when nothing is picked there.
-/// More than one pick, a slanted face or edge, a curved edge and anything else are refused.
+/// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]); see
+/// [`height_pick`].
 pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
-    let Some(items) = given_at(host, entry, fields, DEPTH_AT)? else { return Ok(None) };
+    height_pick(host, entry, fields, DEPTH_AT, "die Tiefe")
+}
+
+/// The top of the cut, where it starts, from the selection field [`TOP_AT`]; see [`height_pick`].
+pub(crate) fn top_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
+    height_pick(host, entry, fields, TOP_AT, "die Oberkante")
+}
+
+/// A height picked in the selection field `key`: the model Z (in the setup's turned frame, as
+/// every reply) of the one picked horizontal planar face, straight horizontal model edge, vertex
+/// or sketch point. `None` when nothing is picked there. More than one pick, a slanted face or
+/// edge, a curved edge and anything else are refused on `key`; `what` names the height there.
+fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>, key: &str, what: &str) -> Result<Option<f64>, EntryError> {
+    let Some(items) = given_at(host, entry, fields, key)? else { return Ok(None) };
     let [it] = items.as_slice() else {
-        return Err(refuse(DEPTH_AT, "für die Tiefe genau eine Fläche, Kante oder einen Punkt wählen"));
+        return Err(refuse(key, format!("für {what} genau eine Fläche, Kante oder einen Punkt wählen")));
     };
     let z = match it {
         Item::SketchPoint { position: Some(p) } | Item::Vertex { point: Some(p), .. } => p[2],
         Item::Face { surface: Surface::Plane { point, normal }, .. } => {
             if axis_of(*normal) != Some(2) {
-                return Err(refuse(DEPTH_AT, "die gewählte Fläche steht nicht waagrecht; für die Tiefe eine Fläche quer zur Werkzeugachse wählen"));
+                return Err(refuse(key, format!("die gewählte Fläche steht nicht waagrecht; für {what} eine Fläche quer zur Werkzeugachse wählen")));
             }
             point[2]
         }
@@ -419,25 +432,25 @@ pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<Stri
                 .iter()
                 .find(|e| e.get("index").and_then(Value::as_u64) == Some(*index))
                 .cloned()
-                .ok_or_else(|| refuse(DEPTH_AT, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+                .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
             let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
             };
             let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
             let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
             let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
             if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
             }
             if along[2].abs() > 1e-6 * chord.max(1.0) {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante liegt nicht waagrecht; für die Tiefe eine waagrechte Kante wählen"));
+                return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
             }
             start[2]
         }
-        _ => return Err(refuse(DEPTH_AT, "für die Tiefe eine waagrechte Fläche, eine gerade Kante oder einen Punkt wählen")),
+        _ => return Err(refuse(key, format!("für {what} eine waagrechte Fläche, eine gerade Kante oder einen Punkt wählen"))),
     };
     if !z.is_finite() {
-        return Err(refuse(DEPTH_AT, "die gewählte Höhe ist keine Zahl"));
+        return Err(refuse(key, "die gewählte Höhe ist keine Zahl"));
     }
     Ok(Some(z))
 }

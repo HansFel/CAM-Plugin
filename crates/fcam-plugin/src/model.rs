@@ -57,6 +57,7 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "tab_height",
     "floor_stock",
     "finish",
+    "overmill_bores",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -525,6 +526,70 @@ pub(crate) fn highest_point(host: &mut dyn Host) -> Result<f64, EntryError> {
     Ok(top.unwrap_or(f64::NEG_INFINITY))
 }
 
+/// How far a pocket's inner circle may lie from a bore of the model, and differ from its
+/// diameter, to be taken for that bore (mm).
+const BORE_MATCH: f64 = 0.05;
+
+/// The centre and radius of `lp` when it is one circle: arcs about one centre with one radius,
+/// all the way round.
+fn circle(lp: &Loop2) -> Option<(Vec2, f64)> {
+    let mut found: Option<(Vec2, f64)> = None;
+    let mut turned = 0.0;
+    for seg in &lp.segs {
+        let Seg2::Arc { center, radius, sweep, .. } = *seg else { return None };
+        match found {
+            Some((c, r)) if (c.x - center.x).hypot(c.y - center.y) > 1e-6 || (r - radius).abs() > 1e-6 => return None,
+            _ => found = Some((center, radius)),
+        }
+        turned += sweep.abs();
+    }
+    found.filter(|_| (turned - TAU).abs() < 1e-6)
+}
+
+/// "Bohrungen überfräsen": drops from the pocket's `regions` (work XY in `map`) every inner loop
+/// that is a round hole of the model, so the pocket clears over it instead of leaving it as an
+/// island. A loop is dropped only when it is a circle and a bore of some body ([`bores`]: round,
+/// along the tool axis, open at its top) has the same centre and diameter within
+/// [`BORE_MATCH`], opens no lower than the pocket's bottom and reaches down to it (or through):
+/// then there is no material in it between the pocket's top and bottom to keep. Every other inner loop (a boss, a square, a
+/// circle with no bore under it) stays an island. Returns how many were dropped and kept.
+pub(crate) fn overmill_bores(host: &mut dyn Host, map: &mut serde_json::Map<String, Value>, zero: [f64; 3]) -> Result<(usize, usize), EntryError> {
+    let Some(value) = map.get("regions") else { return Ok((0, 0)) };
+    let mut regions: Vec<Region2> = serde_json::from_value(value.clone()).map_err(|e| refuse("overmill_bores", e.to_string()))?;
+    let bottom = map.get("bottom").and_then(Value::as_f64).ok_or_else(|| refuse("overmill_bores", "the pocket has no bottom"))?;
+    if !regions.iter().any(|r| r.holes.iter().any(|h| circle(h).is_some())) {
+        return Ok((0, regions.iter().map(|r| r.holes.len()).sum()));
+    }
+    let inspected: Inspected =
+        host_reply("document.inspect", host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false}))?)?;
+    let mut all = Vec::new();
+    for body in &inspected.bodies {
+        let which = json!({"body": body.name});
+        let faces: FaceList = host_reply("model.faces", host.run("model.faces", which.clone())?)?;
+        let edges: EdgeList = host_reply("model.edges", host.run("model.edges", which)?)?;
+        all.extend(bores(&faces.faces, &edges.edges).0);
+    }
+    let is_bore = |lp: &Loop2| {
+        circle(lp).is_some_and(|(c, r)| {
+            all.iter().any(|b| {
+                (b.x - zero[0] - c.x).hypot(b.y - zero[1] - c.y) <= BORE_MATCH
+                    && (b.diameter - 2.0 * r).abs() <= BORE_MATCH
+                    && b.top - zero[2] >= bottom - 1e-6
+                    && (b.through || b.bottom - zero[2] <= bottom + 1e-6)
+            })
+        })
+    };
+    let (mut dropped, mut kept) = (0, 0);
+    for region in &mut regions {
+        let before = region.holes.len();
+        region.holes.retain(|h| !is_bore(h));
+        dropped += before - region.holes.len();
+        kept += region.holes.len();
+    }
+    map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("overmill_bores", e.to_string()))?);
+    Ok((dropped, kept))
+}
+
 fn mm(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     format!("{r}")
@@ -734,6 +799,10 @@ pub(crate) struct SketchInput {
     /// The finishing pass (see [`crate::PocketInput`]).
     #[serde(default)]
     finish: bool,
+    /// Pocket only: inner circles that are bores of the model are cleared over, not left as
+    /// islands ([`crate::model::overmill_bores`]).
+    #[serde(default)]
+    overmill_bores: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -1192,8 +1261,12 @@ fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool)
     opts.apply_common(&mut map);
     // `PocketInput` takes the ramp angle in degrees and converts it itself.
     map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+    let overmilled = if input.overmill_bores { Some(overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?) } else { None };
     let mut planned = pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?;
     planned.extra.insert(used.0.into(), used.1);
+    if let Some((dropped, kept)) = overmilled {
+        planned.extra.insert("overmilled_bores".into(), json!({"cleared": dropped, "islands": kept}));
+    }
     Ok(planned)
 }
 

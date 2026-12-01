@@ -780,3 +780,145 @@ fn open_and_closed_chains_are_two_operations_and_an_island_stays_an_island() {
     assert!(ends.iter().all(|(x, y)| (x * x + y * y).sqrt() >= 18.0 - 1e-6), "the Ø6 tool keeps 3 mm off the Ø30 island: {ends:?}");
     assert_eq!(run(&mut absatz(), "sketch", curves(json!({"curves": "x9"}))).unwrap_err().field, "curves");
 }
+
+/// "Bohrungen überfräsen" drops only the inner circles that are bores of the model reaching from
+/// at most the pocket's bottom up: a boss, a circle with no bore, a square, a blind hole ending
+/// above the pocket's floor and a hole opening below it stay islands.
+#[test]
+fn only_inner_circles_over_a_bore_down_to_the_pocket_floor_are_cleared() {
+    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    let circle =
+        |x: f64, y: f64, r: f64| Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(x, y), radius: r, start: 0.0, sweep: -std::f64::consts::TAU }] };
+    let square = |x: f64, y: f64, h: f64| Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(x - h, y - h), b: Vec2::new(x - h, y + h) },
+            Seg2::Line { a: Vec2::new(x - h, y + h), b: Vec2::new(x + h, y + h) },
+            Seg2::Line { a: Vec2::new(x + h, y + h), b: Vec2::new(x + h, y - h) },
+            Seg2::Line { a: Vec2::new(x + h, y - h), b: Vec2::new(x - h, y - h) },
+        ],
+    };
+    let outer = Loop2 {
+        segs: square(0.0, 0.0, 58.0)
+            .segs
+            .iter()
+            .rev()
+            .map(|s| match *s {
+                Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+                s => s,
+            })
+            .collect(),
+    };
+    let holes = vec![
+        circle(-50.0, 30.0, 3.0),  // the Ø6 through hole: cleared
+        circle(0.0, 0.0, 15.0),    // the Ø30 boss: no bore, an island
+        circle(20.0, 20.0, 2.5),   // the blind Ø5 hole, floor at Z 4
+        circle(35.0, -10.0, 3.0),  // a circle with no bore under it
+        square(-20.0, -20.0, 3.0), // not round
+        circle(-35.0, 0.0, 6.0),   // the Ø12 through hole, opening at Z 10
+    ];
+    let plan = |bottom: f64, zero: [f64; 3]| {
+        let mut map = serde_json::Map::new();
+        map.insert("regions".into(), serde_json::to_value(vec![Region2 { outer: outer.clone(), holes: holes.clone() }]).unwrap());
+        map.insert("bottom".into(), json!(bottom));
+        let counts = super::overmill_bores(&mut plate(), &mut map, zero).unwrap();
+        let regions: Vec<Region2> = serde_json::from_value(map["regions"].clone()).unwrap();
+        let centres: Vec<(f64, f64)> = regions[0]
+            .holes
+            .iter()
+            .map(|h| match h.segs[0] {
+                Seg2::Arc { center, .. } => (center.x, center.y),
+                Seg2::Line { a, .. } => (a.x + 3.0, a.y + 3.0),
+                _ => unreachable!(),
+            })
+            .collect();
+        (counts, centres)
+    };
+    // Floor at Z 5: the through holes and the blind hole (down to Z 4) are cleared.
+    let ((dropped, kept), left) = plan(5.0, [0.0; 3]);
+    assert_eq!((dropped, kept), (3, 3), "{left:?}");
+    assert_eq!(left, vec![(0.0, 0.0), (35.0, -10.0), (-20.0, -20.0)]);
+    // Floor at Z 3: the blind hole ends above it and stays.
+    let ((dropped, _), left) = plan(3.0, [0.0; 3]);
+    assert_eq!(dropped, 2);
+    assert!(left.contains(&(20.0, 20.0)), "{left:?}");
+    // Floor at Z 12, above where the holes open at Z 10: every one stays.
+    assert_eq!(plan(12.0, [0.0; 3]).0, (0, 6));
+    // The work zero moves the model's bores into work XY: shifted by 1 mm, nothing matches.
+    assert_eq!(plan(5.0, [1.0, 0.0, 0.0]).0, (0, 6));
+    // In work coordinates the bottom is work Z: zero at Z 10 makes the floor Z 5 into -5.
+    assert_eq!(plan(-5.0, [0.0, 0.0, 10.0]).0.0, 3);
+}
+
+/// The `sketch` pocket with "Bohrungen überfräsen": over the plate, the Ø6 circle drawn over the
+/// Ø6 through hole is cleared, the Ø30 circle round the boss stays an island.
+#[test]
+fn a_sketch_pocket_clears_over_the_bores_and_keeps_the_boss() {
+    let host = || {
+        let mut h = absatz();
+        let mut model = plate_replies();
+        h.replies.insert("model.faces".into(), model.remove("model.faces").unwrap());
+        h.replies.insert("model.edges".into(), model.remove("model.edges").unwrap());
+        let reply = h.replies.get_mut("sketch.inspect").unwrap();
+        reply["curves"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "c2", "type": "circle", "construction": false, "center": "d", "center_at": [-50, 30], "radius": 3.0}));
+        reply["profiles"][0]["holes"].as_array_mut().unwrap().push(json!(["c2"]));
+        h
+    };
+    let params = |overmill: bool| json!({"sketch": "CAM_Absatz", "profiles": "0", "kind": "pocket", "depth": 2, "tool_diameter": 6, "overmill_bores": overmill});
+    let near = |g: &str, x: f64, y: f64, r: f64| feed_ends(g).iter().any(|e| (e.0 - x).hypot(e.1 - y) < r);
+    let off = run(&mut host(), "sketch", params(false)).unwrap();
+    assert!(off.get("overmilled_bores").is_none());
+    assert!(!near(&gcode(&off), -50.0, 30.0, 3.0 + 3.0 - 1e-6), "without the switch the Ø6 circle is an island");
+    let on = run(&mut host(), "sketch", params(true)).unwrap();
+    assert_eq!(on["overmilled_bores"], json!({"cleared": 1, "islands": 1}));
+    let g = gcode(&on);
+    assert!(near(&g, -50.0, 30.0, 3.0), "the pocket now runs over the hole:\n{g}");
+    // The boss stays: no feed end comes within the tool's radius of its Ø30 wall's inside.
+    assert!(feed_ends(&g).iter().all(|e| e.0.hypot(e.1) >= 15.0 + 3.0 - 1e-6), "the Ø30 boss is kept");
+}
+
+/// "Oberkante bei": the cut's top picked on the model, as "Tiefe bis" picks its bottom. The
+/// sketch lies at Z 10; a face picked at Z 8 starts the cut there.
+#[test]
+fn a_top_picked_on_the_model_starts_the_cut_there() {
+    let profile = json!({"sketch": "CAM_Absatz", "profiles": "0", "tool_diameter": 6, "stepdown": 1});
+    let with = |extra: Value| {
+        let mut p = profile.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        p
+    };
+    let faces = json!({"faces": [
+        {"index": 3, "name": "Pocket1.floor", "plane_normal": [0, 0, 1], "point": [0, 0, 4]},
+        {"index": 5, "name": "Step.top", "plane_normal": [0, 0, 1], "point": [0, 0, 8]},
+        {"index": 6, "name": "Wall", "plane_normal": [1, 0, 0], "point": [0, 0, 8]},
+    ]});
+    let host = || {
+        let mut h = absatz();
+        h.replies.insert("model.faces".into(), faces.clone());
+        h
+    };
+    let pick = |index: u64| json!([{"type": "face", "body": "Body1", "index": index}]);
+    // Top picked at Z 8, typed depth 2: as typing the top 8.
+    let typed = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 8, "depth": 2}))).unwrap());
+    assert!(typed.contains("Z6") && !typed.contains("Z9"), "{typed}");
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top_at": pick(5), "depth": 2}))).unwrap()), typed);
+    // The pick wins over a typed top.
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top": 3, "top_at": pick(5), "depth": 2}))).unwrap()), typed);
+    // Both picked: from Z 8 down to Z 4.
+    let both = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 8, "depth": 4}))).unwrap());
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top_at": pick(5), "depth_at": pick(3)}))).unwrap()), both);
+    // A job keeps the top as `top_z` and plans it again without the pick.
+    assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 4}))).unwrap()), both);
+    // The work zero turns the picked model Z into work Z.
+    let shifted = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 6, "depth": 4, "zero_z": 2}))).unwrap());
+    assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 4, "zero_z": 2}))).unwrap()), shifted);
+    // A bottom not below the picked top is refused on "Tiefe bis"; a slanted face on "Oberkante bei".
+    assert_eq!(run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 9}))).unwrap_err().field, "depth_at");
+    let e = run(&mut host(), "sketch", with(json!({"top_at": pick(6), "depth": 2}))).unwrap_err();
+    assert_eq!(e.field, "top_at");
+    assert!(e.reason.contains("für die Oberkante"), "{e:?}");
+}

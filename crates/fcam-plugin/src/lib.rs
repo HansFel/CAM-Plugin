@@ -291,8 +291,10 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
                 }
-                if let Some(depth_at) = fields.get_mut(selection::DEPTH_AT) {
-                    turn.turn_value(depth_at);
+                for key in [selection::DEPTH_AT, selection::TOP_AT] {
+                    if let Some(picked) = fields.get_mut(key) {
+                        turn.turn_value(picked);
+                    }
                 }
                 selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
                 // The depth picked on the model is kept as the bottom's model Z, so a job plans
@@ -307,6 +309,17 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                     })?
                 {
                     fields.insert("bottom_z".into(), json!(z));
+                }
+                // The top picked on the model likewise, as the top's model Z.
+                if TOP_PICK_ENTRIES.contains(&entry)
+                    && let Some(z) = selection::top_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields).map_err(|mut e| {
+                        if e.field == selection::TOP_AT && e.command.is_none() {
+                            e.reason = dialog::depth_note(&e.reason, &setup_name, turn);
+                        }
+                        e
+                    })?
+                {
+                    fields.insert("top_z".into(), json!(z));
                 }
             }
             if entry == "setup" {
@@ -561,6 +574,7 @@ const SKETCH_ENTRY_KEYS: &[&str] = &[
     "tabs",
     "tab_width",
     "tab_height",
+    "overmill_bores",
 ];
 
 /// Which way the `sketch` entry goes: model edges or a model face when `edges` or `face` is given
@@ -1151,10 +1165,13 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
 pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 
+/// The entries whose dialog has the `top_at` selection field (the cut's top picked on the model).
+pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch"];
+
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
 const FLAT_KEYS: &[&str] =
-    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
+    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "top_z", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
 const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
@@ -1181,6 +1198,10 @@ struct Flat {
     corner_radius: Option<f64>,
     /// The top of the cut (mm); by default 0, or the entry's own (a sketch's plane).
     top: Option<f64>,
+    /// The cut's top as a model Z (mm, in the setup's turned frame), from the entry's `top_at`
+    /// pick; it wins over `top` ([`Flat::resolve_top`]).
+    #[serde(default)]
+    top_z: Option<f64>,
     /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
     #[serde(default)]
     depth: f64,
@@ -1210,6 +1231,7 @@ impl Flat {
     /// else `default_top` (both work Z), with the work zero at model Z `zero_z`. A bottom that is
     /// not below the top is refused on `depth_at`, the field it was picked in.
     pub(crate) fn resolve_bottom(&mut self, default_top: f64, zero_z: f64) -> Result<(), EntryError> {
+        self.resolve_top(zero_z)?;
         let Some(z) = self.bottom_z.take() else { return Ok(()) };
         let depth = self.top.unwrap_or(default_top) - (z - zero_z);
         if !(depth.is_finite() && depth > 1e-9) {
@@ -1222,6 +1244,18 @@ impl Flat {
         Ok(())
     }
 
+    /// Turns a picked top (`top_z`, model Z) into `top` (work Z), the work zero at model Z
+    /// `zero_z`. [`Flat::resolve_bottom`] calls it first, as it reads the top.
+    pub(crate) fn resolve_top(&mut self, zero_z: f64) -> Result<(), EntryError> {
+        let Some(z) = self.top_z.take() else { return Ok(()) };
+        let top = z - zero_z;
+        if !top.is_finite() {
+            return Err(refuse(selection::TOP_AT, "die gewählte Oberkante ist keine Zahl"));
+        }
+        self.top = Some(top);
+        Ok(())
+    }
+
     /// The fields `contour`, `pocket` and `drill` share, as their JSON input.
     fn common(&self, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
         self.common_at(0.0, default_feed, default_rpm)
@@ -1231,6 +1265,10 @@ impl Flat {
     fn common_at(&self, default_top: f64, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
         if !(self.depth.is_finite() && self.depth > 0.0) {
             return Err(refuse("depth", "the depth must be above 0 mm"));
+        }
+        // A picked top is never dropped: an entry that does not resolve it refuses it.
+        if self.top_z.is_some() {
+            return Err(refuse(selection::TOP_AT, "diese Bearbeitung nimmt keine am Modell gewählte Oberkante; „Oberkante Z“ eingeben"));
         }
         let top = self.top.unwrap_or(default_top);
         let bottom = top - self.depth;
@@ -1985,10 +2023,11 @@ mod tests {
                             assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
                         }
                         assert!(
-                            key == selection::PICKS || key == selection::DEPTH_AT,
-                            "{name}: the selection fields are `{}` and `{}`",
+                            key == selection::PICKS || key == selection::DEPTH_AT || key == selection::TOP_AT,
+                            "{name}: the selection fields are `{}`, `{}` and `{}`",
                             selection::PICKS,
-                            selection::DEPTH_AT
+                            selection::DEPTH_AT,
+                            selection::TOP_AT
                         );
                         &["minItems", "maxItems", "x-solidcraft-selection"]
                     }
@@ -2097,6 +2136,8 @@ mod tests {
                 "post" => json!("linuxcnc"),
                 "at" => json!("1, 2"),
                 "kind" => json!("helix"),
+                "strategy" => json!("one-way"),
+                "direction" => json!("angle"),
                 "canned_cycles" | "coolant" | "climb" | "left_hand" => json!(true),
                 "tool_number" => json!(1),
                 _ => json!(1.0),

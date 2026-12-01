@@ -1623,7 +1623,7 @@ fn machine_limits_hold_speeds_and_refuse_programs_beyond_them() {
 #[test]
 fn facing_clears_the_whole_stock_in_passes_and_goes_down_in_the_air() {
     let c = cut(2.0, 0.0, 1.0);
-    let params = FaceParams { stepover: 4.0, overrun: 2.0 };
+    let params = FaceParams { stepover: 4.0, overrun: 2.0, angle: 0.0, strategy: FaceStrategy::Zigzag };
     let path = face(v(0.0, 0.0), v(40.0, 30.0), &tool(6.0), &params, &c).unwrap();
     let cuts = cutting_points(&path, 1.5);
     // Two passes, at 1 and at 0.
@@ -2207,7 +2207,7 @@ mod sim_tests {
     #[test]
     fn the_removed_volume_of_a_faced_stock_is_within_two_percent() {
         let cutter = tool(6.0);
-        let params = FaceParams { stepover: 6.0, overrun: 0.0 };
+        let params = FaceParams { stepover: 6.0, overrun: 0.0, angle: 0.0, strategy: FaceStrategy::Zigzag };
         let c = cut(0.0, -4.0, 2.0);
         let path = face(v(0.0, 0.0), v(40.0, 30.0), &cutter, &params, &c).unwrap();
         let mut stock = StockMap::new_box(Vec3::new(0.0, 0.0, -4.0), Vec3::new(40.0, 30.0, 0.0), 0.5).unwrap();
@@ -2216,6 +2216,98 @@ mod sim_tests {
         let expected = 40.0 * 30.0 * 4.0;
         assert!((report.removed - expected).abs() <= expected * 0.02, "{} is not within 2 % of {expected}", report.removed);
         close(at(&stock, 20.0, 15.0), -4.0, 1e-5);
+    }
+
+    /// Every facing strategy, in several directions and with a stepover of up to the diameter,
+    /// takes the whole stock down to the bottom and never rapids through it; the tool goes
+    /// straight down only clear of the stock, and the inside-out spiral ramps no steeper than
+    /// its ramp angle.
+    #[test]
+    fn every_facing_strategy_and_direction_faces_the_whole_stock() {
+        let cutter = tool(6.0);
+        let r = cutter.radius();
+        let c = cut(0.0, -3.0, 1.5);
+        let (lo, hi) = (v(0.0, 0.0), v(40.0, 25.0));
+        for strategy in [FaceStrategy::Zigzag, FaceStrategy::OneWay, FaceStrategy::SpiralIn, FaceStrategy::SpiralOut] {
+            let lanes = matches!(strategy, FaceStrategy::Zigzag | FaceStrategy::OneWay);
+            for deg in [0.0_f64, 30.0, 90.0, 135.0, -60.0] {
+                if !lanes && deg != 0.0 {
+                    continue;
+                }
+                for (stepover, overrun) in [(4.0, 3.0), (6.0, 0.0), (2.5, 1.0)] {
+                    let what = format!("{strategy:?} {deg}° stepover {stepover} overrun {overrun}");
+                    let params = FaceParams { stepover, overrun, angle: deg.to_radians(), strategy };
+                    let path = face(lo, hi, &cutter, &params, &c).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let mut stock = StockMap::new_box(Vec3::new(0.0, 0.0, -3.0), Vec3::new(40.0, 25.0, 0.0), 0.25).unwrap();
+                    let report = stock.cut(&cutter, &path, Vec3::new(-20.0, -20.0, 20.0)).unwrap();
+                    assert!(report.rapid_hits.is_empty(), "{what}: rapids through the stock at {:?}", report.rapid_hits);
+                    let (nx, ny) = stock.size();
+                    for i in 0..nx {
+                        for j in 0..ny {
+                            let h = stock.height(i, j).unwrap();
+                            assert!(h <= -3.0 + 1e-6, "{what}: cell {i},{j} left at {h}");
+                        }
+                    }
+                    let expected = 40.0 * 25.0 * 3.0;
+                    assert!((report.removed - expected).abs() <= expected * 0.02, "{what}: removed {}", report.removed);
+                    // Going down below the depth already cut: straight down only clear of the
+                    // stock, else a gentle ramp.
+                    let mut pos: Option<Vec3> = None;
+                    let mut deepest = 0.0_f64;
+                    for m in &path.moves {
+                        if let (Some(p), Some(to)) = (pos, m.target())
+                            && to.z < p.z - 1e-9
+                            && to.z < deepest - 1e-9
+                        {
+                            let run = (to.x - p.x).hypot(to.y - p.y);
+                            let e = 1e-9;
+                            let outside = to.x <= lo.x - r + e || to.x >= hi.x + r - e || to.y <= lo.y - r + e || to.y >= hi.y + r - e;
+                            let gentle = run > 1e-9 && (p.z - to.z) / run <= FACE_RAMP.tan() + 1e-9;
+                            assert!(outside || gentle, "{what}: goes down into the stock at {to:?} from {p:?}");
+                        }
+                        if let Some(to) = m.target() {
+                            deepest = deepest.min(to.z);
+                        }
+                        pos = m.target().or(pos);
+                    }
+                }
+            }
+        }
+    }
+
+    /// One-way lanes all run the same way, along the chosen direction, with the uncut side on
+    /// their left (climb milling with a clockwise spindle); zigzag at 0° keeps today's lanes.
+    #[test]
+    fn one_way_lanes_run_one_way_and_zigzag_along_x_is_unchanged() {
+        let cutter = tool(6.0);
+        let c = cut(0.0, -1.0, 1.0);
+        for deg in [0.0_f64, 90.0, 45.0] {
+            let params = FaceParams { stepover: 4.0, overrun: 2.0, angle: deg.to_radians(), strategy: FaceStrategy::OneWay };
+            let path = face(v(0.0, 0.0), v(40.0, 30.0), &cutter, &params, &c).unwrap();
+            let u = Vec2::new(deg.to_radians().cos(), deg.to_radians().sin());
+            let mut pos: Option<Vec3> = None;
+            let mut lanes = 0;
+            for m in &path.moves {
+                if let (Some(p), Move::Feed { to, .. }) = (pos, m)
+                    && (to.z - p.z).abs() < 1e-9
+                {
+                    let d = Vec2::new(to.x - p.x, to.y - p.y);
+                    let len = d.x.hypot(d.y);
+                    assert!((d.x * u.x + d.y * u.y - len).abs() < 1e-6, "{deg}°: a cut against the lanes' direction: {p:?} → {to:?}");
+                    lanes += 1;
+                }
+                pos = m.target().or(pos);
+            }
+            assert!(lanes >= 8, "{deg}°: {lanes} lanes");
+        }
+        // Zigzag along X: the lanes of FCam 0.39 exactly (3 + 2 mm past each end, 1 … 29 in Y).
+        let params = FaceParams { stepover: 4.0, overrun: 2.0, angle: 0.0, strategy: FaceStrategy::Zigzag };
+        let path = face(v(0.0, 0.0), v(40.0, 30.0), &cutter, &params, &c).unwrap();
+        let feeds: Vec<Vec3> = path.moves.iter().filter_map(|m| if let Move::Feed { to, .. } = m { Some(*to) } else { None }).collect();
+        assert_eq!(feeds.len(), 1 + 8 + 7, "a plunge, then 8 lanes and 7 steps: {feeds:?}");
+        assert_eq!((feeds[1].x, feeds[1].y), (45.0, 1.0));
+        assert_eq!((feeds[2].x, feeds[2].y), (45.0, 1.0 + 28.0 / 7.0));
+        assert_eq!((feeds[15].x, feeds[15].y), (-5.0, 29.0));
     }
 
     #[test]

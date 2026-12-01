@@ -1560,6 +1560,9 @@ fn op_tool(op: &OperationRecord) -> u64 {
 fn op_detail(op: &OperationRecord) -> String {
     let number = |key: &str| op.params.get(key).and_then(Value::as_f64);
     let mut parts = Vec::new();
+    if op.params.get("top_z").is_some_and(|v| !v.is_null()) {
+        parts.push("Oberkante am Modell".to_owned());
+    }
     if op.params.get("bottom_z").is_some_and(|v| !v.is_null()) {
         parts.push("Tiefe bis Modell".to_owned());
     } else if let Some(d) = number("depth").filter(|d| *d > 0.0) {

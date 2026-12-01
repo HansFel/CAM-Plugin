@@ -101,6 +101,8 @@ pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value
 
 /// [`sketch_edge`] before posting.
 pub(crate) fn sketch_edge_plan(host: &mut dyn Host, mut input: EdgeInput) -> Result<Planned, EntryError> {
+    // A top picked on the model is the top, for both kinds, as a typed one.
+    input.flat.resolve_top(input.zero_z)?;
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
         // A chamfer's depth comes from its width and the cone, so there is no bottom to pick.
         EdgeKind::Chamfer if input.flat.bottom_z.is_some() => {

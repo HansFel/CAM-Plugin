@@ -49,6 +49,7 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "tab_height",
     "floor_stock",
     "finish",
+    "overmill_bores",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -108,6 +109,10 @@ pub(crate) struct ModelEdgesInput {
     /// The finishing pass (see [`crate::PocketInput`]).
     #[serde(default)]
     finish: bool,
+    /// Pocket only: inner circles that are bores of the model are cleared over, not left as
+    /// islands ([`crate::model::overmill_bores`]).
+    #[serde(default)]
+    overmill_bores: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -440,6 +445,8 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     let part_top = highest_point(host)? - zero[2];
     // Faces picked down to themselves ("Tiefe bis" on the faces' own height): they are pocket
     // floors, cut from the top of the part. Otherwise the faces' height is the top, as before.
+    // A top picked on the model counts as a given top.
+    input.flat.resolve_top(zero[2])?;
     let floors = !given_faces.is_empty() && input.flat.top.is_none() && input.flat.bottom_z.is_some_and(|z| ((z - zero[2]) - plane_z).abs() <= SAME);
     let default_top = if floors { part_top } else { plane_z };
     input.flat.resolve_bottom(default_top, zero[2])?;
@@ -488,7 +495,16 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             }
             map.insert("name".into(), json!(format!("{} pocket", input.body)));
             map.insert("ramp_angle".into(), json!(opts.ramp_angle));
-            pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?
+            let overmilled = if input.overmill_bores {
+                Some(crate::model::overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?)
+            } else {
+                None
+            };
+            let mut planned = pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?;
+            if let Some((dropped, kept)) = overmilled {
+                planned.extra.insert("overmilled_bores".into(), json!({"cleared": dropped, "islands": kept}));
+            }
+            planned
         }
     };
     match given_faces.as_slice() {

@@ -6,7 +6,7 @@
 //! hit between lanes. Work coordinates are model coordinates less the work zero (`zero_x`,
 //! `zero_y`, `zero_z`); the tool axis is Z.
 
-use fcam_core::{Cut, FaceParams, Feeds, Heights, ToolKind, face};
+use fcam_core::{Cut, FaceParams, FaceStrategy, Feeds, Heights, ToolKind, face};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcore_record::Vec2;
@@ -63,6 +63,9 @@ pub(crate) const FACE_KEYS: &[&str] = &[
     "corner_radius",
     "stepover",
     "overrun",
+    "strategy",
+    "direction",
+    "angle",
     "stepdown",
     "feed",
     "spindle_rpm",
@@ -102,6 +105,15 @@ pub(crate) struct FaceInput {
     stepover: Option<f64>,
     /// How far the tool's edge clears the stock's edge (mm); default half the tool diameter.
     overrun: Option<f64>,
+    /// How the passes lie: zigzag lanes (default), one-way lanes, or rings in or out.
+    #[serde(default)]
+    strategy: FaceStrategy,
+    /// The lanes' direction: along X (default), along Y, or at `angle`.
+    #[serde(default)]
+    direction: Direction,
+    /// The lanes' angle from +X (degrees, counter-clockwise), with `direction` `angle`.
+    #[serde(default)]
+    angle: f64,
     /// Depth of each pass (mm); default the tool diameter.
     stepdown: Option<f64>,
     #[serde(default)]
@@ -118,6 +130,28 @@ pub(crate) struct FaceInput {
     zero_y: f64,
     #[serde(default)]
     zero_z: f64,
+}
+
+/// Which way facing lanes run.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    #[default]
+    X,
+    Y,
+    Angle,
+}
+
+impl Direction {
+    /// The lanes' angle from +X in radians, `degrees` for [`Direction::Angle`].
+    fn radians(self, degrees: f64) -> Result<f64, EntryError> {
+        match self {
+            Direction::X => Ok(0.0),
+            Direction::Y => Ok(std::f64::consts::FRAC_PI_2),
+            Direction::Angle if degrees.is_finite() && degrees.abs() <= 360.0 => Ok(degrees.to_radians()),
+            Direction::Angle => Err(refuse("angle", "must be a number of degrees from -360 to 360")),
+        }
+    }
 }
 
 fn one_mm() -> f64 {
@@ -202,7 +236,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
     let stepover = crate::area_stepover(&tool, input.stepover.map(|_| stepover), 0.7)?;
     let cut = Cut { heights: Heights { clearance, retract, top, bottom }, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
-    let params = FaceParams { stepover, overrun };
+    let params = FaceParams { stepover, overrun, angle: input.direction.radians(input.angle)?, strategy: input.strategy };
     let path = face(lo, hi, &tool, &params, &cut)?;
     let job = Job { name: "Face".into(), tool, spindle_rpm: rpm, coolant: input.coolant, post: &input.post, canned_cycles: None, work_offset: None };
     let mut planned = plan_one(job, path, &cut.heights)?;

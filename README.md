@@ -298,6 +298,29 @@ connection as a green or red pill, "New job" and "Write program" are the filled 
 faces are switched on, so 🌐, ✔ and ⚠ no longer show as empty boxes. The look is FCam's own; no
 SolidCraft theme, UI kit or look material is used. The plugin is unchanged apart from its version.
 
+FCam 0.40.0 adds three things to the plugin:
+
+- **Facing strategies and directions** (`model-face`): `strategy` is `zigzag` (the default, the
+  lanes of before), `one-way` (every lane the same way, climb milling; between lanes the tool goes
+  up to the clearance height and back), `spiral-in` (rectangular rings from the stock's edge to
+  its middle) or `spiral-out` (from the middle out, ramping down at 3° along the middle line).
+  `direction` is `x` (default), `y` or `angle` with `angle` in degrees from +X; it applies to the
+  lanes. Lanes reach as far as the stock does within the tool's reach and always start and end
+  clear of it; rings lie at most 1.7 tool radii apart so their corners are cleared, and the
+  outermost ring takes the stock's corners. A simulation test faces a stock with every strategy,
+  several directions and stepovers up to the diameter, and checks that every cell reaches the
+  bottom and no rapid cuts.
+- **"Bohrungen überfräsen"** (`overmill_bores`, pocket only, `sketch` entry from a sketch or a
+  model face): an inner circle of the pocket is cleared over instead of left as an island only
+  when a bore of the model (the hole finder of `model-holes`) has the same centre and diameter
+  within 0.05 mm, opens no lower than the pocket's bottom and reaches down to it or through.
+  Every other inner loop (a boss, a square, a circle with no bore, a blind hole ending above the
+  floor) stays an island. The result names how many were cleared and how many islands remain.
+- **"Oberkante bei"** (`top_at`, `sketch` entry): the cut's top picked on the model (a
+  horizontal face, a straight horizontal edge or a point), as "Tiefe bis" picks its bottom. It
+  wins over "Oberkante Z", a job keeps it as `top_z`, and an entry that cannot use a picked top
+  refuses it rather than dropping it.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

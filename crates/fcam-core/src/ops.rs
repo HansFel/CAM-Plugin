@@ -928,19 +928,55 @@ fn link_is_clear(shape: &Shape, a: Vec2, b: Vec2, wall: f64, r: f64) -> bool {
     (0..=n).all(|i| shape.clear(a.lerp(b, i as f64 / n as f64), wall))
 }
 
+/// How facing lays its passes over the stock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FaceStrategy {
+    /// Lanes side by side, back and forth: each lane starts where the last one ended.
+    #[default]
+    Zigzag,
+    /// Lanes side by side, every one the same way, climb milling; between lanes the tool goes up
+    /// to the clearance height and back to the start side.
+    OneWay,
+    /// Rectangular rings from the stock's edge in to its middle, climb milling.
+    SpiralIn,
+    /// Rectangular rings from the middle out to the stock's edge, climb milling; the tool ramps
+    /// down in the middle ([`FACE_RAMP`]).
+    SpiralOut,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FaceParams {
-    /// Distance between lanes (mm), at most the tool diameter.
+    /// Distance between lanes or rings (mm), at most the tool diameter. Rings are set no more
+    /// than [`RING_GAP`] radii apart, so their corners are cleared too.
     pub stepover: f64,
     /// How far the tool's edge clears the stock's edge at the ends of each lane and beside the
     /// first and last lane (mm), so no rim is left standing.
     pub overrun: f64,
+    /// The lanes' direction (radians from +X): 0 along X, π/2 along Y. Lanes only; rings follow
+    /// the stock's edges.
+    #[serde(default)]
+    pub angle: f64,
+    #[serde(default)]
+    pub strategy: FaceStrategy,
 }
 
+/// The ramp of [`FaceStrategy::SpiralOut`] into each pass, in the middle of the stock (radians, 3°).
+pub const FACE_RAMP: f64 = 3.0 * PI / 180.0;
+
+/// The widest gap between two rings, in tool radii: up to it the tool reaches the material on
+/// the diagonal between two rings' corners (0.586 · gap ≤ radius).
+pub const RING_GAP: f64 = 1.7;
+
 /// Faces the rectangle `lo`–`hi` (work XY, the stock's outline) from the top height down to the
-/// bottom in passes no deeper than the stepdown. Each pass runs lanes along X, side by side in Y
-/// no more than the stepover apart, back and forth; every lane starts and ends with the tool
-/// clear of the stock, so the tool goes down in the air and steps across outside the material.
+/// bottom in passes no deeper than the stepdown, by `params.strategy`.
+///
+/// Lanes ([`FaceStrategy::Zigzag`], [`FaceStrategy::OneWay`]) run in `params.angle`'s direction,
+/// side by side no more than the stepover apart; each lane reaches as far as the stock does
+/// within the tool's reach of it and starts and ends with the tool clear of the stock, so the
+/// tool goes down in the air and steps across outside the material. Rings run round the stock's
+/// outline, the outermost with the tool's edge `overrun` past it, and at least so far out that
+/// its corners take the stock's corners.
 pub fn face(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> Result<Toolpath> {
     tool.validate()?;
     mills(tool)?;
@@ -955,16 +991,75 @@ pub fn face(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> 
     if !params.overrun.is_finite() || !(0.0..=MAX_COORD).contains(&params.overrun) {
         return invalid("the overrun must be 0 or more");
     }
+    if !(params.angle.is_finite() && params.angle.abs() <= 4.0 * PI) {
+        return invalid("the facing direction must be an angle between -720 and 720 degrees");
+    }
     if !(cut.heights.top > cut.heights.bottom) {
         return invalid("facing needs a start height above the final height");
     }
+    match params.strategy {
+        FaceStrategy::Zigzag | FaceStrategy::OneWay => face_lanes(lo, hi, tool, params, cut),
+        FaceStrategy::SpiralIn | FaceStrategy::SpiralOut => face_rings(lo, hi, tool, params, cut),
+    }
+}
+
+/// The unit vector at `angle`, exact at the multiples of 90°.
+fn direction(angle: f64) -> Vec2 {
+    let (s, c) = angle.sin_cos();
+    let snap = |v: f64| {
+        if v.abs() < 1e-12 {
+            0.0
+        } else if (v.abs() - 1.0).abs() < 1e-12 {
+            v.signum()
+        } else {
+            v
+        }
+    };
+    Vec2::new(snap(c), snap(s))
+}
+
+/// How far along `u` the convex polygon `corners` reaches within the strip of points whose
+/// position across (along `w`) lies within `half` of `at`: the smallest and largest, or `None`
+/// where the strip misses it.
+fn strip_span(corners: &[Vec2], u: Vec2, w: Vec2, at: f64, half: f64) -> Option<(f64, f64)> {
+    let across = |p: Vec2| p.x * w.x + p.y * w.y;
+    // Keeps the part of `poly` where `inside` (a signed distance) is not negative.
+    let clip = |poly: Vec<Vec2>, inside: &dyn Fn(Vec2) -> f64| {
+        let mut out = Vec::with_capacity(poly.len() + 2);
+        for (i, &p) in poly.iter().enumerate() {
+            let q = poly[(i + 1) % poly.len()];
+            let (dp, dq) = (inside(p), inside(q));
+            if dp >= 0.0 {
+                out.push(p);
+            }
+            if (dp >= 0.0) != (dq >= 0.0) {
+                out.push(p.lerp(q, dp / (dp - dq)));
+            }
+        }
+        out
+    };
+    let low = clip(corners.to_vec(), &|p| across(p) - (at - half));
+    let band = clip(low, &|p| (at + half) - across(p));
+    let along = band.iter().map(|p| p.x * u.x + p.y * u.y);
+    let (a, b) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), v| (a.min(v), b.max(v)));
+    (a <= b).then_some((a, b))
+}
+
+/// [`FaceStrategy::Zigzag`] and [`FaceStrategy::OneWay`]: lanes along `params.angle`.
+fn face_lanes(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> Result<Toolpath> {
     let r = tool.radius();
     let clear = r + params.overrun;
-    let (x0, x1) = (lo.x - clear, hi.x + clear);
+    // Along the lanes `u`, across them `w` (to the lanes' left: the uncut side, so one-way lanes
+    // along `u` are climb milling).
+    let u = direction(params.angle);
+    let w = Vec2::new(-u.y, u.x);
+    let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)];
+    let across: Vec<f64> = corners.iter().map(|p| p.x * w.x + p.y * w.y).collect();
+    let (w_lo, w_hi) = across.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
     // The first and last lane put the tool's edge `overrun` past the stock's edge.
-    let (first, last) = (lo.y - params.overrun + r, hi.y + params.overrun - r);
-    let lanes: Vec<f64> = if last <= first {
-        vec![(lo.y + hi.y) * 0.5]
+    let (first, last) = (w_lo - params.overrun + r, w_hi + params.overrun - r);
+    let places: Vec<f64> = if last <= first {
+        vec![(w_lo + w_hi) * 0.5]
     } else {
         let n = ((last - first) / params.stepover - 1e-9).ceil().max(1.0);
         if !(n <= MAX_RINGS as f64) {
@@ -973,21 +1068,137 @@ pub fn face(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> 
         let n = n as usize;
         (0..=n).map(|k| first + (last - first) * k as f64 / n as f64).collect()
     };
+    // Each lane from clear of the stock to clear of it, as far as the stock reaches within the
+    // tool's radius of the lane; a lane whose tool misses the stock is left out.
+    let lanes: Vec<(f64, f64, f64)> =
+        places.iter().filter_map(|&c| strip_span(&corners, u, w, c, r).map(|(a0, a1)| (c, a0 - clear, a1 + clear))).collect();
+    if lanes.is_empty() {
+        return invalid("the tool does not reach the area to face");
+    }
+    let at = |a: f64, c: f64| Vec2::new(u.x * a + w.x * c, u.y * a + w.y * c);
     let levels = cut.levels()?;
-    if levels.len().saturating_mul(lanes.len().saturating_mul(2).saturating_add(4)) > MAX_MOVES {
+    if levels.len().saturating_mul(lanes.len().saturating_mul(4).saturating_add(4)) > MAX_MOVES {
         return Err(CamError::TooLarge("too many facing moves".into()));
     }
     let mut b = Builder::new(cut);
     for &z in &levels {
-        let Some(&y) = lanes.first() else { continue };
-        b.travel_to(Vec2::new(x0, y))?;
-        b.plunge_to(z)?;
-        for (k, &y) in lanes.iter().enumerate() {
-            let (from, to) = if k % 2 == 0 { (x0, x1) } else { (x1, x0) };
-            b.cut_to(Vec2::new(from, y), z)?;
-            b.cut_to(Vec2::new(to, y), z)?;
+        match params.strategy {
+            FaceStrategy::OneWay => {
+                for &(c, a0, a1) in &lanes {
+                    // Up and back over the stock at the clearance height, down in the air.
+                    b.travel_to(at(a0, c))?;
+                    b.plunge_to(z)?;
+                    b.cut_to(at(a1, c), z)?;
+                }
+            }
+            _ => {
+                let (c, a0, _) = lanes[0];
+                b.travel_to(at(a0, c))?;
+                b.plunge_to(z)?;
+                for (k, &(c, a0, a1)) in lanes.iter().enumerate() {
+                    let forward = k % 2 == 0;
+                    if k > 0 {
+                        // Across to this lane beyond the end of both lanes: past both, the tool
+                        // is clear of the stock all the way across (two lanes' strips cover the
+                        // band between them, the stepover being at most the diameter).
+                        let (pc, pa0, pa1) = lanes[k - 1];
+                        let a = if forward { pa0.min(a0) } else { pa1.max(a1) };
+                        b.cut_to(at(a, pc), z)?;
+                        b.cut_to(at(a, c), z)?;
+                    }
+                    let (from, to) = if forward { (a0, a1) } else { (a1, a0) };
+                    b.cut_to(at(from, c), z)?;
+                    b.cut_to(at(to, c), z)?;
+                }
+            }
         }
         b.retract()?;
     }
     b.finish()
+}
+
+/// [`FaceStrategy::SpiralIn`] and [`FaceStrategy::SpiralOut`]: rectangular rings round the
+/// stock's outline, evenly apart, the innermost a line (or a point) along the middle.
+fn face_rings(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> Result<Toolpath> {
+    let r = tool.radius();
+    // The outermost ring is this far inside the outline (outside when negative): the tool's edge
+    // `overrun` past it, and close enough that the ring's corners reach the stock's corners.
+    let d0 = (r - params.overrun).min(r * std::f64::consts::FRAC_1_SQRT_2 * 0.98);
+    let (half_x, half_y) = ((hi.x - lo.x) * 0.5, (hi.y - lo.y) * 0.5);
+    let reach = half_x.min(half_y) - d0;
+    if !(reach > 1e-9) {
+        // A stock no wider than the tool: one lane along it clears it.
+        let angle = if half_x >= half_y { 0.0 } else { PI * 0.5 };
+        return face_lanes(lo, hi, tool, &FaceParams { angle, strategy: FaceStrategy::Zigzag, ..*params }, cut);
+    }
+    let widest = params.stepover.min(RING_GAP * r);
+    let n = (reach / widest - 1e-9).ceil().max(1.0);
+    if !(n <= MAX_RINGS as f64) {
+        return Err(CamError::TooLarge(format!("more than {MAX_RINGS} facing rings")));
+    }
+    let n = n as usize;
+    let gap = reach / n as f64;
+    let mid = Vec2::new((lo.x + hi.x) * 0.5, (lo.y + hi.y) * 0.5);
+    // Ring `k` counter-clockwise from its corner at `lo`; the last (`k == n`) is the middle line
+    // along the longer side, or the middle point of a square.
+    let ring = |k: usize| -> Vec<Vec2> {
+        if k == n {
+            let along_x = (half_x - half_y).max(0.0);
+            let along_y = (half_y - half_x).max(0.0);
+            return vec![Vec2::new(mid.x - along_x, mid.y - along_y), Vec2::new(mid.x + along_x, mid.y + along_y)];
+        }
+        let d = d0 + gap * k as f64;
+        let (x0, x1, y0, y1) = (lo.x + d, hi.x - d, lo.y + d, hi.y - d);
+        vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]
+    };
+    let levels = cut.levels()?;
+    if levels.len().saturating_mul((n + 1).saturating_mul(6).saturating_add(8)) > MAX_MOVES {
+        return Err(CamError::TooLarge("too many facing moves".into()));
+    }
+    let mut b = Builder::new(cut);
+    let mut cleared = cut.heights.top;
+    for &z in &levels {
+        if params.strategy == FaceStrategy::SpiralIn {
+            // In from the side, in the air beside the outermost ring's first edge.
+            let corner = ring(0)[0];
+            b.travel_to(Vec2::new(lo.x - r - params.overrun, corner.y))?;
+            b.plunge_to(z)?;
+            for k in 0..=n {
+                let pts = ring(k);
+                // Counter-clockwise, the uncut middle on the left: climb milling.
+                for p in pts.iter().chain(pts.first().filter(|_| k < n)) {
+                    b.cut_to(*p, z)?;
+                }
+            }
+        } else {
+            let middle = ring(n);
+            let (p, q) = (middle[0], middle[1]);
+            // The ramp runs along the middle line there and back, or round the innermost ring
+            // when the middle is a point.
+            let path: Vec<Vec2> = if p.dist(q) > 1e-6 { vec![p, q, p] } else { clockwise(&ring(n - 1)) };
+            let pieces: Vec<Piece> = path.windows(2).map(|s| Piece::Line { a: s[0], b: s[1] }).collect();
+            b.travel_to(path[0])?;
+            b.plunge_to(cleared)?;
+            b.ramp_lead_loop(None, &pieces, z, FACE_RAMP)?;
+            b.cut_loop(&pieces, z)?;
+            for k in (0..n).rev() {
+                // Clockwise, the uncut rim on the left: climb milling.
+                let pts = clockwise(&ring(k));
+                for p in &pts {
+                    b.cut_to(*p, z)?;
+                }
+            }
+        }
+        cleared = z;
+        b.retract()?;
+    }
+    b.finish()
+}
+
+/// A counter-clockwise ring from its first corner, turned clockwise from the same corner and
+/// closed there.
+fn clockwise(ccw: &[Vec2]) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = ccw.iter().take(1).chain(ccw.iter().skip(1).rev()).copied().collect();
+    out.extend(ccw.first().copied());
+    out
 }

@@ -277,3 +277,23 @@ fn an_engraving_takes_its_depth_from_a_picked_bottom_and_a_chamfer_refuses_one()
     let chamfer = json!({"sketch": "S", "kind": "chamfer", "width": 1, "tool_diameter": 6, "tool_kind": "chamfer", "tip_angle": 90, "bottom_z": -2});
     assert_eq!(run(&mut rect(), chamfer).unwrap_err().field, "depth_at");
 }
+
+/// A top picked on the model (`top_z`) is never dropped: an engraving honours it like a typed
+/// top or refuses it on "Oberkante bei".
+#[test]
+fn a_picked_top_is_honoured_or_refused_never_dropped() {
+    let base = json!({"sketch": "S", "kind": "engrave", "depth": 0.5, "tool_diameter": 6, "tool_kind": "v_bit", "tip_angle": 90});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let plain = run(&mut one_line(), base.clone()).unwrap()["gcode"].clone();
+    match run(&mut one_line(), with(json!({"top_z": -1}))) {
+        Ok(out) => {
+            assert_ne!(out["gcode"], plain, "the picked top changes the program");
+            assert_eq!(out["gcode"], run(&mut one_line(), with(json!({"top": -1}))).unwrap()["gcode"]);
+        }
+        Err(e) => assert_eq!(e.field, "top_at", "{e:?}"),
+    }
+}
