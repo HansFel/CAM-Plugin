@@ -1,0 +1,186 @@
+use super::*;
+use crate::testhost::Panels;
+use crate::{ENTRIES, EntryError, Host};
+use serde_json::Value;
+
+fn manifest() -> Value {
+    serde_json::from_str(MANIFEST).unwrap()
+}
+
+/// Every entry a layout or a workspace names.
+fn named_entries(d: &Declarations) -> Vec<String> {
+    let mut names = Vec::new();
+    for panel in &d.panels {
+        for node in &panel.layout.nodes {
+            match &node.widget {
+                Widget::Button(b) => names.push(b.entry.clone()),
+                Widget::Toolbar(bs) => names.extend(bs.iter().map(|b| b.entry.clone())),
+                Widget::Form(f) => names.extend(f.fields.iter().filter_map(|f| f.on_change.clone())),
+                Widget::ItemList(l) | Widget::ItemTree(l) => names.extend(l.on_select.clone()),
+                Widget::Table(t) => names.extend(t.on_select.iter().chain(&t.on_edit).cloned()),
+                _ => {}
+            }
+        }
+    }
+    for w in &d.workspaces {
+        names.extend(w.ribbon.iter().flat_map(|t| &t.groups).flat_map(|g| g.entries.clone()));
+        names.extend(w.on_enter.iter().chain(&w.on_exit).cloned());
+    }
+    names
+}
+
+#[test]
+fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
+    let m = manifest();
+    assert!(m["capabilities"].as_array().unwrap().iter().any(|c| c == "ui@0.1"), "ui@0.1 is missing");
+    let d = declarations();
+    // `describe` reads the same compiled-in manifest, so the two cannot differ; a manifest that
+    // does not parse would make it declare nothing.
+    assert_eq!(Ok(d.clone()), parse(MANIFEST));
+    assert_eq!(d.ui_version, 1, "ui_version 2 (controls) works only from plugin.json, not through describe");
+    assert!(d.panels.iter().any(|p| p.id == JOBS_PANEL));
+}
+
+#[test]
+fn the_panels_stay_within_the_hosts_limits() {
+    // SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`.
+    let d = declarations();
+    assert!(d.panels.len() <= 8);
+    assert!(d.workspaces.len() <= 2);
+    for panel in &d.panels {
+        assert!(!panel.zones.is_empty() && panel.zones.len() <= 3, "{}: zones", panel.id);
+        let ok = panel.id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-' || c == b'_');
+        assert!(ok, "{}: panel id", panel.id);
+        let layout = &panel.layout;
+        assert!((layout.root as usize) < layout.nodes.len(), "{}: root", panel.id);
+        let widgets: usize = layout
+            .nodes
+            .iter()
+            .map(|n| {
+                1 + match &n.widget {
+                    Widget::Toolbar(b) => b.len(),
+                    Widget::Form(f) => f.fields.len(),
+                    Widget::Table(t) => t.columns.len(),
+                    _ => 0,
+                }
+            })
+            .sum();
+        assert!(widgets <= 512, "{}: {widgets} widgets", panel.id);
+    }
+    for w in &d.workspaces {
+        assert!(w.ribbon.len() <= 6, "{}: ribbon tabs", w.id);
+        let entries: usize = w.ribbon.iter().flat_map(|t| &t.groups).map(|g| g.entries.len()).sum();
+        assert!(entries <= 60, "{}: {entries} ribbon entries", w.id);
+    }
+}
+
+#[test]
+fn every_entry_a_panel_or_workspace_names_exists() {
+    let d = declarations();
+    for name in named_entries(&d) {
+        assert!(ENTRIES.contains(&name.as_str()), "`{name}` is not one of FCam's entries");
+    }
+    // Workspace hooks must be read entries (1 s, no edits).
+    let m = manifest();
+    for hook in d.workspaces.iter().flat_map(|w| w.on_enter.iter().chain(&w.on_exit)) {
+        let entry = m["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == hook.as_str()).unwrap();
+        assert_eq!(entry["effect"], "read", "workspace hook `{hook}`");
+    }
+}
+
+#[test]
+fn the_declarations_read_the_json_the_way_the_host_does() {
+    // The worked example of SolidCraft 0.53's docs/plugins.md, "Plugin workspaces".
+    let ui = r#"{
+        "ui_version": 1,
+        "panels": [{
+          "id": "operations", "title": "Operations", "zones": ["right", "bottom"],
+          "layout": {"root": 0, "nodes": [
+            {"widget": {"group": [1, 2, 3]}},
+            {"widget": {"text": "Choose an operation."}},
+            {"widget": {"button": {"label": "Pocket", "icon": null, "entry": "pocket"}}},
+            {"widget": {"table": {"bind": "/jobs", "row_id": "id",
+              "columns": [{"key": "name", "label": "Operation", "unit": null}],
+              "select": "single", "on_select": null, "on_edit": "edit"}}}
+          ]}
+        }],
+        "workspaces": [{
+          "id": "cam", "name": "Manufacture", "icon": "ws_design", "applies_to": ["part", "assembly"],
+          "ribbon": [{"name": "Machining", "groups": [{"name": "Operations", "entries": ["pocket"]}]}],
+          "panels": [["right", ["operations"]]],
+          "builtin_panels": ["browser"], "on_enter": "ws_enter", "on_exit": "ws_exit"
+        }]
+    }"#;
+    let d: Declarations = serde_json::from_str(ui).unwrap();
+    assert_eq!(d.workspaces[0].panels, vec![(DockZone::Right, vec!["operations".to_owned()])]);
+    assert!(
+        matches!(&d.panels[0].layout.nodes[3].widget, Widget::Table(t) if t.select == SelectionMode::Single && t.on_edit.as_deref() == Some("edit"))
+    );
+    // Widget names are kebab-case, as in the WIT.
+    let other: Declarations = serde_json::from_str(
+        r#"{"ui_version": 1, "panels": [{"id": "p", "title": "P", "zones": ["left"],
+            "layout": {"root": 0, "nodes": [{"widget": {"empty-state": "Nothing yet."}}]}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(other.panels[0].layout.nodes[0].widget, Widget::EmptyState("Nothing yet.".into()));
+    // A field the host does not know is refused, as the host refuses it.
+    let unknown = r#"{"ui_version": 1, "panels": [], "theme": "dark"}"#;
+    assert!(serde_json::from_str::<Declarations>(unknown).is_err());
+}
+
+/// A host that only keeps FCam's panels.
+#[derive(Default)]
+struct PanelHost {
+    panels: Panels,
+}
+
+impl Host for PanelHost {
+    fn run(&mut self, command: &str, _args: Value) -> Result<Value, EntryError> {
+        Err(EntryError::host(command, "not in this test"))
+    }
+
+    fn set_panel_data(&mut self, panel: &str, cells: &[(String, Cell)]) -> Result<(), EntryError> {
+        self.panels.set(panel, cells)
+    }
+
+    fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        self.panels.clear(panel);
+        Ok(())
+    }
+
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        self.panels.shown.insert(panel.to_owned(), visible);
+        Ok(())
+    }
+}
+
+#[test]
+fn panel_cells_merge_by_path_and_clear_empties_the_panel() {
+    let mut host = PanelHost::default();
+    let cells = vec![("/jobs/0/id".to_owned(), Cell::Text("a".into())), ("/jobs/0/indent".to_owned(), Cell::Integer(1))];
+    host.set_panel_data(JOBS_PANEL, &cells).unwrap();
+    host.set_panel_data(JOBS_PANEL, &[("/jobs/0/indent".to_owned(), Cell::Integer(2))]).unwrap();
+    assert_eq!(host.panels.cell(JOBS_PANEL, "/jobs/0/id"), Some(&Cell::Text("a".into())));
+    assert_eq!(host.panels.cell(JOBS_PANEL, "/jobs/0/indent"), Some(&Cell::Integer(2)));
+    // The host refuses a path without a leading slash or with an empty segment.
+    assert!(host.set_panel_data(JOBS_PANEL, &[("jobs/0".to_owned(), Cell::None)]).is_err());
+    assert!(host.set_panel_data(JOBS_PANEL, &[("/jobs//0".to_owned(), Cell::None)]).is_err());
+    host.show_panel(JOBS_PANEL, true).unwrap();
+    assert_eq!(host.panels.shown.get(JOBS_PANEL), Some(&true));
+    host.clear_panel(JOBS_PANEL).unwrap();
+    assert_eq!(host.panels.cell(JOBS_PANEL, "/jobs/0/id"), None);
+}
+
+#[test]
+fn a_host_without_panels_ignores_them() {
+    struct Plain;
+    impl Host for Plain {
+        fn run(&mut self, command: &str, _args: Value) -> Result<Value, EntryError> {
+            Err(EntryError::host(command, "not in this test"))
+        }
+    }
+    let mut host = Plain;
+    assert!(host.set_panel_data(JOBS_PANEL, &[("/x".to_owned(), Cell::Flag(true))]).is_ok());
+    assert!(host.clear_panel(JOBS_PANEL).is_ok());
+    assert!(host.show_panel(JOBS_PANEL, false).is_ok());
+}

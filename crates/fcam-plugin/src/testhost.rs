@@ -1,9 +1,48 @@
 //! The design's plugin data in memory, for the test hosts: `storage.get` (the whole document; the
 //! parts SolidCraft 0.45 also served were retired in 0.46.1 and are refused here) and
-//! `storage.patch` (an RFC 7396 merge patch).
+//! `storage.patch` (an RFC 7396 merge patch). [`Panels`] keeps what an entry showed in FCam's
+//! docked panels.
+
+use std::collections::BTreeMap;
 
 use crate::EntryError;
+use crate::panel::Cell;
 use serde_json::{Map, Value, json};
+
+/// FCam's docked panels as the host would hold them after a run: each panel's cells by path,
+/// and whether it was asked to show.
+#[derive(Default)]
+pub(crate) struct Panels {
+    pub(crate) data: BTreeMap<String, BTreeMap<String, Cell>>,
+    pub(crate) shown: BTreeMap<String, bool>,
+}
+
+impl Panels {
+    /// `ui.set-data`: merges the cells into the panel. Paths are checked as the host checks them
+    /// (a leading slash, nonempty printable segments, at most 1024 bytes).
+    pub(crate) fn set(&mut self, panel: &str, cells: &[(String, Cell)]) -> Result<(), EntryError> {
+        for (path, _) in cells {
+            let ok = path.len() <= 1024
+                && path.starts_with('/')
+                && path.split('/').skip(1).all(|part| !part.is_empty() && !part.chars().any(char::is_control));
+            if !ok {
+                return Err(EntryError::host("ui.set-data", format!("`{path}` is not a slash path")));
+            }
+        }
+        self.data.entry(panel.to_owned()).or_default().extend(cells.iter().cloned());
+        Ok(())
+    }
+
+    /// `ui.clear-data`.
+    pub(crate) fn clear(&mut self, panel: &str) {
+        self.data.remove(panel);
+    }
+
+    /// The cell at `path` of `panel`.
+    pub(crate) fn cell(&self, panel: &str, path: &str) -> Option<&Cell> {
+        self.data.get(panel)?.get(path)
+    }
+}
 
 /// FCam's main document in the open design; `Null` while it has none.
 #[derive(Default)]

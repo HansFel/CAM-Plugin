@@ -1,8 +1,9 @@
 //! FCam as a SolidCraft command plugin.
 //!
 //! The entries are plain functions from JSON to JSON ([`execute`]), so they are tested natively.
-//! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
-//! (`wit/plugin.wit`, `craft:plugin@0.2.0`, taken unchanged from SolidCraft), for the app's plugin host to call.
+//! On `wasm32` the same functions are exported through the `panel-dialog-plugin` world of
+//! `craft:plugin@0.2.0` (`wit/plugin.wit`, taken unchanged from SolidCraft 0.53.0), for the app's
+//! plugin host to call; [`panel`] declares FCam's docked panels.
 //!
 //! Most entries read only their parameters. The `model-*` and `sketch` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
@@ -17,6 +18,8 @@ mod job;
 mod library;
 mod machines;
 mod model;
+mod panel;
+pub use panel::Cell as PanelCell;
 mod preview;
 mod selection;
 mod sheet;
@@ -148,6 +151,28 @@ pub trait Host {
     /// no design open, or a host without it.
     fn design_token(&mut self) -> Option<Value> {
         None
+    }
+
+    /// Sets cells of FCam's docked panel `panel` (`ui@0.1`, SolidCraft 0.53):
+    /// `craft:plugin/ui.set-data` on `wasm32`. Each cell is a slash path such as `/jobs/0/name`
+    /// with a typed scalar; the host merges them into the open panel once the run succeeds. A
+    /// host without panels (a script, an agent, an older app) has nothing to show and ignores it.
+    fn set_panel_data(&mut self, panel: &str, cells: &[(String, PanelCell)]) -> Result<(), EntryError> {
+        let _ = (panel, cells);
+        Ok(())
+    }
+
+    /// Empties panel `panel`: `craft:plugin/ui.clear-data` on `wasm32`.
+    fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        let _ = panel;
+        Ok(())
+    }
+
+    /// Shows or hides panel `panel` in the current workspace: `craft:plugin/ui.show-panel` on
+    /// `wasm32`.
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        let _ = (panel, visible);
+        Ok(())
     }
 }
 
@@ -1474,12 +1499,15 @@ pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, Entr
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 mod guest {
-    wit_bindgen::generate!({ path: "wit", world: "command-dialog-plugin" });
+    wit_bindgen::generate!({ path: "wit", world: "panel-dialog-plugin" });
 
     use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
     use exports::craft::plugin::dialog_provider::Guest as DialogGuest;
     use exports::craft::plugin::entry::Guest;
+    use exports::craft::plugin::ui_provider::Guest as UiGuest;
     use serde_json::Value;
+
+    use super::panel;
 
     struct Fcam;
 
@@ -1552,6 +1580,191 @@ mod guest {
         fn design_token(&mut self) -> Option<Value> {
             let text = craft::plugin::design_state::get_token().ok()?;
             serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+        }
+
+        fn set_panel_data(&mut self, panel: &str, cells: &[(String, panel::Cell)]) -> Result<(), super::EntryError> {
+            let updates: Vec<Datum> = cells.iter().map(|(path, cell)| Datum { path: path.clone(), value: value(cell) }).collect();
+            ui::set_data(panel, &updates).map_err(|e| super::EntryError::host("ui.set-data", describe(&e)))
+        }
+
+        fn clear_panel(&mut self, panel: &str) -> Result<(), super::EntryError> {
+            ui::clear_data(panel).map_err(|e| super::EntryError::host("ui.clear-data", describe(&e)))
+        }
+
+        fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), super::EntryError> {
+            ui::show_panel(panel, visible).map_err(|e| super::EntryError::host("ui.show-panel", describe(&e)))
+        }
+    }
+
+    use craft::plugin::types::{ColorRole, Datum, Value as Cell};
+    use craft::plugin::ui;
+
+    fn value(cell: &panel::Cell) -> Cell {
+        match cell {
+            panel::Cell::None => Cell::None,
+            panel::Cell::Flag(b) => Cell::Flag(*b),
+            panel::Cell::Integer(i) => Cell::Integer(*i),
+            panel::Cell::Number(x) => Cell::Number(*x),
+            panel::Cell::Text(t) => Cell::Text(t.clone()),
+            panel::Cell::GeometryRef(r) => Cell::GeometryRef(r.clone()),
+        }
+    }
+
+    fn zone(z: panel::DockZone) -> ui::DockZone {
+        match z {
+            panel::DockZone::Left => ui::DockZone::Left,
+            panel::DockZone::Right => ui::DockZone::Right,
+            panel::DockZone::Bottom => ui::DockZone::Bottom,
+        }
+    }
+
+    fn button(b: &panel::ButtonSpec) -> ui::ButtonSpec {
+        ui::ButtonSpec { label: b.label.clone(), icon: b.icon.clone(), entry: b.entry.clone() }
+    }
+
+    fn role(r: panel::ColorRole) -> ColorRole {
+        use panel::ColorRole as R;
+        match r {
+            R::Accent => ColorRole::Accent,
+            R::Ok => ColorRole::Ok,
+            R::Warn => ColorRole::Warn,
+            R::Danger => ColorRole::Danger,
+            R::Dim => ColorRole::Dim,
+            R::Series1 => ColorRole::Series1,
+            R::Series2 => ColorRole::Series2,
+            R::Series3 => ColorRole::Series3,
+            R::Series4 => ColorRole::Series4,
+            R::Series5 => ColorRole::Series5,
+            R::Series6 => ColorRole::Series6,
+            R::Series7 => ColorRole::Series7,
+            R::Series8 => ColorRole::Series8,
+        }
+    }
+
+    fn field(f: &panel::Field) -> ui::Field {
+        let kind = match f.kind {
+            panel::FieldKind::Number => ui::FieldKind::Number,
+            panel::FieldKind::Length => ui::FieldKind::Length,
+            panel::FieldKind::Angle => ui::FieldKind::Angle,
+            panel::FieldKind::Text => ui::FieldKind::Text,
+            panel::FieldKind::Toggle => ui::FieldKind::Toggle,
+            panel::FieldKind::Choice => ui::FieldKind::Choice,
+            panel::FieldKind::Selection => ui::FieldKind::Selection,
+        };
+        ui::Field { key: f.key.clone(), label: f.label.clone(), kind, choices: f.choices.clone(), on_change: f.on_change.clone() }
+    }
+
+    fn table(t: &panel::TableSpec) -> ui::TableSpec {
+        let select = match t.select {
+            panel::SelectionMode::None => ui::SelectionMode::None,
+            panel::SelectionMode::Single => ui::SelectionMode::Single,
+            panel::SelectionMode::Multi => ui::SelectionMode::Multi,
+        };
+        ui::TableSpec {
+            bind: t.bind.clone(),
+            row_id: t.row_id.clone(),
+            columns: t.columns.iter().map(|c| ui::Column { key: c.key.clone(), label: c.label.clone(), unit: c.unit.clone() }).collect(),
+            select,
+            on_select: t.on_select.clone(),
+            on_edit: t.on_edit.clone(),
+        }
+    }
+
+    fn chart(c: &panel::ChartSpec) -> ui::ChartSpec {
+        let kind = match c.kind {
+            panel::ChartKind::Line => ui::ChartKind::Line,
+            panel::ChartKind::Bar => ui::ChartKind::Bar,
+            panel::ChartKind::Scatter => ui::ChartKind::Scatter,
+        };
+        let series =
+            c.series.iter().map(|s| ui::ChartSeries { label: s.label.clone(), role: role(s.role), x: s.x.clone(), y: s.y.clone() }).collect();
+        ui::ChartSpec { kind, series }
+    }
+
+    fn widget(w: &panel::Widget) -> ui::Widget {
+        use panel::Widget as W;
+        match w {
+            W::Group(children) => ui::Widget::Group(children.clone()),
+            W::Tabs(tabs) => ui::Widget::Tabs(tabs.iter().map(|t| ui::Tab { label: t.label.clone(), child: t.child }).collect()),
+            W::Split(s) => ui::Widget::Split(ui::SplitSpec { vertical: s.vertical, first: s.first, second: s.second }),
+            W::Toolbar(buttons) => ui::Widget::Toolbar(buttons.iter().map(button).collect()),
+            W::Button(b) => ui::Widget::Button(button(b)),
+            W::Form(f) => ui::Widget::Form(ui::FormSpec { bind: f.bind.clone(), fields: f.fields.iter().map(field).collect() }),
+            W::ItemList(l) => ui::Widget::ItemList(ui::ListSpec { bind: l.bind.clone(), on_select: l.on_select.clone() }),
+            W::ItemTree(l) => ui::Widget::ItemTree(ui::TreeSpec { bind: l.bind.clone(), on_select: l.on_select.clone() }),
+            W::Table(t) => ui::Widget::Table(table(t)),
+            W::Chart(c) => ui::Widget::Chart(chart(c)),
+            W::Text(t) => ui::Widget::Text(t.clone()),
+            W::Progress(t) => ui::Widget::Progress(t.clone()),
+            W::EmptyState(t) => ui::Widget::EmptyState(t.clone()),
+        }
+    }
+
+    fn design_kind(k: panel::DesignKind) -> ui::DesignKind {
+        match k {
+            panel::DesignKind::Part => ui::DesignKind::Part,
+            panel::DesignKind::Assembly => ui::DesignKind::Assembly,
+            panel::DesignKind::Sketch => ui::DesignKind::Sketch,
+            panel::DesignKind::Drawing => ui::DesignKind::Drawing,
+        }
+    }
+
+    fn panel_spec(p: &panel::PanelSpec) -> ui::PanelSpec {
+        let nodes = p.layout.nodes.iter().map(|n| ui::Node { widget: widget(&n.widget) }).collect();
+        ui::PanelSpec {
+            id: p.id.clone(),
+            title: p.title.clone(),
+            zones: p.zones.iter().copied().map(zone).collect(),
+            layout: ui::Layout { root: p.layout.root, nodes },
+        }
+    }
+
+    fn workspace(w: &panel::WorkspaceSpec) -> ui::WorkspaceSpec {
+        let ribbon = w
+            .ribbon
+            .iter()
+            .map(|t| ui::RibbonTab {
+                name: t.name.clone(),
+                groups: t.groups.iter().map(|g| ui::RibbonGroup { name: g.name.clone(), entries: g.entries.clone() }).collect(),
+            })
+            .collect();
+        ui::WorkspaceSpec {
+            id: w.id.clone(),
+            name: w.name.clone(),
+            icon: w.icon.clone(),
+            applies_to: w.applies_to.iter().copied().map(design_kind).collect(),
+            ribbon,
+            panels: w.panels.iter().map(|(z, ids)| (zone(*z), ids.clone())).collect(),
+            builtin_panels: w.builtin_panels.clone(),
+            on_enter: w.on_enter.clone(),
+            on_exit: w.on_exit.clone(),
+        }
+    }
+
+    impl UiGuest for Fcam {
+        /// The panels and workspaces of `plugin.json`, which the host compares with its manifest.
+        fn describe() -> ui::Declarations {
+            let d = panel::declarations();
+            ui::Declarations {
+                ui_version: d.ui_version,
+                panels: d.panels.iter().map(panel_spec).collect(),
+                workspaces: d.workspaces.iter().map(workspace).collect(),
+            }
+        }
+
+        /// Panel actions run as ordinary `fcam.<entry>` commands with the event as their
+        /// parameters, in the same transaction; FCam does its work there, not here.
+        fn on_event(_event: ui::UiEvent) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        /// Reserved: the host runs a workspace's `on_enter`/`on_exit` read entries instead.
+        fn on_enter(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn on_exit(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
         }
     }
 

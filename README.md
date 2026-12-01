@@ -321,6 +321,15 @@ FCam 0.40.0 adds three things to the plugin:
   wins over "Oberkante Z", a job keeps it as `top_z`, and an entry that cannot use a picked top
   refuses it rather than dropping it.
 
+FCam 0.41.0 needs SolidCraft 0.53.0 (`"min_host_version": "0.53.0"`). It is the base for FCam's
+own docked panel (plan: `docs/ai/PLAN_FCAM_PANEL.md`): the plugin is built against SolidCraft
+0.53.0's `wit/plugin.wit` (world `panel-dialog-plugin`) and declares `ui@0.1` with one panel,
+"FCam" (`jobs`, right or bottom), which for now only says that FCam-Fenster manages the jobs.
+The panels are written once, in `runtime.ui` of `plugin.json`; `ui-provider.describe` returns the
+same declarations, read from the manifest compiled into the plugin (`src/panel.rs`). Entries
+can fill a panel through `Host::set_panel_data`, `clear_panel` and `show_panel`; a host without
+panels ignores them. The entries themselves are unchanged.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

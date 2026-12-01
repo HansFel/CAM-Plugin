@@ -1,0 +1,296 @@
+//! FCam's docked panels (`ui@0.1`, SolidCraft 0.53).
+//!
+//! The panels and workspaces are declared once, in `runtime.ui` of `plugin/plugin.json`. The host
+//! lists them at install and asks the component again through `ui-provider.describe`, which must
+//! return the same declarations. So FCam does not write them twice: [`declarations`] reads them
+//! from the manifest compiled into the plugin, into the plain records below, which mirror the
+//! `craft:plugin/ui` records of `wit/plugin.wit` field by field and read the JSON the way the host
+//! does (SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`, `ui_version` 1 only). On `wasm32` the guest turns them
+//! into the generated binding types; natively the tests check them against the host's limits.
+//!
+//! The data a panel shows goes in through [`Host::set_panel_data`](crate::Host::set_panel_data)
+//! as slash paths with typed scalars ([`Cell`]).
+
+use serde::Deserialize;
+
+/// The jobs panel: FCam's jobs, setups, operations and tools.
+// The entries that fill it come with the next phase (docs/ai/PLAN_FCAM_PANEL.md, P2).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const JOBS_PANEL: &str = "jobs";
+
+/// A scalar a panel shows: `craft:plugin/types.value`. Lengths are mm, angles degrees.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub enum Cell {
+    None,
+    Flag(bool),
+    Integer(i64),
+    Number(f64),
+    Text(String),
+    /// A face, edge or body, stable across edits.
+    GeometryRef(String),
+}
+
+/// The manifest's `runtime.ui`: `craft:plugin/ui.declarations`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Declarations {
+    pub(crate) ui_version: u32,
+    pub(crate) panels: Vec<PanelSpec>,
+    #[serde(default)]
+    pub(crate) workspaces: Vec<WorkspaceSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DockZone {
+    Left,
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PanelSpec {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) zones: Vec<DockZone>,
+    pub(crate) layout: Layout,
+}
+
+/// Nodes refer to their children by index into `nodes`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Layout {
+    pub(crate) root: u32,
+    pub(crate) nodes: Vec<Node>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Node {
+    pub(crate) widget: Widget,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Widget {
+    Group(Vec<u32>),
+    Tabs(Vec<Tab>),
+    Split(SplitSpec),
+    Toolbar(Vec<ButtonSpec>),
+    Button(ButtonSpec),
+    Form(FormSpec),
+    ItemList(ListSpec),
+    ItemTree(ListSpec),
+    Table(TableSpec),
+    Chart(ChartSpec),
+    Text(String),
+    Progress(String),
+    EmptyState(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Tab {
+    pub(crate) label: String,
+    pub(crate) child: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SplitSpec {
+    pub(crate) vertical: bool,
+    pub(crate) first: u32,
+    pub(crate) second: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ButtonSpec {
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) icon: Option<String>,
+    pub(crate) entry: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FieldKind {
+    Number,
+    Length,
+    Angle,
+    Text,
+    Toggle,
+    Choice,
+    Selection,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Field {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    pub(crate) kind: FieldKind,
+    pub(crate) choices: Vec<String>,
+    #[serde(default)]
+    pub(crate) on_change: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FormSpec {
+    pub(crate) bind: String,
+    pub(crate) fields: Vec<Field>,
+}
+
+/// An item list's or an item tree's spec (the same two fields).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListSpec {
+    pub(crate) bind: String,
+    #[serde(default)]
+    pub(crate) on_select: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Column {
+    pub(crate) key: String,
+    pub(crate) label: String,
+    #[serde(default)]
+    pub(crate) unit: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum SelectionMode {
+    None,
+    Single,
+    Multi,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TableSpec {
+    pub(crate) bind: String,
+    pub(crate) row_id: String,
+    pub(crate) columns: Vec<Column>,
+    pub(crate) select: SelectionMode,
+    #[serde(default)]
+    pub(crate) on_select: Option<String>,
+    #[serde(default)]
+    pub(crate) on_edit: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ColorRole {
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+    Dim,
+    #[serde(rename = "series-1")]
+    Series1,
+    #[serde(rename = "series-2")]
+    Series2,
+    #[serde(rename = "series-3")]
+    Series3,
+    #[serde(rename = "series-4")]
+    Series4,
+    #[serde(rename = "series-5")]
+    Series5,
+    #[serde(rename = "series-6")]
+    Series6,
+    #[serde(rename = "series-7")]
+    Series7,
+    #[serde(rename = "series-8")]
+    Series8,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChartSeries {
+    pub(crate) label: String,
+    pub(crate) role: ColorRole,
+    pub(crate) x: String,
+    pub(crate) y: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ChartKind {
+    Line,
+    Bar,
+    Scatter,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ChartSpec {
+    pub(crate) kind: ChartKind,
+    pub(crate) series: Vec<ChartSeries>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DesignKind {
+    Part,
+    Assembly,
+    Sketch,
+    Drawing,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RibbonGroup {
+    pub(crate) name: String,
+    pub(crate) entries: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RibbonTab {
+    pub(crate) name: String,
+    pub(crate) groups: Vec<RibbonGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct WorkspaceSpec {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) icon: String,
+    pub(crate) applies_to: Vec<DesignKind>,
+    #[serde(default)]
+    pub(crate) ribbon: Vec<RibbonTab>,
+    #[serde(default)]
+    pub(crate) panels: Vec<(DockZone, Vec<String>)>,
+    #[serde(default)]
+    pub(crate) builtin_panels: Vec<String>,
+    #[serde(default)]
+    pub(crate) on_enter: Option<String>,
+    #[serde(default)]
+    pub(crate) on_exit: Option<String>,
+}
+
+/// The manifest FCam ships, compiled in.
+const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
+
+/// The panels and workspaces of `plugin.json`'s `runtime.ui`, as `ui-provider.describe` returns
+/// them. A manifest the tests let through always parses; should it not, the plugin declares no
+/// panels rather than trapping, and the host's comparison with the manifest names the mismatch.
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+pub(crate) fn declarations() -> Declarations {
+    parse(MANIFEST).unwrap_or(Declarations { ui_version: 1, panels: Vec::new(), workspaces: Vec::new() })
+}
+
+fn parse(manifest: &str) -> Result<Declarations, String> {
+    let value: serde_json::Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
+    let ui = value.get("runtime").and_then(|r| r.get("ui")).ok_or("plugin.json has no runtime.ui")?;
+    serde_json::from_value(ui.clone()).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests;
