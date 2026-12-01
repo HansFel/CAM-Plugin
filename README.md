@@ -330,6 +330,23 @@ same declarations, read from the manifest compiled into the plugin (`src/panel.r
 can fill a panel through `Host::set_panel_data`, `clear_panel` and `show_panel`; a host without
 panels ignores them. The entries themselves are unchanged.
 
+FCam 0.42.0 fills the "FCam" panel (`src/panel/jobs.rs`). Its table shows every job of the
+design as indented rows: the job (indent 0), its setups (1) with their operations (2), and the
+job's tools (1), with the columns Name, Art, Werkzeug, Details and Status ("aktuell",
+"übersprungen"). The toolbar runs seven new entries, which the panel names and so the Plugins
+menu does not list: `panel` (Aktualisieren, read only), `panel-new` (opens the setup form for
+a new job under a free name, `Job 1`, `Job 2`, ...), `panel-open` (Bearbeiten, and a double
+click on a row: an operation's own form with its fields and picks, the setup form, the job's
+"post" form or the tool form), `panel-up`, `panel-down`, `panel-skip` (Aus / Ein) and
+`panel-remove` (operations only). They act through the `job` entry, so they do exactly what
+`job` with `move`, `skip`/`unskip`, `remove` or `edit` does, and each one sets the table again
+and returns the rows (`{"id", "name"}`) in its reply. An operation's row id carries a stamp of
+its name, entry, fields and picks: it stays while the operation moves or is skipped, and when
+the operation was changed elsewhere since the panel was filled, every action on that row is
+refused ("das FCam-Panel zeigt einen älteren Stand") instead of acting on whatever now stands
+at its place. The panel does not refresh by itself yet when the design changes; "Aktualisieren"
+does.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

@@ -63,6 +63,13 @@ pub const ENTRIES: &[&str] = &[
     "overview",
     "job",
     "preview",
+    "panel",
+    "panel-new",
+    "panel-open",
+    "panel-up",
+    "panel-down",
+    "panel-skip",
+    "panel-remove",
 ];
 /// The entries that plan one operation, and so can be added to a job.
 pub(crate) const OPERATION_ENTRIES: &[&str] =
@@ -641,6 +648,13 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "job" => job::job(host, input(params)?)?,
         "overview" => job::overview(host, input(params)?)?,
         "preview" => preview::preview(host, input(params)?)?,
+        panel::jobs::REFRESH
+        | panel::jobs::NEW
+        | panel::jobs::OPEN
+        | panel::jobs::UP
+        | panel::jobs::DOWN
+        | panel::jobs::SKIP
+        | panel::jobs::REMOVE => panel::jobs::run(host, entry, params)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,

@@ -1,0 +1,7 @@
+{
+  "entry": "panel-down",
+  "description": "Ohne gewählte Zeile im FCam-Panel ändert sich nichts, die Meldung sagt was fehlt.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel-down"},
+  "expect": {"error": "invalid_input"}
+}

@@ -13,14 +13,13 @@
 
 use serde::Deserialize;
 
+pub(crate) mod jobs;
+
 /// The jobs panel: FCam's jobs, setups, operations and tools.
-// The entries that fill it come with the next phase (docs/ai/PLAN_FCAM_PANEL.md, P2).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const JOBS_PANEL: &str = "jobs";
 
 /// A scalar a panel shows: `craft:plugin/types.value`. Lengths are mm, angles degrees.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub enum Cell {
     None,
     Flag(bool),

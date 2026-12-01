@@ -29,7 +29,7 @@ pub(crate) const READ_FILE: &str = "files.read-file";
 const STORAGE_GET: &str = "storage.get";
 const STORAGE_PATCH: &str = "storage.patch";
 /// The key of the jobs in FCam's main document.
-const JOBS: &str = "jobs";
+pub(crate) const JOBS: &str = "jobs";
 const FORMAT: &str = "fcam-job";
 /// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one);
 /// 3: a setup's zero is an object (mode, point, box corner, follows); an older zero, the point its
@@ -1551,13 +1551,13 @@ pub(crate) fn tool_form(t: &Tool, owner: Owner) -> Value {
 }
 
 /// The tool number an operation cuts with (1 when it names none).
-fn op_tool(op: &OperationRecord) -> u64 {
+pub(crate) fn op_tool(op: &OperationRecord) -> u64 {
     op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1)
 }
 
 /// What the tree says of an operation besides its name and tool: its depth (or that it is picked
 /// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
-fn op_detail(op: &OperationRecord) -> String {
+pub(crate) fn op_detail(op: &OperationRecord) -> String {
     let number = |key: &str| op.params.get(key).and_then(Value::as_f64);
     let mut parts = Vec::new();
     if op.params.get("top_z").is_some_and(|v| !v.is_null()) {
@@ -2103,7 +2103,7 @@ pub(crate) const COPY_TO: &str = "copy_to";
 const SHEET_TOLERANCE: f64 = 0.05;
 
 /// A post's name as the controller spells it.
-fn post_label(post: &str) -> &str {
+pub(crate) fn post_label(post: &str) -> &str {
     match post {
         "centroid" => "Centroid",
         "fanuc" => "Fanuc",
@@ -2377,7 +2377,7 @@ fn tool_data(t: &Tool, owner: Owner) -> Value {
 
 /// A setup as a fully prefilled `setup` form. Unlike the manifest defaults, these values are the
 /// existing job's state, so applying an unrelated edit cannot reset its control or work offset.
-fn setup_form(job: &str, setup: &Setup) -> Value {
+pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     let mut form = Map::new();
     form.insert("job".into(), json!(job));
     form.insert("name".into(), json!(setup.name.clone()));

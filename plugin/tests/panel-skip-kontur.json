@@ -1,0 +1,7 @@
+{
+  "entry": "panel-skip",
+  "description": "„Aus / Ein“ im FCam-Panel überspringt die gewählte Kontur.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel-skip", "row": "[\"op\",\"Platte\",\"Aufspannung 1\",\"f918650f07b1f8d5\",0]"},
+  "expect": {"reply": {"result": {"job": "Platte", "operations": [{"name": "Rectangle contour", "skip": true}]}}}
+}
