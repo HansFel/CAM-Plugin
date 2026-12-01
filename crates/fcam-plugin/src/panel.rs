@@ -1,19 +1,23 @@
 //! FCam's docked panels (`ui@0.1`, SolidCraft 0.53).
 //!
-//! The panels and workspaces are declared once, in `runtime.ui` of `plugin/plugin.json`. The host
-//! lists them at install and asks the component again through `ui-provider.describe`, which must
-//! return the same declarations. So FCam does not write them twice: [`declarations`] reads them
-//! from the manifest compiled into the plugin, into the plain records below, which mirror the
-//! `craft:plugin/ui` records of `wit/plugin.wit` field by field and read the JSON the way the host
-//! does (SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`, `ui_version` 1 only). On `wasm32` the guest turns them
-//! into the generated binding types; natively the tests check them against the host's limits.
+//! The panels and workspaces are declared in `runtime.ui` of `plugin/plugin.json`, which the host
+//! lists at install, and again by `ui-provider.describe`, which must return the same declarations.
+//! The host asks `describe` on every call of the plugin, within that call's fuel, and a
+//! design-changed listener gets only 1,000,000 fuel: reading them from the manifest's JSON took a
+//! third of that (all of `plugin.json`: 3.6 million). So [`declarations`] builds them in code, into
+//! the plain records below, which mirror the `craft:plugin/ui` records of `wit/plugin.wit` field
+//! by field and read JSON the way the host does (SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`,
+//! `ui_version` 1 only); a test reads the manifest's `runtime.ui` into them and checks that both
+//! are the same. On `wasm32` the guest turns them into the generated binding types.
 //!
 //! The data a panel shows goes in through [`Host::set_panel_data`](crate::Host::set_panel_data)
 //! as slash paths with typed scalars ([`Cell`]).
 
 use serde::Deserialize;
 
+mod cache;
 pub(crate) mod jobs;
+mod view;
 
 /// The jobs panel: FCam's jobs, setups, operations and tools.
 pub(crate) const JOBS_PANEL: &str = "jobs";
@@ -274,17 +278,47 @@ pub(crate) struct WorkspaceSpec {
     pub(crate) on_exit: Option<String>,
 }
 
-/// The manifest FCam ships, compiled in.
-const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
+/// The jobs panel's toolbar: label and entry.
+const TOOLBAR: &[(&str, &str)] = &[
+    ("Aktualisieren", jobs::REFRESH),
+    ("Neuer Job", jobs::NEW),
+    ("Bearbeiten", jobs::OPEN),
+    ("Hoch", jobs::UP),
+    ("Runter", jobs::DOWN),
+    ("Aus / Ein", jobs::SKIP),
+    ("Entfernen", jobs::REMOVE),
+];
+
+/// The jobs table's columns: data key and title.
+pub(crate) const COLUMNS: &[(&str, &str)] = &[("name", "Name"), ("kind", "Art"), ("tool", "Werkzeug"), ("info", "Details"), ("state", "Status")];
 
 /// The panels and workspaces of `plugin.json`'s `runtime.ui`, as `ui-provider.describe` returns
-/// them. A manifest the tests let through always parses; should it not, the plugin declares no
-/// panels rather than trapping, and the host's comparison with the manifest names the mismatch.
+/// them.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn declarations() -> Declarations {
-    parse(MANIFEST).unwrap_or(Declarations { ui_version: 1, panels: Vec::new(), workspaces: Vec::new() })
+    let toolbar = TOOLBAR.iter().map(|(label, entry)| ButtonSpec { label: (*label).into(), icon: None, entry: (*entry).into() }).collect();
+    let table = TableSpec {
+        bind: jobs::ROWS.into(),
+        row_id: "id".into(),
+        columns: COLUMNS.iter().map(|(key, label)| Column { key: (*key).into(), label: (*label).into(), unit: None }).collect(),
+        select: SelectionMode::Single,
+        on_select: None,
+        on_edit: Some(jobs::OPEN.into()),
+    };
+    let jobs = PanelSpec {
+        id: JOBS_PANEL.into(),
+        title: "FCam".into(),
+        zones: vec![DockZone::Right, DockZone::Bottom],
+        layout: Layout {
+            root: 0,
+            nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],
+        },
+    };
+    Declarations { ui_version: 1, panels: vec![jobs], workspaces: Vec::new() }
 }
 
+/// `runtime.ui` of `manifest`, read as the host reads it.
+#[cfg(test)]
 fn parse(manifest: &str) -> Result<Declarations, String> {
     let value: serde_json::Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
     let ui = value.get("runtime").and_then(|r| r.get("ui")).ok_or("plugin.json has no runtime.ui")?;

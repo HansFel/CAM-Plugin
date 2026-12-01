@@ -3,6 +3,9 @@ use crate::testhost::Panels;
 use crate::{ENTRIES, EntryError, Host};
 use serde_json::Value;
 
+/// The manifest FCam ships.
+const MANIFEST: &str = include_str!("../../../../plugin/plugin.json");
+
 fn manifest() -> Value {
     serde_json::from_str(MANIFEST).unwrap()
 }
@@ -34,8 +37,7 @@ fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
     let m = manifest();
     assert!(m["capabilities"].as_array().unwrap().iter().any(|c| c == "ui@0.1"), "ui@0.1 is missing");
     let d = declarations();
-    // `describe` reads the same compiled-in manifest, so the two cannot differ; a manifest that
-    // does not parse would make it declare nothing.
+    // What `describe` builds in code is exactly what the manifest declares.
     assert_eq!(Ok(d.clone()), parse(MANIFEST));
     assert_eq!(d.ui_version, 1, "ui_version 2 (controls) works only from plugin.json, not through describe");
     assert!(d.panels.iter().any(|p| p.id == JOBS_PANEL));

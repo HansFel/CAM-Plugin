@@ -437,14 +437,34 @@ fn the_sketch_plan_posts_to_the_same_result_as_the_entry() {
 }
 
 #[test]
-fn a_jobs_drill_picks_the_hole_size_and_must_match_it() {
+fn a_jobs_drill_picks_the_hole_size_may_predrill_smaller_but_never_larger() {
     // The job's tool comes in as `tool_diameter` (it used to be refused as an unknown field).
     let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "tool_diameter": 6})).unwrap();
-    assert!(gcode(&out).contains("T1 D6 drill"), "{}", gcode(&out));
-    let field = |p: Value| run(&mut plate(), "model-holes", p).unwrap_err().field;
-    assert_eq!(field(json!({"body": "Body1", "diameter": 6, "tool_diameter": 5})), "tool_diameter");
-    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 7.5})), "tool_diameter");
-    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 0})), "tool_diameter");
+    let full = gcode(&out);
+    assert!(full.contains("T1 D6 drill") && out.get("warnings").is_none() && out.get("predrill").is_none(), "{full}");
+    // The Ø6 through holes end 1 mm below the wall plus the Ø6 point (118°: 3 / tan 59° = 1.8025).
+    assert!(full.contains("G1 Z-2.8026"), "{full}");
+    // A Ø5 drill pre-drills the Ø6 holes: allowed, with a warning, named so in the program, and
+    // only as deep as its own, shorter point needs (2.5 / tan 59° = 1.5021): Z −2.5022, not −2.8026.
+    let pre = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 6, "tool_diameter": 5})).unwrap();
+    let g = gcode(&pre);
+    assert_eq!(pre["predrill"], true);
+    assert!(pre["warnings"][0].as_str().unwrap().starts_with("Vorbohren: T1 Ø5 ist kleiner als die Bohrungen Ø6"), "{pre}");
+    assert!(g.contains("(Body1 predrill D5 for holes D6)") && g.contains("T1 D5 drill"), "{g}");
+    assert!(g.contains("G1 Z-2.5022") && !g.contains("Z-2.8026"), "{g}");
+    assert_eq!(feed_xy(&g), feed_xy(&full), "the same holes");
+    // A larger drill would cut them oversize: refused, as are a size no hole has and no size.
+    let refused = |p: Value| run(&mut plate(), "model-holes", p).unwrap_err();
+    let e = refused(json!({"body": "Body1", "diameter": 6, "tool_diameter": 6.5}));
+    assert_eq!(e.field, "tool_diameter");
+    assert!(e.reason.contains("larger than the Ø6 holes"), "{}", e.reason);
+    assert_eq!(refused(json!({"body": "Body1", "tool_diameter": 7.5})).field, "tool_diameter");
+    assert_eq!(refused(json!({"body": "Body1", "tool_diameter": 0})).field, "tool_diameter");
+}
+
+/// The X and Y words of a program's lines, in order.
+fn feed_xy(g: &str) -> Vec<String> {
+    g.lines().flat_map(|l| l.split_whitespace().filter(|w| w.starts_with('X') || w.starts_with('Y')).map(str::to_owned).collect::<Vec<_>>()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,9 +732,20 @@ fn a_bottom_picked_on_the_model_sets_the_depth_below_the_sketch_plane() {
     assert_eq!(gcode(&both), typed);
     // A job keeps the bottom as `bottom_z` and plans it again without the pick.
     assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"bottom_z": 4}))).unwrap()), typed);
-    // A bottom at or above the top is refused on the field it was picked in; no depth at all on `depth`.
-    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 12}))).unwrap_err().field, "depth_at");
-    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap_err().field, "depth_at");
+    // A bottom on the sketch plane itself, the top left empty: the plane is the floor (the base
+    // of a boss), cut from the design's highest point, Z 25, down to it: the program of top 25,
+    // depth 15. Up to 0.43.1 this was refused, so every new operation needed "Oberkante bei".
+    let floor = gcode(&run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap());
+    assert_eq!(floor, gcode(&run(&mut absatz(), "sketch", with(json!({"top": 25, "depth": 15}))).unwrap()));
+    assert!(floor.contains("Z10") && !floor.contains("Z9."), "down to the plane, no deeper: {floor}");
+    // A bottom above the top is refused on the field it was picked in; no depth at all on `depth`.
+    let e = run(&mut absatz(), "sketch", with(json!({"bottom_z": 12}))).unwrap_err();
+    assert_eq!(e.field, "depth_at");
+    // It names both heights, and that the top was left empty (the sketch plane's Z 10 holds).
+    assert!(e.reason.contains("Tiefe Z 12 liegt nicht unter der vorgegebenen Oberkante Z 10 („Oberkante bei“ ist leer)"), "{}", e.reason);
+    // A typed top on the plane still refuses a bottom there: the top was given.
+    let e = run(&mut absatz(), "sketch", with(json!({"bottom_z": 10, "top": 10}))).unwrap_err();
+    assert!(e.reason.contains("Tiefe Z 10 liegt nicht unter der Oberkante Z 10;"), "{}", e.reason);
     assert_eq!(run(&mut absatz(), "sketch", profile.clone()).unwrap_err().field, "depth");
 }
 
@@ -753,6 +784,31 @@ fn an_open_chain_is_cut_on_the_side_it_names() {
     let conventional =
         feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false, "climb": false}))).unwrap()));
     assert!(conventional.iter().any(|(_, y)| (y + 44.0).abs() < 1e-6), "{conventional:?}");
+}
+
+#[test]
+fn an_open_chain_of_a_sketch_starts_where_picked() {
+    // l1 runs east along y −47, l2 is drawn down x 67 from y 47: joined, the chain runs from
+    // (−67, −47) to (67, 47). Started near (67, 47), the cut runs back: down x 67, then west.
+    let from_top = |extra: Value| {
+        let mut params = curves(json!({"curves": "l1, l2", "complete": false, "start_x": 67.0, "start_y": 46.0}));
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        run(&mut absatz(), "sketch", params).unwrap()
+    };
+    // Right of that way is inside the rectangle: x 64, then y −44; conventional, whatever "Gleichlauf".
+    for climb in [true, false] {
+        let right = from_top(json!({"open_side": "right", "climb": climb}));
+        assert_eq!((right["open_side"].as_str(), right["climb"].as_bool()), (Some("right"), Some(false)));
+        let ends = feed_ends(&gcode(&right));
+        assert_eq!(ends.first().copied(), Some((64.0, -44.0)), "{ends:?}");
+        assert!(ends.iter().all(|(x, y)| *x <= 64.0 + 1e-6 && *y >= -44.0 - 1e-6), "{ends:?}");
+    }
+    // `auto` on a sketch is left (no material to go by): outside, x 70, climb.
+    let auto = from_top(json!({"open_side": "auto"}));
+    assert_eq!((auto["open_side"].as_str(), auto["climb"].as_bool()), (Some("left"), Some(true)));
+    assert_eq!(feed_ends(&gcode(&auto)).first().copied(), Some((70.0, -47.0)));
 }
 
 #[test]
@@ -917,7 +973,9 @@ fn a_top_picked_on_the_model_starts_the_cut_there() {
     let shifted = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 6, "depth": 4, "zero_z": 2}))).unwrap());
     assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 4, "zero_z": 2}))).unwrap()), shifted);
     // A bottom not below the picked top is refused on "Tiefe bis"; a slanted face on "Oberkante bei".
-    assert_eq!(run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 9}))).unwrap_err().field, "depth_at");
+    let e = run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 9}))).unwrap_err();
+    assert_eq!(e.field, "depth_at");
+    assert!(e.reason.contains("Tiefe Z 9 liegt nicht unter der Oberkante Z 8;"), "{}", e.reason);
     let e = run(&mut host(), "sketch", with(json!({"top_at": pick(6), "depth": 2}))).unwrap_err();
     assert_eq!(e.field, "top_at");
     assert!(e.reason.contains("für die Oberkante"), "{e:?}");

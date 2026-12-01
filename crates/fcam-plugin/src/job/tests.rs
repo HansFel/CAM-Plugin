@@ -953,6 +953,81 @@ fn a_zero_mode_refuses_what_does_not_belong_to_it() {
     assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["mode"], "model_origin");
 }
 
+/// FCam 0.43.9: a new setup that names no zero sits on the stock, at the machine's X min, Y min
+/// and the top the tool comes from, and follows the stock. The G-code shifts with it, so the hole
+/// is pinned in work coordinates.
+#[test]
+fn a_new_setup_without_a_zero_sits_on_the_stocks_top_corner_and_follows_it() {
+    let mut plate = plate_job(json!({}));
+    let zero = plate.folder.job("Platte")["setups"][0]["zero"].clone();
+    assert_eq!(zero, json!({"mode": "stock_box", "at": [-60.0, -40.0, 25.0], "box": {"x": "min", "y": "min", "z": "max"}, "follows": true}));
+    // The hole at model X30 Y10 is at work X90 Y50.
+    let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
+    assert_eq!(words(&program, 'X'), [90.0]);
+    assert!(words(&program, 'Y').contains(&50.0), "{program:?}");
+    // Turned over (the tool comes from model −Z): the machine's X min, Y min and top are the
+    // model's X min, Y max and bottom.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "name": "Unten", "orientation": "-z"})).unwrap();
+    let zero = plate.folder.job("Platte")["setups"][1]["zero"].clone();
+    assert_eq!(zero["box"], json!({"x": "min", "y": "max", "z": "min"}));
+    assert_eq!(zero["at"], json!([-60.0, 40.0, 0.0]));
+    // A zero the call names is kept as it is.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "name": "Ursprung", "zero": "model_origin"})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][2]["zero"]["mode"], "model_origin");
+}
+
+#[test]
+fn a_new_setup_in_a_design_without_a_body_keeps_the_model_origin() {
+    let mut folder = Folder::default();
+    run(&mut folder, "setup", json!({"job": "Platte", "new": true})).unwrap();
+    assert_eq!(folder.storage.document["jobs"]["Platte"]["setups"][0]["zero"]["mode"], "model_origin");
+}
+
+/// FCam 0.43.9: `per_axis` takes each axis on its own: a side of the stock, a side of the model's
+/// box, or a number (picked or typed).
+#[test]
+fn a_zero_per_axis_takes_each_axis_from_the_stock_the_model_or_a_number() {
+    // The stock is the model's box with 2 mm all round: X −62..62, Y −42..42, Z −2..27.
+    let mut plate = plate_job(json!({
+        "zero": "per_axis", "stock_margin": 2,
+        "zero_from_x": "stock", "box_x": "min",
+        "zero_from_y": "value", "zero_y": 7,
+        "zero_from_z": "model", "box_z": "max",
+    }));
+    let zero = plate.folder.job("Platte")["setups"][0]["zero"].clone();
+    assert_eq!(zero["mode"], "per_axis");
+    assert_eq!(zero["at"], json!([-62.0, 7.0, 25.0]));
+    assert_eq!(zero["from"], json!(["stock", "value", "model"]));
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    assert_eq!(listed["tree"][2], "│  ├─ Nullpunkt X-62 Y7 Z25 (je Achse: X Rohteil min, Y gewählt, Z Modell max)");
+    // The hole at model X30 Y10 is at work X92 Y3.
+    let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
+    assert_eq!(words(&program, 'X'), [92.0]);
+    assert!(words(&program, 'Y').contains(&3.0), "{program:?}");
+    // A number left in the form for an axis that is set to the stock does not count.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "zero": "per_axis", "zero_from_y": "stock", "box_y": "center", "zero_y": 7})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["zero"]["at"], json!([-62.0, 0.0, 25.0]));
+    // Following: the box axes move with the model, the typed one stays.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "zero_from_y": "value", "zero_y": 7, "follows": true})).unwrap();
+    plate.min[0] = -70.0;
+    let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
+    assert_eq!(words(&program, 'X'), [102.0]);
+    assert!(words(&program, 'Y').contains(&3.0), "{program:?}");
+}
+
+/// A pick while the zero sits on a box keeps the box for the other axes.
+#[test]
+fn a_pick_on_a_box_zero_sets_only_its_axes() {
+    let mut plate = plate_job(json!({}));
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "zero": "stock_box", "zero_x": 5, "zero_picked": [true, false, false]})).unwrap();
+    let zero = plate.folder.job("Platte")["setups"][0]["zero"].clone();
+    assert_eq!(zero["mode"], "per_axis");
+    assert_eq!(zero["from"], json!(["value", "stock", "stock"]));
+    assert_eq!(zero["at"], json!([5.0, -40.0, 25.0]));
+    // Typed into a box zero without a pick is still refused: the box gives the axes.
+    assert_eq!(run_plate(&mut plate, "setup", json!({"job": "Platte", "zero": "stock_box", "zero_x": 5})).unwrap_err().field, "zero_x");
+}
+
 #[test]
 fn a_version_2_zero_is_read_as_its_axes_and_a_setup_change_without_one_keeps_it() {
     let mut folder = platte();
@@ -1126,6 +1201,37 @@ fn a_tool_is_kept_in_the_library_and_taken_into_a_job() {
     let shown = run(&mut folder, "tool", json!({"ziel": "library", "number": 5, "remove": true})).unwrap();
     assert_eq!(shown["count"], 0);
     assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn a_new_tool_never_replaces_one_under_its_number() {
+    // "Neues Werkzeug" (`action: add`) up to 0.43.5 was `define` with the form's number 1, so it
+    // replaced T1 of the library instead of adding a tool. Now a used number is refused.
+    let mut folder = platte();
+    let tool = |ziel: &str, number: u32| {
+        let mut p = json!({"ziel": ziel, "action": "add", "number": number, "kind": "flat_endmill", "diameter": 10, "flute_length": 25});
+        if ziel == "job" {
+            p["job"] = json!("Platte");
+        }
+        p
+    };
+    run(&mut folder, "tool", tool("library", 1)).unwrap();
+    let e = run(&mut folder, "tool", tool("library", 1)).unwrap_err();
+    assert_eq!(e.field, "number");
+    assert!(e.reason.contains("T1 gibt es in der Werkzeugbibliothek schon (flat_endmill Ø10); eine freie Nummer ist T2"), "{}", e.reason);
+    let shown = run(&mut folder, "tool", tool("library", 2)).unwrap();
+    assert_eq!(shown["count"], 2, "a free number adds a tool");
+    // The job Platte has T1 and T2: a new T2 is refused there too, a new T3 added.
+    let e = run(&mut folder, "tool", tool("job", 2)).unwrap_err();
+    assert!(e.reason.contains("T2 gibt es im Job „Platte“ schon") && e.reason.contains("freie Nummer ist T3"), "{}", e.reason);
+    run(&mut folder, "tool", tool("job", 3)).unwrap();
+    assert_eq!(folder.job("Platte")["tools"].as_array().unwrap().len(), 3);
+    // "Anlegen / ändern" (`define`) still changes the tool under its number.
+    let mut change = tool("library", 1);
+    change["action"] = json!("define");
+    change["diameter"] = json!(12);
+    let shown = run(&mut folder, "tool", change).unwrap();
+    assert_eq!((shown["count"].as_u64(), shown["tools"][0]["diameter"].as_f64()), (Some(2), Some(12.0)), "{shown}");
 }
 
 #[test]
@@ -1565,4 +1671,18 @@ fn a_tool_gets_a_new_number_and_its_operations_follow_while_the_library_stays() 
     assert_eq!(done["renumbered"]["to"], 4);
     assert_eq!(crate::library::load(&mut folder).unwrap().tools[0].number, 4);
     assert_eq!(ops(&folder), [5, 5, 7]);
+}
+
+#[test]
+fn mm_matches_the_formatter() {
+    use super::{mm, mm_formatted};
+    let mut values = vec![0.0, -0.0, 0.0004, -0.0004, 0.0625, 0.1875, 2.5, -2.5, 0.1 + 0.2, 12000.0, 1e14, -1e14, 1e16, f64::NAN, f64::INFINITY];
+    for i in -20_000..20_000 {
+        values.push(f64::from(i) / 1000.0);
+        values.push(f64::from(i) * 0.0137);
+        values.push(f64::from(i) / 7.0);
+    }
+    for v in values {
+        assert_eq!(mm(v), mm_formatted(v), "{v:?}");
+    }
 }

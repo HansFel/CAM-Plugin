@@ -1,0 +1,8 @@
+{
+  "entry": "tool",
+  "description": "Ein neues Werkzeug T9 (Schaftfräser 10 mm) in die Werkzeugbibliothek, wie „+ Neues Werkzeug“ im Werkzeugfenster es anlegt (Aktion „Neu anlegen“, die eine belegte Nummer ablehnt).",
+  "design": "fixtures/platte-job.sc",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": true, "from": "fixtures/cam"}]},
+  "params": {"ziel": "library", "action": "add", "number": 9, "kind": "flat_endmill", "diameter": 10, "flute_length": 25, "flutes": 3},
+  "expect": {"files": ["cam/werkzeuge.fcam-tools.json"]}
+}

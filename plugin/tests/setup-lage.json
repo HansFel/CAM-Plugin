@@ -1,0 +1,10 @@
+{
+  "entry": "setup",
+  "description": "Die angeklickte Vorderseite (Normale −Y) legt die Lage fest: das Werkzeug kommt von −Y; der Rohteil-Nullpunkt nimmt X min, Y min und oben in diesem Rahmen (FCam 0.43.9).",
+  "design": "fixtures/platte.sc",
+  "params": {"job": "Platte", "new": true, "orientation_face": [{"type": "face", "body": "Platte", "index": 3}]},
+  "expect": {
+    "reply": {"result": {"job": "Platte", "setup": {"orientation": "-y", "zero": {"mode": "stock_box", "at": [0.0, 0.0, 0.0], "box": {"x": "min", "y": "min", "z": "min"}, "follows": true}}}},
+    "model": {"body_count": 1}
+  }
+}

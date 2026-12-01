@@ -15,8 +15,10 @@ use serde_json::{Value, json};
 use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
 use super::model::{MillingOptions, contour_plan_opts, ends, highest_point, host_reply, near, remap_fit, reversed};
+use super::open_start::SideChoice;
 use super::slot::chain;
 use super::{ContourInput, EntryError, Flat, Host, Kind, Planned, contour_plan, input, pocket_plan, post_planned, refuse};
+use std::collections::BTreeMap;
 
 /// Points closer than this are the same (mm).
 const SAME: f64 = 0.001;
@@ -36,6 +38,8 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "complete",
     "close_open",
     "open_side",
+    "start_x",
+    "start_y",
     "stepdown",
     "stepover",
     "side",
@@ -79,9 +83,13 @@ pub(crate) struct ModelEdgesInput {
     /// With `edges`: an open chain is closed by a line from its end back to its start.
     #[serde(default)]
     close_open: bool,
-    /// The side of an open chain the tool runs on, seen in the direction its first edge runs;
-    /// by default left.
-    open_side: Option<OpenSide>,
+    /// The side of an open chain the tool runs on (see [`crate::open_start`]): seen from the
+    /// start point when one is given, else in the direction the chain was joined; `auto` takes
+    /// the side without material; by default left.
+    open_side: Option<SideChoice>,
+    /// Where an open chain's cut begins (model mm; `start_at` picked on the model).
+    start_x: Option<f64>,
+    start_y: Option<f64>,
     stepdown: Option<f64>,
     /// Contour or pocket; by default a contour.
     #[serde(default)]
@@ -148,21 +156,26 @@ impl FaceNames {
     }
 }
 
-/// What joined edges make: one outline with its islands, or open chains.
+/// What joined edges make: outlines with their islands, or open chains.
 enum Chains {
-    Closed(Region2),
-    Open(Vec<OpenPath>),
+    Closed(Vec<Region2>),
+    /// Open chains, each with its edges' indices in the order of its segments.
+    Open(Vec<(OpenPath, Vec<String>)>),
 }
 
-/// Joined edges: the largest closed loop runs counter-clockwise as the outline, the others
-/// clockwise as its islands, as the `sketch` entry treats holes. A chain that stays open is
+/// Joined edges: closed loops become outlines (counter-clockwise) with the loops inside them as
+/// their islands (clockwise), see [`nest`]; loops side by side are separate outlines, as the
+/// `sketch` entry treats separate profiles. A chain that stays open is
 /// closed by a line with `close_open`, else the chains are open contours; open and closed chains
 /// together are refused. Also the edges used.
 fn chains_of(rest: Vec<(String, Seg2)>, close_open: bool) -> Result<(Chains, Vec<String>), EntryError> {
     let (paths, used) = chain(rest)?;
     let mut closed: Vec<Vec<Seg2>> = Vec::with_capacity(paths.len());
-    let mut open: Vec<OpenPath> = Vec::new();
+    let mut open: Vec<(OpenPath, Vec<String>)> = Vec::new();
+    // `chain` lists the edges path by path, each in the order of its segments.
+    let mut ids = used.iter();
     for path in paths {
+        let own: Vec<String> = ids.by_ref().take(path.segs.len()).cloned().collect();
         let (Some(first), Some(last)) = (path.segs.first(), path.segs.last()) else {
             return Err(refuse("edges", "leere Kette"));
         };
@@ -174,7 +187,7 @@ fn chains_of(rest: Vec<(String, Seg2)>, close_open: bool) -> Result<(Chains, Vec
             segs.push(Seg2::Line { a: end, b: start });
             closed.push(segs);
         } else {
-            open.push(path);
+            open.push((path, own));
         }
     }
     if !open.is_empty() {
@@ -195,19 +208,59 @@ fn chains_of(rest: Vec<(String, Seg2)>, close_open: bool) -> Result<(Chains, Vec
         }
         loops.push((area.abs(), Loop2 { segs }));
     }
+    if loops.is_empty() {
+        return Err(refuse("edges", "keine geschlossene Kontur aus den Kanten"));
+    }
+    Ok((Chains::Closed(nest(loops)), used))
+}
+
+/// Closed loops (counter-clockwise, with their areas) as regions: largest first, a loop inside
+/// another region's outline, and not inside one of its islands, is an island of the smallest such
+/// region (turned clockwise); every other loop is an outline of its own. So two contours side by
+/// side are two regions, a loop inside an outline is its island, and a loop inside an island is
+/// again an outline.
+fn nest(mut loops: Vec<(f64, Loop2)>) -> Vec<Region2> {
     loops.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let mut loops = loops.into_iter();
-    let outer = loops.next().map(|(_, lp)| lp).ok_or_else(|| refuse("edges", "keine geschlossene Kontur aus den Kanten"))?;
-    let holes = loops
-        .map(|(_, mut lp)| {
-            let area: f64 = lp.segs.iter().map(area2).sum();
-            if area > 0.0 {
-                lp.segs = lp.segs.into_iter().rev().map(reversed).collect();
+    let mut regions: Vec<Region2> = Vec::new();
+    for (_, lp) in loops {
+        let Some(&first) = lp.segs.first() else { continue };
+        let p = ends(&first).0;
+        // Regions come largest first, so the last one around `p` is the smallest.
+        let host = regions.iter().rposition(|r| encloses(&r.outer.segs, p) && !r.holes.iter().any(|h| encloses(&h.segs, p)));
+        match host {
+            Some(i) => regions[i].holes.push(Loop2 { segs: lp.segs.into_iter().rev().map(reversed).collect() }),
+            None => regions.push(Region2 { outer: lp, holes: Vec::new() }),
+        }
+    }
+    regions
+}
+
+/// Whether the closed loop `segs` winds around `p` (arcs walked in chords of at most 2°).
+fn encloses(segs: &[Seg2], p: Vec2) -> bool {
+    let turn = |a: Vec2, b: Vec2| {
+        let (u, v) = (Vec2 { x: a.x - p.x, y: a.y - p.y }, Vec2 { x: b.x - p.x, y: b.y - p.y });
+        (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y)
+    };
+    let mut total = 0.0;
+    for seg in segs {
+        match *seg {
+            Seg2::Arc { center, radius, start, sweep } => {
+                let n = ((sweep.abs() / 2f64.to_radians()).ceil() as usize).max(1);
+                let at = |t: f64| Vec2 { x: center.x + radius * t.cos(), y: center.y + radius * t.sin() };
+                let mut prev = at(start);
+                for i in 1..=n {
+                    let q = at(start + sweep * i as f64 / n as f64);
+                    total += turn(prev, q);
+                    prev = q;
+                }
             }
-            lp
-        })
-        .collect();
-    Ok((Chains::Closed(Region2 { outer, holes }), used))
+            ref s => {
+                let (a, b) = ends(s);
+                total += turn(a, b);
+            }
+        }
+    }
+    (total / TAU).round() != 0.0
 }
 
 /// `chosen` and the body's flat edges at height `z` that join them end to end where exactly two
@@ -379,9 +432,9 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
 
     let mut plane_z: Option<f64> = None;
     let mut regions: Vec<Region2> = Vec::with_capacity(groups.len());
-    let mut open: Vec<OpenPath> = Vec::new();
+    let mut open: Vec<(OpenPath, Vec<String>)> = Vec::new();
     let mut used = Vec::new();
-    // The body's faces, read once when an edge needs its cylinder.
+    // The body's faces, read once when an edge needs its cylinder or its wall.
     let mut faces: Option<Vec<FaceRow>> = None;
     for chosen in &groups {
         // Reconstruct every edge exactly, and check all points lie at one Z.
@@ -412,12 +465,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             let seg = match edge_seg(row) {
                 Ok(seg) => seg,
                 Err(refused) => {
-                    let faces = faces.get_or_insert_with(|| {
-                        host.run("model.faces", json!({"body": input.body}))
-                            .ok()
-                            .and_then(|v| host_reply::<FaceList>("model.faces", v).ok())
-                            .map_or_else(Vec::new, |l| l.faces)
-                    });
+                    let faces = faces.get_or_insert_with(|| body_faces(host, &input.body));
                     cylinder_seg(row, faces).ok_or(refused)?
                 }
             };
@@ -426,7 +474,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
         // A face's edges always close; only picked edges may stay open.
         let (chains, joined) = chains_of(rest, given_faces.is_empty() && input.close_open)?;
         match chains {
-            Chains::Closed(region) => regions.push(region),
+            Chains::Closed(found) => regions.extend(found),
             Chains::Open(paths) => open.extend(paths),
         }
         used.extend(joined);
@@ -443,12 +491,10 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
         .collect();
     let plane_z = plane_z - zero[2];
     let part_top = highest_point(host)? - zero[2];
-    // Faces picked down to themselves ("Tiefe bis" on the faces' own height): they are pocket
-    // floors, cut from the top of the part. Otherwise the faces' height is the top, as before.
-    // A top picked on the model counts as a given top.
-    input.flat.resolve_top(zero[2])?;
-    let floors = !given_faces.is_empty() && input.flat.top.is_none() && input.flat.bottom_z.is_some_and(|z| ((z - zero[2]) - plane_z).abs() <= SAME);
-    let default_top = if floors { part_top } else { plane_z };
+    // Faces or edges picked down to their own height ("Tiefe bis" on it): they are floors, cut
+    // from the top of the part (pocket floors, the base of a boss). Otherwise their height is the
+    // top, as before. A top picked on the model counts as a given top.
+    let default_top = input.flat.top_over(plane_z, part_top, zero[2])?;
     input.flat.resolve_bottom(default_top, zero[2])?;
     let mut map = input.flat.common_at(default_top, 600.0, 12000.0)?;
     let top = map.get("top").and_then(Value::as_f64).unwrap_or(default_top);
@@ -460,8 +506,39 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     crate::finishing(&mut map, input.finish, input.floor_stock);
     let kind = input.kind.unwrap_or(Kind::Contour);
     if !open.is_empty() {
-        let open: Vec<OpenPath> = open.into_iter().map(|p| OpenPath { segs: p.segs.into_iter().map(|s| sub_seg(s, zxy)).collect() }).collect();
-        return open_plan(map, &input, kind, &open, used);
+        // In model coordinates still: turn each chain to begin at the start point, then find the
+        // side without material along it.
+        let start = crate::open_start::start_point(input.start_x, input.start_y, [0.0, 0.0])?;
+        if let Some(at) = start {
+            for (path, ids) in &mut open {
+                if crate::open_start::orient(path, at)? {
+                    ids.reverse();
+                }
+            }
+        }
+        let side = match input.open_side {
+            None => OpenSide::Left,
+            Some(choice) => match choice.fixed() {
+                Some(side) => side,
+                None => {
+                    let faces = faces.get_or_insert_with(|| body_faces(host, &input.body));
+                    let mut found: Option<OpenSide> = None;
+                    for (path, ids) in &open {
+                        let side = crate::open_start::free_side(&path.segs, |i| wall_normal(ids.get(i)?, &by_index, faces))?;
+                        if found.is_some_and(|f| f != side) {
+                            return Err(refuse(
+                                "open_side",
+                                "die offenen Konturen haben ihr Material auf verschiedenen Seiten; „links“ oder „rechts“ wählen oder sie als zwei Bearbeitungen anlegen",
+                            ));
+                        }
+                        found = Some(side);
+                    }
+                    found.unwrap_or(OpenSide::Left)
+                }
+            },
+        };
+        let open: Vec<OpenPath> = open.into_iter().map(|(p, _)| OpenPath { segs: p.segs.into_iter().map(|s| sub_seg(s, zxy)).collect() }).collect();
+        return open_plan(map, &input, kind, &open, used, side, start.is_some());
     }
     let side = input.side.unwrap_or(Side::Outside);
     let opts = MillingOptions::new(
@@ -523,6 +600,8 @@ fn open_plan(
     kind: Kind,
     paths: &[OpenPath],
     used: Vec<String>,
+    side: OpenSide,
+    from_start: bool,
 ) -> Result<Planned, EntryError> {
     if kind == Kind::Pocket {
         return Err(refuse("close_open", "eine offene Kontur ist keine Tasche; „Offene Kontur schließen“ anhaken oder als Kontur fräsen"));
@@ -549,8 +628,7 @@ fn open_plan(
     opts.apply_common(&mut map);
     map.insert("name".into(), json!(format!("{} open contour", input.body)));
     let contour: ContourInput = self::input(Value::Object(map))?;
-    let side = input.open_side.unwrap_or(OpenSide::Left);
-    let mut planned = crate::contour_open_plan(contour, paths, side, &opts.leads()).map_err(|e| remap_fit(e, &opts))?;
+    let mut planned = crate::contour_open_plan(contour, paths, side, &opts.leads(), from_start).map_err(|e| remap_fit(e, &opts))?;
     planned.extra.insert("edges".into(), json!(used));
     planned.extra.insert("open".into(), json!(paths.len()));
     Ok(planned)
@@ -614,6 +692,25 @@ struct FaceRow {
     name: Option<String>,
     #[serde(default)]
     cylinder: Option<Cylinder>,
+    /// A planar face's normal, pointing out of the part.
+    #[serde(default)]
+    plane_normal: Option<[f64; 3]>,
+}
+
+/// The body's faces as `model.faces` gives them; none when the app does not answer.
+fn body_faces(host: &mut dyn Host, body: &str) -> Vec<FaceRow> {
+    host.run("model.faces", json!({"body": body})).ok().and_then(|v| host_reply::<FaceList>("model.faces", v).ok()).map_or_else(Vec::new, |l| l.faces)
+}
+
+/// The outward XY normal of the planar vertical wall beside edge `id` (an index of `model.edges`,
+/// whose name lists the faces it lies between); `None` without one.
+fn wall_normal(id: &str, rows: &BTreeMap<usize, &EdgeRow>, faces: &[FaceRow]) -> Option<[f64; 2]> {
+    let row = rows.get(&id.parse::<usize>().ok()?)?;
+    row.name.as_deref()?.split('|').find_map(|part| {
+        let n = faces.iter().find(|f| f.name.as_deref() == Some(face_part(part)))?.plane_normal?;
+        let xy = n[0].hypot(n[1]);
+        (n[2].abs() <= 1e-6 && xy > 0.999).then(|| [n[0] / xy, n[1] / xy])
+    })
 }
 
 #[derive(Deserialize)]

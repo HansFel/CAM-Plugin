@@ -74,16 +74,20 @@ and with its own version bump.
 - Refresh: every edit entry ends with `ui.set-data` for the jobs table. The data comes from a
   shared `panel::rows(&JobDocument)`, which `overview` uses as well.
 
-### P3 — Live refresh (FCam 0.42.x)
+### P3 — Live refresh (FCam 0.42.1, done differently than planned)
 
-- Read entry `panel-refresh`, registered as a `design.changed` listener. It reads FCam's design
-  document and sets the table data again.
-- The budget is 100 ms: read only the job document and mark rows; do not plan toolpaths. Plan
-  status (OK or error) comes from the last stored result; a stale row shows "neu planen".
-- Measure the time on a large job (20 setups × 30 operations) in a host test, with a margin
-  under 100 ms.
+- Planned: the listener reads FCam's document and builds the rows. Measured with SolidCraft
+  0.53, that does not fit: a listener gets 1,000,000 fuel, reading the document costs about 180
+  fuel a byte and a row about 40,000, and the host's `describe` call alone took 3.6 million.
+- Done instead: every FCam entry that changes FCam's data refreshes the panel itself and keeps
+  the rows as the cache file `panel` (same undo step). The listener (entry `panel` with
+  `{"design": ...}`) only hands those cells over after checking the document's length; without
+  a fitting file, or with more than 300 cells, it shows a one-row hint to press "Aktualisieren".
+  `describe` is built in code. See README, FCam 0.42.1.
+- Plan status ("neu planen") is not shown yet: it would need the last planning result stored
+  per operation. Left for later.
 
-### P4 — FCam workspace "Fertigung" (FCam 0.43.0)
+### P4 — FCam workspace "Fertigung" (FCam 0.44.0; 0.43.0 went to the open contour's start point)
 
 - Workspace `fcam` with `builtin_panels: ["browser"]` and the jobs panel docked on the right.
 - Ribbon tabs (at most 6): Job (setup, machine, tool, job, preview), Bohren (hole-pattern,
@@ -91,7 +95,7 @@ and with its own version bump.
   Ausgabe (job, preview, about).
 - `on_enter` shows the panel and refreshes it. `on_exit` does nothing (1 s budget, read only).
 
-### P5 — More panels (FCam 0.44.0)
+### P5 — More panels (FCam 0.45.0)
 
 - Werkzeuge: the tool library as a table, with `on_edit` → `forms.open("tool", …)`.
 - Maschinen: the machine list, with `on_edit` → `forms.open("machine", …)`.

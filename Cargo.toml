@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/fcam-geom", "crates/fcam-core", "crates/fcam-plugin", "crates/fcam-fenster"]
 
 [workspace.package]
-version = "0.42.0"
+version = "0.43.11"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -15,7 +15,7 @@ fcam-core = { path = "crates/fcam-core" }
 # The portable B-rep record from the solidcore kernel (Apache-2.0), pinned by revision.
 solidcore-record = { git = "https://github.com/tangency-labs/solidcore", rev = "74300b34039846b684de213e0295bd22c32db59f" }
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 thiserror = "2"
 
 [workspace.lints.rust]

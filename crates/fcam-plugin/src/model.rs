@@ -24,6 +24,7 @@ use super::{
     ContourInput, EntryError, Flat, Host, Job, Kind, Planned, TOLERANCE, contour_plan, heights, input, linuxcnc, one, plan_one, pocket_plan,
     post_planned, refuse, regions,
 };
+use crate::open_start::SideChoice;
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -44,6 +45,8 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "complete",
     "close_open",
     "open_side",
+    "start_x",
+    "start_y",
     "stepdown",
     "stepover",
     "side",
@@ -656,14 +659,25 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             }
         }
     };
-    if let Some(t) = tool
-        && (t - diameter).abs() > SIZE_TOL
-    {
-        return Err(refuse(
-            "tool_diameter",
-            format!("tool T{} is a Ø{} drill, the holes are Ø{}: pick a Ø{} drill", input.tool_number, mm(t), mm(diameter), mm(diameter)),
-        ));
-    }
+    // The drill: the holes' size, or a smaller one to pre-drill them (a warning: the holes are
+    // not finished then); a larger one would cut them oversize and is refused.
+    let drill_d = match tool {
+        Some(t) if t > diameter + SIZE_TOL => {
+            return Err(refuse(
+                "tool_diameter",
+                format!(
+                    "tool T{} is a Ø{} drill, larger than the Ø{} holes: it would cut them oversize; pick a Ø{} drill, or a smaller one to pre-drill",
+                    input.tool_number,
+                    mm(t),
+                    mm(diameter),
+                    mm(diameter)
+                ),
+            ));
+        }
+        Some(t) => t,
+        None => diameter,
+    };
+    let predrill = drill_d < diameter - SIZE_TOL;
     let chosen: Vec<&Bore> = candidates.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
     if chosen.is_empty() {
         let list: Vec<String> = sizes(&candidates).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
@@ -675,7 +689,8 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
     // The drill's point: a through hole is drilled until its full diameter is `breakthrough`
     // below the wall's bottom, so the point goes one point length further. A blind hole keeps the
     // point depth the user asked for, and the reply's `bottom` is the point depth either way.
-    let point = Tool::new(input.tool_number, ToolKind::Drill, diameter, 1.0).point_length();
+    // The point of the drill that cuts, so a smaller pre-drill goes only as far as its own point.
+    let point = Tool::new(input.tool_number, ToolKind::Drill, drill_d, 1.0).point_length();
     let work_bottom = |b: &Bore| b.bottom - zero[2] - if b.through { input.breakthrough + point } else { 0.0 };
     let deepest = chosen.iter().map(|b| (b.top - zero[2]) - work_bottom(b)).fold(0.0, f64::max);
     let flute_length = input.flute_length.unwrap_or((deepest + 5.0).ceil());
@@ -690,7 +705,7 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             ),
         ));
     }
-    let tool = Tool::new(input.tool_number, ToolKind::Drill, diameter, flute_length);
+    let tool = Tool::new(input.tool_number, ToolKind::Drill, drill_d, flute_length);
     let feed = input.feed.unwrap_or(150.0);
     let clearance = chosen.iter().map(|b| b.top).fold(part_top, f64::max) - zero[2] + CLEARANCE_GAP;
     let peck = input.peck.filter(|p| *p != 0.0);
@@ -713,11 +728,30 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
         let path = drill(points, &tool, &cut, input.dwell)?;
         verify(&path, &heights)?;
         // G-code comments take neither `Ø` nor brackets.
-        let name = if groups.len() == 1 { format!("Holes D{}", mm(diameter)) } else { format!("Holes D{} from Z{}", mm(diameter), mm(*top)) };
+        let what = if predrill { format!("Predrill D{} for holes D{}", mm(drill_d), mm(diameter)) } else { format!("Holes D{}", mm(diameter)) };
+        let name = if groups.len() == 1 { what } else { format!("{what} from Z{}", mm(*top)) };
         operations.push(Operation { name, tool: tool.clone(), spindle_rpm: rpm, coolant: input.coolant, path });
     }
-    let program = Program { name: format!("{} holes D{}", input.body, mm(diameter)), operations, work_offset: None };
+    let name = if predrill {
+        format!("{} predrill D{} for holes D{}", input.body, mm(drill_d), mm(diameter))
+    } else {
+        format!("{} holes D{}", input.body, mm(diameter))
+    };
+    let program = Program { name, operations, work_offset: None };
     let mut extra = serde_json::Map::new();
+    if predrill {
+        extra.insert("predrill".into(), json!(true));
+        extra.insert(
+            "warnings".into(),
+            json!([format!(
+                "Vorbohren: T{} Ø{} ist kleiner als die Bohrungen Ø{}; sie sind danach nicht fertig, es braucht noch einen Ø{}-Bohrer oder eine Fräsbearbeitung",
+                input.tool_number,
+                mm(drill_d),
+                mm(diameter),
+                mm(diameter)
+            )]),
+        );
+    }
     extra.insert(
         "holes".into(),
         chosen
@@ -769,9 +803,13 @@ pub(crate) struct SketchInput {
     /// can be cut as a closed contour or cleared as a pocket.
     #[serde(default)]
     close_open: bool,
-    /// The side of an open chain the tool runs on, seen in the direction its first curve is
-    /// drawn; by default left.
-    open_side: Option<OpenSide>,
+    /// The side of an open chain the tool runs on (see [`crate::open_start`]): seen from the
+    /// start point when one is given, else in the direction its first curve is drawn; by default,
+    /// and with `auto` (a sketch has no material to keep clear of), left.
+    open_side: Option<SideChoice>,
+    /// Where an open chain's cut begins (model mm; `start_at` picked on the model).
+    start_x: Option<f64>,
+    start_y: Option<f64>,
     stepdown: Option<f64>,
     /// The profiles as a contour or the area as a pocket; by default a contour.
     #[serde(default)]
@@ -1200,10 +1238,12 @@ fn sketch_input(
     input: &mut SketchInput,
 ) -> Result<(serde_json::Map<String, Value>, Option<Vec<OpenPath>>, (&'static str, Value)), EntryError> {
     let (shape, used, plane_z) = sketch_shape(host, input)?;
-    input.flat.resolve_bottom(plane_z, input.zero_z)?;
     let part_top = highest_point(host)? - input.zero_z;
-    let mut map = input.flat.common_at(plane_z, 600.0, 12000.0)?;
-    let top = map.get("top").and_then(Value::as_f64).unwrap_or(plane_z);
+    // "Tiefe bis" on the sketch plane itself: the plane is the floor, cut from the part's top.
+    let default_top = input.flat.top_over(plane_z, part_top, input.zero_z)?;
+    input.flat.resolve_bottom(default_top, input.zero_z)?;
+    let mut map = input.flat.common_at(default_top, 600.0, 12000.0)?;
+    let top = map.get("top").and_then(Value::as_f64).unwrap_or(default_top);
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
     let open = match shape {
         Shape::Closed(regions) => {
@@ -1337,8 +1377,16 @@ fn sketch_open_plan(
     opts.apply_common(&mut map);
     map.insert("name".into(), json!(format!("{} open contour", input.sketch)));
     let contour: ContourInput = self::input(Value::Object(map))?;
-    let side = input.open_side.unwrap_or(OpenSide::Left);
-    let mut planned = crate::contour_open_plan(contour, paths, side, &opts.leads()).map_err(|e| remap_fit(e, &opts))?;
+    let side = input.open_side.and_then(SideChoice::fixed).unwrap_or(OpenSide::Left);
+    // The sketch's chains are in work coordinates, so the start point is too.
+    let start = crate::open_start::start_point(input.start_x, input.start_y, [input.zero_x, input.zero_y])?;
+    let mut paths = paths.to_vec();
+    if let Some(at) = start {
+        for path in &mut paths {
+            crate::open_start::orient(path, at)?;
+        }
+    }
+    let mut planned = crate::contour_open_plan(contour, &paths, side, &opts.leads(), start.is_some()).map_err(|e| remap_fit(e, &opts))?;
     planned.extra.insert(used.0.into(), used.1);
     planned.extra.insert("open".into(), json!(paths.len()));
     Ok(planned)

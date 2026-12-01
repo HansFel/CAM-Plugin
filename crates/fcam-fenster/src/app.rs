@@ -1,10 +1,12 @@
-//! The window: connection line, the tree of jobs (setups, operations, tools), the tool library
-//! and the machines, a status line for the last action, and below the tree the toolpaths of the
-//! setup whose t!("Show toolpaths") was clicked.
+//! The window: connection line, the toolpaths of the setup whose "Show toolpaths" was clicked
+//! over the whole middle, the job list (the tree of jobs, setups, operations and tools, the tool
+//! library and the machines) docked beside it or as a window of its own over it (see
+//! [`crate::layout`]), the program beside the view, and a status line for the last action.
 
+use crate::layout::{ListLayout, Place};
 use crate::model::{
-    Action, Job, MachineRow, Operation, Overview, Setup, ToolOwner, ToolRow, free_job_name, new_job_form, new_operation_form,
-    new_operation_form_with, new_setup_form, new_tools, setup_tools, suits,
+    Action, InJob, Job, MachineRow, Operation, Overview, Setup, ToolOwner, ToolRow, current_job, free_job_name, from_library, in_job, new_job_form,
+    new_operation_form, new_operation_form_with, new_setup_form, new_tool_form, new_tools, setup_tools, suits,
 };
 use crate::program::{self, Click, Program};
 use crate::view::{self, ViewState};
@@ -15,6 +17,9 @@ use crate::palette;
 use crate::t;
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// The settings key that keeps whether the tool window is open.
+const TOOLS_KEY: &str = "tools_window";
 
 pub struct FcamWindow {
     requests: Sender<Request>,
@@ -30,6 +35,9 @@ pub struct FcamWindow {
     on_top: bool,
     /// The setup whose toolpaths are shown below the tree.
     paths_for: Option<PathsFor>,
+    /// The toolpaths follow the active setup of the current job (the default); choosing or
+    /// closing toolpaths by hand turns this off.
+    follow: bool,
     view: ViewState,
     /// The program shown below the tree, made with t!("Show program") or written.
     program: Option<Program>,
@@ -44,6 +52,13 @@ pub struct FcamWindow {
     renumber: Option<(String, String)>,
     /// The installed FCam plugin's version, once the app named it.
     plugin: Option<String>,
+    /// Where the job list sits beside the toolpath view, and whether it is shown.
+    list: ListLayout,
+    /// Whether the tool window is open (kept as [`TOOLS_KEY`]), what is searched there, and the
+    /// job chosen there to bring tools into (none: the one with the current setup).
+    tools_open: bool,
+    tool_query: String,
+    tool_target: Option<String>,
     /// The language chosen in the window: a code, or [`crate::i18n::AUTO`].
     language: String,
 }
@@ -72,6 +87,7 @@ impl FcamWindow {
             busy: false,
             confirm_remove: None,
             on_top: false,
+            follow: paths.is_none(),
             paths_for: paths,
             view: ViewState::default(),
             program: None,
@@ -80,6 +96,10 @@ impl FcamWindow {
             job_name: None,
             renumber: None,
             plugin: None,
+            list: ListLayout::saved(),
+            tools_open: crate::i18n::saved_setting(TOOLS_KEY).as_deref() == Some("yes"),
+            tool_query: String::new(),
+            tool_target: None,
             language,
         }
     }
@@ -96,10 +116,16 @@ impl FcamWindow {
                     self.connection = why;
                     self.overview = None;
                 }
-                Update::Data(o) => self.overview = Some(*o),
+                Update::Data(o) => {
+                    self.overview = Some(*o);
+                    self.follow_active();
+                }
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
-                Update::PathsOff => self.paths_for = None,
+                Update::PathsOff => {
+                    self.paths_for = None;
+                    self.follow = false;
+                }
                 Update::Simulation(enabled) => self.view.simulate = enabled,
                 Update::Program(p) => {
                     self.program = Some(*p);
@@ -113,6 +139,12 @@ impl FcamWindow {
     fn send(&mut self, action: Action) {
         self.confirm_remove = None;
         let _ = self.requests.send(Request::Act(action));
+    }
+
+    /// Actions one after the other, each only when the one before went through.
+    fn send_chain(&mut self, actions: Vec<Action>) {
+        self.confirm_remove = None;
+        let _ = self.requests.send(Request::Chain(actions));
     }
 
     /// The window's language: "Automatic" (with the language it means now) or one of the
@@ -146,6 +178,17 @@ impl FcamWindow {
                 self.message = Some((false, t!("language not saved: {e}", e = e)));
             }
             self.language = choice;
+        }
+    }
+
+    /// With `follow` on, shows the toolpaths of the active setup (none when it has nothing to cut).
+    fn follow_active(&mut self) {
+        if !self.follow {
+            return;
+        }
+        let active = self.overview.as_ref().and_then(crate::model::active_setup).map(|(job, setup)| PathsFor { job, setup });
+        if active != self.paths_for {
+            self.show_paths(active);
         }
     }
 
@@ -195,6 +238,13 @@ impl eframe::App for FcamWindow {
                     let _ = self.requests.send(Request::Refresh);
                 }
                 ui.separator();
+                if self.list.controls(ui) {
+                    self.keep_layout();
+                }
+                if ui.selectable_label(self.tools_open, t!("Tools")).on_hover_text(t!("the tool library in a window of its own")).clicked() {
+                    self.toggle_tools();
+                }
+                ui.separator();
                 self.language_choice(ui);
                 if ui.checkbox(&mut self.on_top, t!("Always on top")).changed() {
                     let level = if self.on_top { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -235,7 +285,10 @@ impl eframe::App for FcamWindow {
                     program::targets(&o.machines.machines, machine.as_deref())
                 })
                 .unwrap_or_default();
-            egui::Panel::bottom("programm").resizable(true).default_size(420.0).min_size(160.0).show(ui, |ui| {
+            // Beside the view, on the side the list does not take when it is docked right.
+            let side =
+                if self.list.shown && self.list.place == Place::Right { egui::Panel::left("programm") } else { egui::Panel::right("programm") };
+            side.resizable(true).default_size(440.0).min_size(240.0).show(ui, |ui| {
                 click = program::show(ui, &shown, self.busy, &mut self.program_query, &targets);
             });
             let (job, setup) = (shown.job.clone(), shown.setup.clone());
@@ -262,36 +315,169 @@ impl eframe::App for FcamWindow {
                 None => {}
             }
         }
-        if self.paths_for.is_some() {
-            let paths = self.overview.as_ref().and_then(|o| o.paths.clone());
-            let mut close = false;
-            egui::Panel::bottom("bahnen").resizable(true).default_size(520.0).min_size(200.0).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.small_button(t!("Close toolpaths")).clicked() {
-                        close = true;
+        // The job list beside the view, docked or as a window of its own over it.
+        if self.list.shown {
+            match self.list.place {
+                Place::Left | Place::Right => {
+                    let panel = if self.list.place == Place::Left { egui::Panel::left("liste") } else { egui::Panel::right("liste") };
+                    panel.resizable(true).default_size(420.0).min_size(260.0).show(ui, |ui| self.list_contents(ui));
+                }
+                Place::Floating => {
+                    let mut open = true;
+                    let screen = ui.ctx().content_rect();
+                    egui::Window::new(t!("Jobs"))
+                        .id(egui::Id::unique("liste_fenster"))
+                        .open(&mut open)
+                        .collapsible(true)
+                        .resizable(true)
+                        .default_pos(screen.left_top() + egui::vec2(16.0, 110.0))
+                        .default_size([420.0, (screen.height() - 200.0).max(240.0)])
+                        .show(ui.ctx(), |ui| self.list_contents(ui));
+                    if !open {
+                        self.list.shown = false;
+                        self.keep_layout();
                     }
-                });
+                }
+            }
+        }
+        // The middle: the toolpaths of the chosen setup, over the whole free area.
+        let mut close = false;
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            let mut follow = self.follow;
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut follow, t!("Follow the active setup"))
+                    .on_hover_text(t!("show the toolpaths of the setup being worked on; choosing toolpaths in the list turns this off"));
+                if self.paths_for.is_some() && ui.small_button(t!("Close toolpaths")).clicked() {
+                    close = true;
+                }
+            });
+            if follow != self.follow {
+                self.follow = follow;
+                self.follow_active();
+            }
+            if self.paths_for.is_some() {
+                let paths = self.overview.as_ref().and_then(|o| o.paths.clone());
                 if let Some(enabled) = view::show(ui, &mut self.view, paths.as_ref()) {
                     let _ = self.requests.send(Request::Simulate(enabled));
                 }
-            });
-            if close {
-                self.show_paths(None);
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.weak(t!("No toolpaths shown. The active setup has nothing to cut yet, or click “Show toolpaths” on a setup in the job list."));
+                });
             }
-        }
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                let Some(overview) = self.overview.clone() else {
-                    ui.weak(if self.connected { t!("loading …") } else { t!("Start SolidCraft with FCam 0.26 or newer.") });
-                    return;
-                };
-                ui.add_enabled_ui(!self.busy, |ui| self.tree(ui, &overview));
-            });
         });
+        if close {
+            self.follow = false;
+            self.show_paths(None);
+        }
+        let ctx = ui.ctx().clone();
+        self.tool_window(&ctx);
     }
 }
 
 impl FcamWindow {
+    /// The job list: the tree of jobs, setups, operations and tools, scrolling.
+    fn list_contents(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let Some(overview) = self.overview.clone() else {
+                ui.weak(if self.connected { t!("loading …") } else { t!("Start SolidCraft with FCam 0.26 or newer.") });
+                return;
+            };
+            ui.add_enabled_ui(!self.busy, |ui| self.tree(ui, &overview));
+        });
+    }
+
+    /// Opens or closes the tool window, kept for the next start.
+    fn toggle_tools(&mut self) {
+        self.tools_open = !self.tools_open;
+        if let Err(e) = crate::i18n::save_setting(TOOLS_KEY, if self.tools_open { "yes" } else { "no" }) {
+            self.message = Some((false, t!("layout not saved: {e}", e = e)));
+        }
+    }
+
+    /// The tool library in a window of its own: movable, resizable, folded up with its title bar.
+    /// Above the list the job a tool goes into (by default the one with the current setup); each
+    /// tool says whether that job has it and brings it there with one click.
+    fn tool_window(&mut self, ctx: &egui::Context) {
+        if !self.tools_open {
+            return;
+        }
+        let mut open = true;
+        let screen = ctx.content_rect();
+        egui::Window::new(t!("Tool library"))
+            .id(egui::Id::unique("werkzeug_fenster"))
+            .open(&mut open)
+            .collapsible(true)
+            .resizable(true)
+            .default_pos(egui::pos2((screen.right() - 580.0).max(screen.left()), screen.top() + 110.0))
+            .default_size([560.0, (screen.height() - 220.0).max(240.0)])
+            .show(ctx, |ui| {
+                let Some(overview) = self.overview.clone() else {
+                    ui.weak(if self.connected { t!("loading …") } else { t!("Start SolidCraft with FCam 0.26 or newer.") });
+                    return;
+                };
+                ui.add_enabled_ui(!self.busy, |ui| self.tool_window_contents(ui, &overview));
+            });
+        if !open {
+            self.toggle_tools();
+        }
+    }
+
+    fn tool_window_contents(&mut self, ui: &mut egui::Ui, overview: &Overview) {
+        if let Some(e) = &overview.library.error {
+            ui.colored_label(palette::REMOVE, t!("not readable: {e}", e = e));
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(palette::primary(ui, t!("+ New tool")))
+                .on_hover_text(t!("opens the tool form in SolidCraft for a new tool of the library, with the lowest free number"))
+                .clicked()
+            {
+                self.send(Action::Edit { entry: "tool".into(), form: new_tool_form(&overview.library.tools, json!({"ziel": "library"})) });
+            }
+            ui.add(egui::TextEdit::singleline(&mut self.tool_query).hint_text(t!("search")).desired_width(160.0));
+        });
+        // The job tools go into: the one chosen here while it exists, else the current one.
+        let jobs: Vec<&Job> = overview.jobs.iter().filter(|j| j.error.is_none()).collect();
+        let target = self.tool_target.as_ref().and_then(|name| jobs.iter().copied().find(|j| &j.name == name)).or_else(|| current_job(overview));
+        ui.horizontal_wrapped(|ui| {
+            ui.label(t!("Into job:"));
+            let shown = target.map_or_else(|| t!("none").to_owned(), |j| j.name.clone());
+            egui::ComboBox::from_id_salt("werkzeug_ziel").selected_text(shown).show_ui(ui, |ui| {
+                for j in &jobs {
+                    if ui.selectable_label(target.is_some_and(|t| t.name == j.name), &j.name).clicked() {
+                        self.tool_target = Some(j.name.clone());
+                    }
+                }
+                if jobs.is_empty() {
+                    ui.weak(t!("no job yet"));
+                }
+            });
+        });
+        ui.separator();
+        let query = self.tool_query.trim().to_lowercase();
+        let targets = ToolOwner::all(overview);
+        let into = target.map(|j| (j, overview.machines.machines.as_slice()));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let mut shown = 0;
+            for t in overview.library.tools.iter().filter(|t| query.is_empty() || t.line.to_lowercase().contains(&query)) {
+                self.tool(ui, &ToolOwner::Library, t, &targets, palette::LIBRARY, into);
+                shown += 1;
+            }
+            if shown == 0 {
+                ui.weak(if overview.library.tools.is_empty() { t!("the library has no tools yet") } else { t!("no tool matches") });
+            }
+        });
+    }
+
+    /// Keeps the list's layout for the next start; a failure is shown in the status line.
+    fn keep_layout(&mut self) {
+        if let Err(e) = self.list.save() {
+            self.message = Some((false, t!("layout not saved: {e}", e = e)));
+        }
+    }
+
     fn tree(&mut self, ui: &mut egui::Ui, overview: &Overview) {
         if overview.jobs.is_empty() {
             ui.weak(t!("This design has no FCam job yet. Start with one click; the work zero and the stock follow in the SolidCraft form."));
@@ -303,23 +489,25 @@ impl FcamWindow {
             self.job(ui, overview, job);
         }
         ui.add_space(6.0);
-        let targets = ToolOwner::all(overview);
+        // The library has its own window; here only a way there.
         palette::section(ui, palette::LIBRARY, false, |ui| {
-            let title = palette::heading(t!("Tool library ({n})", n = overview.library.tools.len()));
-            egui::CollapsingHeader::new(title).id_salt("bibliothek").show(ui, |ui| {
-                if let Some(e) = &overview.library.error {
-                    ui.colored_label(palette::REMOVE, t!("not readable: {e}", e = e));
-                    return;
-                }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(palette::heading(t!("Tool library ({n})", n = overview.library.tools.len())));
+                let label = if self.tools_open { t!("Close tool window") } else { t!("Open tool window") };
                 if ui
-                    .add(palette::small_button(ui, t!("New tool"), palette::LIBRARY))
-                    .on_hover_text(t!("opens the tool form in SolidCraft, for the library"))
+                    .add(palette::small_button(ui, label, palette::LIBRARY))
+                    .on_hover_text(t!("the tool library in a window of its own, with a button that brings a tool into a job"))
                     .clicked()
                 {
-                    self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "library"}) });
+                    self.toggle_tools();
                 }
-                for t in &overview.library.tools {
-                    self.tool(ui, &ToolOwner::Library, t, &targets, palette::LIBRARY);
+                if overview.library.error.is_none()
+                    && ui
+                        .add(palette::small_button(ui, t!("+ New tool"), palette::LIBRARY))
+                        .on_hover_text(t!("opens the tool form in SolidCraft for a new tool of the library, with the lowest free number"))
+                        .clicked()
+                {
+                    self.send(Action::Edit { entry: "tool".into(), form: new_tool_form(&overview.library.tools, json!({"ziel": "library"})) });
                 }
             });
         });
@@ -342,11 +530,57 @@ impl FcamWindow {
     }
 
     /// One tool kept at `owner` (a job, a machine's tool set or the library), its number as a badge
-    /// in `accent`, with t!("Copy to …") to each of `targets` but `owner`.
-    fn tool(&mut self, ui: &mut egui::Ui, owner: &ToolOwner, t: &ToolRow, targets: &[ToolOwner], accent: egui::Color32) {
+    /// in `accent`, with t!("Copy to …") to each of `targets` but `owner`. With `into` (a library
+    /// tool in the tool window): how it stands in that job, and a button that brings it there.
+    fn tool(
+        &mut self,
+        ui: &mut egui::Ui,
+        owner: &ToolOwner,
+        t: &ToolRow,
+        targets: &[ToolOwner],
+        accent: egui::Color32,
+        into: Option<(&Job, &[MachineRow])>,
+    ) {
         ui.horizontal_wrapped(|ui| {
             palette::badge(ui, format!("T{}", t.number), accent);
             ui.label(t.line.strip_prefix(&format!("T{} ", t.number)).unwrap_or(&t.line));
+            if let Some((job, machines)) = into {
+                let bring = bring_tool(job, t.number);
+                match in_job(t, job, machines) {
+                    InJob::Missing => {
+                        if ui
+                            .add(palette::small_button(ui, t!("+ into the job"), palette::TOOLS))
+                            .on_hover_text(t!("copies T{n} into job “{job}”; its operations can cut with it then", n = t.number, job = job.name))
+                            .clicked()
+                        {
+                            self.send(bring);
+                        }
+                    }
+                    InJob::Same => {
+                        palette::dot(ui, crate::style::OK);
+                        ui.weak(t!("in the job"));
+                    }
+                    InJob::InMachine(machine) => {
+                        palette::dot(ui, crate::style::OK);
+                        ui.weak(t!("in machine “{machine}”", machine = machine))
+                            .on_hover_text(t!("the job runs on this machine; its setups take the tool from the machine's tool set"));
+                    }
+                    InJob::Taken(line) => {
+                        ui.colored_label(crate::style::WARN, t!("in the job: {line}", line = line));
+                        if ui
+                            .add(palette::small_button(ui, t!("Replace"), palette::REMOVE))
+                            .on_hover_text(t!(
+                                "puts this tool in place of T{n} in job “{job}”; operations with T{n} then cut with it",
+                                n = t.number,
+                                job = job.name
+                            ))
+                            .clicked()
+                        {
+                            self.send(bring);
+                        }
+                    }
+                }
+            }
             match &t.form {
                 Some(form) => {
                     if ui
@@ -520,7 +754,7 @@ impl FcamWindow {
                     .on_hover_text(t!("opens the tool form in SolidCraft, for this machine's tool set"))
                     .clicked()
                 {
-                    self.send(Action::Edit { entry: "tool".into(), form: json!({"ziel": "machine", "machine": m.name}) });
+                    self.send(Action::Edit { entry: "tool".into(), form: new_tool_form(&m.tools, json!({"ziel": "machine", "machine": m.name})) });
                 }
                 if !m.tools.is_empty() {
                     self.copy_menu(ui, t!("Copy the whole set to …"), &owner, None, &targets);
@@ -530,7 +764,7 @@ impl FcamWindow {
                 ui.weak(t!("empty: setups on this machine cut with their job's tools"));
             }
             for t in &m.tools {
-                self.tool(ui, &owner, t, &targets, palette::MACHINES);
+                self.tool(ui, &owner, t, &targets, palette::MACHINES, None);
             }
         });
     }
@@ -577,7 +811,10 @@ impl FcamWindow {
                             .on_hover_text(t!("opens the tool form in SolidCraft, for this job"))
                             .clicked()
                         {
-                            self.send(Action::Edit { entry: "tool".into(), form: json!({"job": job.name, "ziel": "job"}) });
+                            self.send(Action::Edit {
+                                entry: "tool".into(),
+                                form: new_tool_form(&job.tools, json!({"job": job.name, "ziel": "job"})),
+                            });
                         }
                         let owner = ToolOwner::Job(job.name.clone());
                         let targets = ToolOwner::all(overview);
@@ -586,7 +823,7 @@ impl FcamWindow {
                         }
                         ui.weak(t!("A setup on a machine takes that machine's tool set first, and these for the other numbers."));
                         for t in &job.tools {
-                            self.tool(ui, &owner, t, &targets, palette::TOOLS);
+                            self.tool(ui, &owner, t, &targets, palette::TOOLS, None);
                         }
                     });
                 });
@@ -803,6 +1040,7 @@ impl FcamWindow {
                         let this = PathsFor { job: job.name.clone(), setup: setup.name.clone() };
                         if self.paths_for.as_ref() == Some(&this) {
                             if ui.add(palette::button(ui, t!("Hide toolpaths"), palette::PROGRAM)).clicked() {
+                                self.follow = false;
                                 self.show_paths(None);
                             }
                         } else if ui
@@ -810,6 +1048,7 @@ impl FcamWindow {
                             .on_hover_text(t!("this setup's planned toolpaths below in the window"))
                             .clicked()
                         {
+                            self.follow = false;
                             self.show_paths(Some(this));
                         }
                     });
@@ -818,7 +1057,7 @@ impl FcamWindow {
                     }
                     let count = setup.operations.len();
                     for op in &setup.operations {
-                        self.operation(ui, job, setup, op, count);
+                        self.operation(ui, &overview.library.tools, job, setup, op, count);
                     }
                 },
             );
@@ -894,7 +1133,28 @@ impl FcamWindow {
                             ui.close();
                         }
                     }
-                    if !any {
+                    // Fitting library tools with a number free in the setup: taken into the job,
+                    // then the form opens with it.
+                    let extra: Vec<(&ToolRow, &crate::model::NewTool)> = from_library(&overview.library.tools, setup_tools(job, setup))
+                        .into_iter()
+                        .filter_map(|t| kinds.iter().find(|k| k.kind == t.kind).map(|k| (t, k)))
+                        .collect();
+                    if !extra.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(t!("from the tool library, into the job:")).small().weak());
+                        for (t, fit) in &extra {
+                            if ui
+                                .button(RichText::new(t.line.as_str()).color(palette::LIBRARY))
+                                .on_hover_text(t!("copies T{n} into job “{job}”, then opens the form with it", n = t.number, job = job.name))
+                                .clicked()
+                            {
+                                let form = new_operation_form_with(job, t.number, &fit.set);
+                                self.send_chain(vec![bring_tool(job, t.number), Action::Edit { entry: (*entry).into(), form }]);
+                                ui.close();
+                            }
+                        }
+                    }
+                    if !any && extra.is_empty() {
                         ui.colored_label(
                             palette::REMOVE,
                             t!("no fitting tool in the machine or the job; add one to the tool set or under “Tools of the job”"),
@@ -912,13 +1172,16 @@ impl FcamWindow {
         .on_hover_text(t!("choose the operation and a fitting tool; the form opens in SolidCraft, and the operation goes into the current setup"));
     }
 
-    /// The operation's tool as a list of the job's tools: those of a kind it cuts with can be
-    /// chosen, the others are greyed. FCam checks that the operation plans with the chosen one.
-    fn tool_choice(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation) {
+    /// The operation's tool as a list of the setup's tools, and below them the library's tools
+    /// with a number free there (taken in first, then chosen): those of a kind it cuts with can
+    /// be chosen, the others are greyed. FCam checks that the operation plans with the chosen one.
+    fn tool_choice(&mut self, ui: &mut egui::Ui, library: &[ToolRow], job: &Job, setup: &Setup, op: &Operation) {
         let tools = setup_tools(job, setup);
         let current = tools.iter().find(|t| u64::from(t.number) == op.tool);
         let shown = current.map_or_else(|| t!("T{number} – not in the job", number = op.tool), |t| t.line.clone());
         let mut chosen = None;
+        let mut brought = None;
+        let extra = from_library(library, tools);
         egui::ComboBox::from_id_salt(("werkzeug", &job.name, &setup.name, op.number))
             .selected_text(shown)
             .truncate()
@@ -940,15 +1203,37 @@ impl FcamWindow {
                 if tools.is_empty() {
                     ui.weak(t!("neither the machine nor the job has tools"));
                 }
+                if !extra.is_empty() {
+                    ui.separator();
+                    ui.label(RichText::new(t!("from the tool library, into the job:")).small().weak());
+                    for t in &extra {
+                        let fits = suits(&op.kinds, &t.kind);
+                        let row = ui.add_enabled(fits, egui::Button::new(RichText::new(t.line.as_str()).color(palette::LIBRARY)));
+                        let row = row
+                            .on_hover_text(t!("copies T{n} into job “{job}” and gives it to this operation", n = t.number, job = job.name))
+                            .on_disabled_hover_text(t!(
+                                "does not fit: “{operation}” needs {kinds}",
+                                operation = op.name,
+                                kinds = op.kinds.join(t!(" or "))
+                            ));
+                        if row.clicked() {
+                            brought = Some(t.number);
+                        }
+                    }
+                }
             })
             .response
             .on_hover_text(t!("the operation's tool; greyed out: does not fit this operation"));
+        let set = |tool| Action::SetTool { job: job.name.clone(), setup: setup.name.clone(), number: op.number, tool };
         if let Some(tool) = chosen {
-            self.send(Action::SetTool { job: job.name.clone(), setup: setup.name.clone(), number: op.number, tool });
+            self.send(set(tool));
+        }
+        if let Some(tool) = brought {
+            self.send_chain(vec![bring_tool(job, tool), set(tool)]);
         }
     }
 
-    fn operation(&mut self, ui: &mut egui::Ui, job: &Job, setup: &Setup, op: &Operation, count: usize) {
+    fn operation(&mut self, ui: &mut egui::Ui, library: &[ToolRow], job: &Job, setup: &Setup, op: &Operation, count: usize) {
         let (j, s, n) = (job.name.clone(), setup.name.clone(), op.number);
         let (colour, kind) = palette::operation(&op.entry);
         ui.horizontal_wrapped(|ui| {
@@ -963,7 +1248,7 @@ impl FcamWindow {
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             palette::badge(ui, t!("Tool"), palette::TOOLS);
-            self.tool_choice(ui, job, setup, op);
+            self.tool_choice(ui, library, job, setup, op);
         });
         if !op.detail.is_empty() {
             ui.weak(format!("    {}", op.detail));
@@ -1051,4 +1336,9 @@ fn copy_machine_menu(ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: O
             });
         }
     });
+}
+
+/// Copies library tool `number` into `job` (the `copy` action with one tool).
+fn bring_tool(job: &Job, number: u32) -> Action {
+    Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job(job.name.clone()), only: Some(number) }
 }

@@ -9,8 +9,9 @@
 
 use serde_json::{Map, Value, json};
 
-use super::{Cell, JOBS_PANEL};
-use crate::job::{self, JobFile, OperationRecord, Owner};
+use super::view::{self, JobView, OpView};
+use super::{Cell, JOBS_PANEL, cache};
+use crate::job::{self, Owner};
 use crate::{EntryError, Host, refuse};
 
 /// The table's data path in the panel's layout (`bind`).
@@ -79,27 +80,14 @@ impl RowRef {
     }
 }
 
-/// An operation's stamp: FNV-1a of its name, entry, fields and picks, so it stays while the
-/// operation moves or is skipped and changes when it is edited.
-pub(crate) fn stamp(op: &OperationRecord) -> String {
-    let text = json!([op.name, op.entry, op.params, op.picked]).to_string();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in text.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    format!("{hash:016x}")
-}
-
 /// The ids of a setup's operations, in their order.
-fn op_ids(job: &str, setup: &str, ops: &[OperationRecord]) -> Vec<RowRef> {
-    let mut seen: Vec<String> = Vec::new();
+fn op_ids(job: &str, setup: &str, ops: &[OpView]) -> Vec<RowRef> {
+    let mut seen: Vec<&str> = Vec::new();
     ops.iter()
         .map(|op| {
-            let s = stamp(op);
-            let nth = seen.iter().filter(|x| **x == s).count();
-            seen.push(s.clone());
-            RowRef::Op { job: job.to_owned(), setup: setup.to_owned(), stamp: s, nth }
+            let nth = seen.iter().filter(|s| **s == op.stamp).count();
+            seen.push(&op.stamp);
+            RowRef::Op { job: job.to_owned(), setup: setup.to_owned(), stamp: op.stamp.clone(), nth }
         })
         .collect()
 }
@@ -116,10 +104,9 @@ struct Row {
 }
 
 /// What kind of operation an entry makes, for the "Art" column.
-fn op_kind(op: &OperationRecord) -> String {
-    let pocket = op.params.get("kind").and_then(Value::as_str) == Some("pocket") || op.params.contains_key("islands");
+fn op_kind(op: &OpView) -> String {
     match op.entry.as_str() {
-        "rect" | "sketch" if pocket => "Tasche",
+        "rect" | "sketch" if op.pocket => "Tasche",
         "rect" | "sketch" => "Kontur",
         "hole-pattern" | "model-holes" => "Bohren",
         "model-bore" => "Bohrung fräsen",
@@ -131,7 +118,7 @@ fn op_kind(op: &OperationRecord) -> String {
     .to_owned()
 }
 
-fn rows_of(job: &JobFile) -> Vec<Row> {
+fn rows_of(job: &JobView) -> Vec<Row> {
     let mut rows = vec![Row {
         id: RowRef::Job { job: job.name.clone() },
         indent: 0,
@@ -153,14 +140,14 @@ fn rows_of(job: &JobFile) -> Vec<Row> {
             info: format!("{}{offset}{machine}", job::post_label(&setup.post)),
             state: if setup.name == job.current { "aktuell".into() } else { String::new() },
         });
-        for (n, (op, id)) in setup.operations.iter().zip(op_ids(&job.name, &setup.name, &setup.operations)).enumerate() {
-            let detail = job::op_detail(op);
+        for (n, (op, id)) in setup.ops.iter().zip(op_ids(&job.name, &setup.name, &setup.ops)).enumerate() {
+            let detail = op.summary.detail();
             rows.push(Row {
                 id,
                 indent: 2,
                 name: format!("{} {}", n + 1, op.name),
                 kind: op_kind(op),
-                tool: format!("T{}", job::op_tool(op)),
+                tool: format!("T{}", op.tool),
                 info: detail.trim_start_matches(" · ").to_owned(),
                 state: if op.skip { "übersprungen".into() } else { String::new() },
             });
@@ -180,16 +167,24 @@ fn rows_of(job: &JobFile) -> Vec<Row> {
     rows
 }
 
-/// FCam's jobs in the design, by name; a job FCam cannot read stands as its name and the reason.
-fn jobs(document: &Value) -> Vec<(String, Result<JobFile, EntryError>)> {
-    let Some(names) = document.get(job::JOBS).and_then(Value::as_object) else { return Vec::new() };
-    names.keys().filter_map(|name| Some((name.clone(), job::from_document(document, name)?))).collect()
+/// FCam's design document as its saved JSON (empty without one).
+fn document(host: &mut dyn Host) -> Result<Vec<u8>, EntryError> {
+    match job::document_bytes(host)? {
+        job::Document::Saved(bytes) => Ok(bytes),
+        job::Document::Reply(Value::Null) => Ok(Vec::new()),
+        job::Document::Reply(value) => serde_json::to_vec(&value).map_err(|e| refuse("job", e.to_string())),
+    }
 }
 
-/// The table's cells for `document`: `/jobs/<i>/<column>` and `/jobs/<i>/indent`.
-pub(crate) fn cells(document: &Value) -> Vec<(String, Cell)> {
+/// The table's cells for the design document `bytes`: `/jobs/<i>/<column>` and `/jobs/<i>/indent`.
+pub(crate) fn cells(bytes: &[u8]) -> Result<Vec<(String, Cell)>, EntryError> {
+    Ok(cells_of(rows(bytes)?))
+}
+
+/// The table's rows for the design document `bytes`.
+fn rows(bytes: &[u8]) -> Result<Vec<Row>, EntryError> {
     let mut rows = Vec::new();
-    for (name, parsed) in jobs(document) {
+    for (name, parsed) in view::jobs(bytes)? {
         match parsed {
             Ok(job) => rows.extend(rows_of(&job)),
             Err(e) => rows.push(Row {
@@ -203,32 +198,135 @@ pub(crate) fn cells(document: &Value) -> Vec<(String, Cell)> {
             }),
         }
     }
-    let mut cells = Vec::with_capacity(rows.len() * 7);
+    Ok(rows)
+}
+
+/// The cells of `rows`. The panel is cleared before they are set, so an empty text and an indent
+/// of 0 are left out: fewer cells for the listener to hand over.
+fn cells_of(rows: Vec<Row>) -> Vec<(String, Cell)> {
+    let mut cells = Vec::with_capacity(rows.len() * 5);
     for (i, row) in rows.into_iter().enumerate() {
         let at = |key: &str| format!("{ROWS}/{i}/{key}");
         cells.push((at("id"), Cell::Text(row.id.id())));
-        cells.push((at("indent"), Cell::Integer(row.indent)));
-        cells.push((at("name"), Cell::Text(row.name)));
-        cells.push((at("kind"), Cell::Text(row.kind)));
-        cells.push((at("tool"), Cell::Text(row.tool)));
-        cells.push((at("info"), Cell::Text(row.info)));
-        cells.push((at("state"), Cell::Text(row.state)));
+        if row.indent != 0 {
+            cells.push((at("indent"), Cell::Integer(row.indent)));
+        }
+        for (key, text) in [("name", row.name), ("kind", row.kind), ("tool", row.tool), ("info", row.info), ("state", row.state)] {
+            if !text.is_empty() {
+                cells.push((at(key), Cell::Text(text)));
+            }
+        }
     }
     cells
+}
+
+/// How many rows `cells` hold.
+fn row_count(cells: &[(String, Cell)]) -> usize {
+    cells.iter().filter(|(path, _)| path.ends_with("/id")).count()
 }
 
 /// Sets the panel to the design's jobs: cleared first, so rows of a removed operation go. Returns
 /// each row's id and name, so a script or an agent can act on a row as the panel does.
 fn show(host: &mut dyn Host) -> Result<Vec<Value>, EntryError> {
-    let document = job::read_document(host)?;
-    let cells = cells(&document);
+    let bytes = document(host)?;
+    let rows = rows(&bytes)?;
+    let listed = rows.iter().map(|r| json!({"id": r.id.id(), "name": r.name})).collect();
     host.clear_panel(JOBS_PANEL)?;
-    host.set_panel_data(JOBS_PANEL, &cells)?;
-    let text = |cell: &Cell| match cell {
-        Cell::Text(t) => t.clone(),
-        _ => String::new(),
-    };
-    Ok(cells.chunks(7).map(|row| json!({"id": text(&row[0].1), "name": text(&row[2].1)})).collect())
+    host.set_panel_cells(JOBS_PANEL, cells_of(rows))?;
+    Ok(listed)
+}
+
+/// After an entry changed FCam's document: shows the jobs and keeps the rows as FCam's cache
+/// file for the listener ([`cache`]), made from the document as it is now.
+pub(crate) fn after_change(host: &mut dyn Host) -> Result<(), EntryError> {
+    let bytes = document(host)?;
+    let cells = cells(&bytes)?;
+    host.put_blob(cache::FILE, &cache::encode(bytes.len() as u64, &cells))?;
+    host.clear_panel(JOBS_PANEL)?;
+    host.set_panel_data(JOBS_PANEL, &cells)
+}
+
+/// Whether FCam's document is `len` bytes long, from one byte of it: the byte before `len` is
+/// there and none after it. `None`: the host cannot tell.
+fn document_is(host: &mut dyn Host, len: u64) -> Result<Option<bool>, EntryError> {
+    let (offset, want) = if len == 0 { (0, 0) } else { (len - 1, 1) };
+    Ok(host.document_part(offset, 2)?.map(|part| part.len() == want))
+}
+
+/// The most cells the listener hands over: about 50 rows. Each takes about 1,500 fuel to read
+/// and hand on, and the listener has 1,000,000 for everything (measured with SolidCraft 0.53:
+/// 64 rows fit, 84 did not).
+pub(crate) const LISTENER_CELLS: usize = 300;
+
+/// What the listener finds in FCam's cache file.
+enum Cached {
+    /// The cells, made from the document as it is now.
+    Fits(Vec<(String, Cell)>),
+    /// More cells than the listener can hand over.
+    TooMany,
+    /// No file, one made from another document, or a host without files.
+    Missing,
+}
+
+fn cached(host: &mut dyn Host) -> Cached {
+    // The header first: a file with too many cells is not read on.
+    let Some(Some(head)) = host.get_blob(cache::FILE, 0, cache::HEADER as u32).ok() else { return Cached::Missing };
+    let Some((len, count)) = cache::header(&head) else { return Cached::Missing };
+    if document_is(host, len).ok().flatten() != Some(true) {
+        return Cached::Missing;
+    }
+    if count > LISTENER_CELLS {
+        return Cached::TooMany;
+    }
+    let mut bytes = head;
+    loop {
+        let Some(Some(part)) = host.get_blob(cache::FILE, bytes.len() as u64, job::DOCUMENT_PART).ok() else { return Cached::Missing };
+        if part.is_empty() {
+            break;
+        }
+        bytes.extend_from_slice(&part);
+        if bytes.len() > 64 * 1024 * 1024 {
+            return Cached::Missing;
+        }
+    }
+    match cache::decode(&bytes) {
+        Some((_, cells)) => Cached::Fits(cells),
+        None => Cached::Missing,
+    }
+}
+
+/// The panel's one row when the listener cannot show the jobs: what to press. Its id is no row
+/// FCam knows, so the buttons refuse it.
+fn hint(host: &mut dyn Host, text: &str) -> Result<Value, EntryError> {
+    host.clear_panel(JOBS_PANEL)?;
+    let cells = vec![(format!("{ROWS}/0/id"), Cell::Text("hint".into())), (format!("{ROWS}/0/name"), Cell::Text(text.into()))];
+    host.set_panel_cells(JOBS_PANEL, cells)?;
+    Ok(json!({"rows": 0, "hint": text}))
+}
+
+/// The design-changed listener: the rows FCam keeps, when they fit the document and are not too
+/// many. It never builds them itself: that takes more than its fuel for all but the smallest
+/// jobs. Without them the panel says to press "Aktualisieren"; without an open design, or with
+/// no FCam data in it, the panel is emptied.
+fn on_design_changed(host: &mut dyn Host, design: &Value) -> Result<Value, EntryError> {
+    if design.is_null() {
+        host.clear_panel(JOBS_PANEL)?;
+        return Ok(json!({"rows": 0}));
+    }
+    match cached(host) {
+        Cached::Fits(cells) => {
+            let rows = row_count(&cells);
+            host.clear_panel(JOBS_PANEL)?;
+            host.set_panel_cells(JOBS_PANEL, cells)?;
+            Ok(json!({"rows": rows, "cached": true}))
+        }
+        Cached::TooMany => hint(host, "Viele Zeilen: „Aktualisieren“ zeigt sie"),
+        Cached::Missing if document_is(host, 0).ok().flatten() == Some(true) => {
+            host.clear_panel(JOBS_PANEL)?;
+            Ok(json!({"rows": 0}))
+        }
+        Cached::Missing => hint(host, "„Aktualisieren“ zeigt die Jobs dieser Konstruktion"),
+    }
 }
 
 /// The row an event names: the edited row, or for a button the row picked last.
@@ -242,16 +340,25 @@ fn stale() -> EntryError {
     refuse("row", "das FCam-Panel zeigt einen älteren Stand; „Aktualisieren“ drücken und die Zeile neu wählen")
 }
 
-/// The setup name and the operation's number (from 1) an operation row stands for now.
-fn find_op(host: &mut dyn Host, row: &RowRef) -> Result<(String, String, usize), EntryError> {
+/// The operation an operation row stands for now: its job, setup, number (from 1), whether it
+/// is skipped, and how many operations its setup has.
+struct Found {
+    job: String,
+    setup: String,
+    number: usize,
+    skip: bool,
+    count: usize,
+}
+
+fn find_op(host: &mut dyn Host, row: &RowRef) -> Result<Found, EntryError> {
     let RowRef::Op { job: job_name, setup, .. } = row else {
         return Err(refuse("row", "das geht nur mit einer Bearbeitung; eine Bearbeitung im FCam-Panel wählen"));
     };
-    let document = job::read_document(host)?;
-    let job = job::from_document(&document, job_name).ok_or_else(stale)??;
-    let ops = &job.setups.iter().find(|s| s.name == *setup).ok_or_else(stale)?.operations;
+    let bytes = document(host)?;
+    let job = view::job(&bytes, job_name)?.ok_or_else(stale)?;
+    let ops = &job.setups.iter().find(|s| s.name == *setup).ok_or_else(stale)?.ops;
     let i = op_ids(job_name, setup, ops).iter().position(|id| id == row).ok_or_else(stale)?;
-    Ok((job_name.clone(), setup.clone(), i + 1))
+    Ok(Found { job: job_name.clone(), setup: setup.clone(), number: i + 1, skip: ops[i].skip, count: ops.len() })
 }
 
 /// Runs the `job` entry with `fields`, then shows the jobs again; the reply is the job's, with
@@ -266,16 +373,9 @@ fn act(host: &mut dyn Host, fields: Value) -> Result<Value, EntryError> {
     Ok(reply)
 }
 
-fn op_count(host: &mut dyn Host, job_name: &str, setup: &str) -> Result<usize, EntryError> {
-    let document = job::read_document(host)?;
-    let job = job::from_document(&document, job_name).ok_or_else(stale)??;
-    Ok(job.setups.iter().find(|s| s.name == setup).map_or(0, |s| s.operations.len()))
-}
-
 /// A job name the design does not use yet: `Job 1`, `Job 2`, ...
-fn free_name(document: &Value) -> String {
-    let used = document.get(job::JOBS).and_then(Value::as_object);
-    (1..).map(|n| format!("Job {n}")).find(|name| !used.is_some_and(|jobs| jobs.contains_key(name))).unwrap_or_default()
+fn free_name(used: &[String]) -> String {
+    (1..).map(|n| format!("Job {n}")).find(|name| !used.contains(name)).unwrap_or_default()
 }
 
 /// Runs panel entry `entry` with the panel event (or a script's fields) `params`.
@@ -286,21 +386,24 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
         _ => return Err(refuse("params", "die Felder sind ein Objekt")),
     };
     match entry {
+        // The listener sends `{"design": ...}` (and `links` with `design.links_changed`, which FCam
+        // does not ask for); the button and a script send anything else.
+        REFRESH if params.contains_key("design") => on_design_changed(host, &params["design"]),
         REFRESH => {
             let rows = show(host)?;
             Ok(json!({"rows": rows}))
         }
         NEW => {
-            let document = job::read_document(host)?;
-            let name = free_name(&document);
+            let bytes = document(host)?;
+            let name = free_name(&view::names(&bytes)?);
             host.open_form("setup", json!({"job": name, "new": true}))
                 .map_err(|e| refuse("row", format!("„Neuer Job“ öffnet das Formular nur in der App ({})", e.reason)))?;
             Ok(json!({"job": name}))
         }
         OPEN => match picked(&params)? {
             row @ RowRef::Op { .. } => {
-                let (job, setup, number) = find_op(host, &row)?;
-                act(host, json!({"job": job, "setup": setup, "kind": "edit", "number": number}))
+                let f = find_op(host, &row)?;
+                act(host, json!({"job": f.job, "setup": f.setup, "kind": "edit", "number": f.number}))
             }
             RowRef::Setup { job: job_name, setup } => {
                 let job = job::load(host, &job_name)?;
@@ -325,20 +428,16 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
         },
         UP | DOWN => {
             let row = picked(&params)?;
-            let (job, setup, number) = find_op(host, &row)?;
-            let count = op_count(host, &job, &setup)?;
-            let to = if entry == UP { number.checked_sub(1).filter(|n| *n >= 1) } else { Some(number + 1).filter(|n| *n <= count) };
+            let f = find_op(host, &row)?;
+            let to = if entry == UP { f.number.checked_sub(1).filter(|n| *n >= 1) } else { Some(f.number + 1).filter(|n| *n <= f.count) };
             let to = to.ok_or_else(|| refuse("row", if entry == UP { "steht schon als erste da" } else { "steht schon als letzte da" }))?;
-            act(host, json!({"job": job, "setup": setup, "kind": "move", "number": number, "to": to}))
+            act(host, json!({"job": f.job, "setup": f.setup, "kind": "move", "number": f.number, "to": to}))
         }
         SKIP => {
             let row = picked(&params)?;
-            let (job_name, setup, number) = find_op(host, &row)?;
-            let document = job::read_document(host)?;
-            let job = job::from_document(&document, &job_name).ok_or_else(stale)??;
-            let skipped = job.setups.iter().find(|s| s.name == setup).and_then(|s| s.operations.get(number - 1)).is_some_and(|op| op.skip);
-            let kind = if skipped { "unskip" } else { "skip" };
-            act(host, json!({"job": job_name, "setup": setup, "kind": kind, "number": number}))
+            let f = find_op(host, &row)?;
+            let kind = if f.skip { "unskip" } else { "skip" };
+            act(host, json!({"job": f.job, "setup": f.setup, "kind": kind, "number": f.number}))
         }
         REMOVE => {
             let row = picked(&params)?;
@@ -348,8 +447,8 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
                     format!("„Entfernen“ nimmt nur Bearbeitungen heraus; Job „{}“ und seine Aufspannungen bleiben", row.job()),
                 ));
             }
-            let (job, setup, number) = find_op(host, &row)?;
-            act(host, json!({"job": job, "setup": setup, "kind": "remove", "number": number}))
+            let f = find_op(host, &row)?;
+            act(host, json!({"job": f.job, "setup": f.setup, "kind": "remove", "number": f.number}))
         }
         other => Err(refuse("entry", format!("`{other}` ist kein Eintrag des FCam-Panels"))),
     }

@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "Der Listener bei einer Konstruktion, die ein älteres FCam geschrieben hat: keine Zeilen von ihm, nur der Hinweis auf „Aktualisieren“.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"design": {"document_id": "d", "revision": "r:1"}},
+  "expect": {"reply": {"result": {"rows": 0, "hint": "„Aktualisieren“ zeigt die Jobs dieser Konstruktion"}}}
+}

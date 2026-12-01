@@ -92,6 +92,9 @@ pub struct Shown<'a> {
     pub hidden: &'a BTreeSet<usize>,
     pub rapids: bool,
     pub show_model: bool,
+    /// The toolpaths at all (off: only the part, the stock and the zero), and their direction arrows.
+    pub toolpaths: bool,
+    pub arrows: bool,
     /// The simulated stock left, when the simulation is on and has one.
     pub stock_left: Option<(&'a [[f64; 3]], &'a [[u32; 3]])>,
 }
@@ -336,7 +339,7 @@ pub fn draw(painter: &egui::Painter, fit: &Fit, orbit: Orbit, paths: &Paths, sho
         }
         draw_stock_edges(painter, fit, orbit, stock, text);
     }
-    for op in paths.operations.iter().filter(|op| !shown.hidden.contains(&op.number)) {
+    for op in paths.operations.iter().filter(|op| shown.toolpaths && !shown.hidden.contains(&op.number)) {
         let faded = hovered_op.is_some_and(|n| n != op.number);
         let c = if faded { colour(op.number).gamma_multiply(0.25) } else { colour(op.number) };
         for run in op.runs.iter().filter(|r| shown.rapids || !r.rapid) {
@@ -345,6 +348,9 @@ pub fn draw(painter: &egui::Painter, fit: &Fit, orbit: Orbit, paths: &Paths, sho
                 let grey = Color32::from_gray(140).gamma_multiply(if faded { 0.3 } else { 1.0 });
                 painter.extend(Shape::dashed_line(&points, Stroke::new(1.0, grey), 5.0, 4.0));
             } else {
+                if shown.arrows {
+                    crate::view::draw_arrows(painter, &points, c);
+                }
                 painter.line(points, Stroke::new(1.5, c));
             }
         }

@@ -12,6 +12,8 @@ use crate::{CamError, Result, invalid};
 
 /// How far apart consecutive segments may start and end (mm).
 const JOIN_TOL: f64 = 1e-6;
+/// The largest turn between two pieces that is no corner (rad).
+const SMOOTH: f64 = 1e-9;
 
 /// Which side of an open path the tool runs on, seen along the direction it cuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,7 +179,11 @@ pub(crate) fn offset_pieces(pieces: &[Piece], d: f64, cyclic: bool) -> Result<Ve
         let next = (i + 1) % count;
         let (Some(piece), Some(following)) = (pieces.get(i), pieces.get(next)) else { continue };
         let bend = turn(piece.tangent_at(1.0), following.tangent_at(0.0));
-        if bend.abs() <= 1e-12 {
+        // Tangent pieces have no corner. Edges read off a model are only exact to about 1e-10 mm,
+        // so a line running into an arc it touches turns by some 1e-11 rad: no corner either,
+        // and on the closing side their offsets touch instead of crossing, which refused a tool
+        // that fits (FCam 0.42.2). The offsets then meet within `d` × 1e-9.
+        if bend.abs() <= SMOOTH {
             continue;
         }
         if bend * d < 0.0 {

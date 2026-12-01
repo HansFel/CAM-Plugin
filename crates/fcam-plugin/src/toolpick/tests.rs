@@ -111,6 +111,41 @@ fn a_hole_operation_without_a_tool_chooses_the_drill_of_the_holes_size() {
 }
 
 #[test]
+fn a_smaller_drill_predrills_only_when_chosen_never_by_itself() {
+    // Only a Ø6 drill for the Ø8 holes: the automatic choice does not take it, it would only
+    // pre-drill them.
+    let mut host = shop();
+    to_library(&mut host, 3, "drill", 6.0);
+    job(&mut host);
+    let refused = run(&mut host, "model-holes", json!({"job": "Platte", "body": "Body1", "diameter": 8})).unwrap_err();
+    assert_eq!(refused.field, "tool_number");
+    assert!(refused.reason.contains("T3 Ø6 würde nur vorbohren"), "{}", refused.reason);
+    // Chosen by the user it pre-drills them, with the warning.
+    let out = run(&mut host, "model-holes", json!({"job": "Platte", "body": "Body1", "diameter": 8, "tool_number": 3})).unwrap();
+    assert_eq!(out["predrill"], true, "{out}");
+    assert!(out["warnings"][0].as_str().unwrap().contains("Ø6 ist kleiner als die Bohrungen Ø8"), "{out}");
+    let name = |host: &Shop| host.storage.job("Platte")["setups"][0]["operations"][0]["name"].as_str().unwrap().to_owned();
+    assert_eq!(name(&host), "Body1 predrill D6 for holes D8", "the tree shows it pre-drills");
+    // Choosing the tool in the job: the Ø8 drill drills them to size and the name follows; back
+    // to the Ø6 the reply warns again; a larger drill is refused.
+    run(&mut host, "tool", json!({"job": "Platte", "number": 4, "kind": "drill", "diameter": 8, "flute_length": 40})).unwrap();
+    run(&mut host, "tool", json!({"job": "Platte", "number": 5, "kind": "drill", "diameter": 10, "flute_length": 40})).unwrap();
+    let set = |host: &mut Shop, tool: u32| run(host, "job", json!({"job": "Platte", "kind": "tool", "number": 1, "tool": tool}));
+    let out = set(&mut host, 4).unwrap();
+    assert!(out.get("warnings").is_none(), "{out}");
+    assert_eq!(name(&host), "Body1 holes D8");
+    let out = set(&mut host, 3).unwrap();
+    assert!(out["warnings"][0].as_str().unwrap().starts_with("Vorbohren: T3 Ø6"), "{out}");
+    assert_eq!(name(&host), "Body1 predrill D6 for holes D8");
+    let e = set(&mut host, 5).unwrap_err();
+    assert!(e.reason.contains("larger than the Ø8 holes"), "{}", e.reason);
+    // A name the user gave stays.
+    run(&mut host, "job", json!({"job": "Platte", "kind": "rename", "number": 1, "name": "Zentrierbohrungen"})).unwrap();
+    set(&mut host, 4).unwrap();
+    assert_eq!(name(&host), "Zentrierbohrungen");
+}
+
+#[test]
 fn without_any_drill_the_hole_operation_says_to_define_one() {
     let mut host = shop();
     job(&mut host);

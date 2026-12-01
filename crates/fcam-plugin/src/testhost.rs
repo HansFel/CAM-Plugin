@@ -50,9 +50,19 @@ pub(crate) struct Storage {
     pub(crate) document: Value,
     /// How many writes reached the design.
     pub(crate) writes: usize,
+    /// FCam's own files in the design (`storage.put-blob`).
+    pub(crate) blobs: BTreeMap<String, Vec<u8>>,
 }
 
 impl Storage {
+    /// `storage.get-blob`: up to `len` bytes of file `name` from `offset`; a missing file is an error.
+    pub(crate) fn blob(&self, name: &str, offset: u64, len: u32) -> Result<Vec<u8>, EntryError> {
+        let bytes = self.blobs.get(name).ok_or_else(|| EntryError::host("storage.get-blob", format!("no file `{name}`")))?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX).min(bytes.len());
+        let end = start.saturating_add(len as usize).min(bytes.len());
+        Ok(bytes[start..end].to_vec())
+    }
+
     /// Up to `len` bytes (at most 1 MiB) of the main document's saved JSON from `offset`, as
     /// `storage.get-document` gives them: empty past its end or without a document.
     pub(crate) fn part(&self, offset: u64, len: u32) -> Vec<u8> {

@@ -1,7 +1,7 @@
 //! The view's geometry, with values worked out by hand.
 
 use super::{
-    BODY, Fit, Projection, STOCK_LEFT, ViewState, bounds, bounds_with_model, colour, mesh_shape, nice_step, pan_for_zoom, shaded_mesh,
+    BODY, Fit, Projection, STOCK_LEFT, ViewState, arrow_marks, bounds, bounds_with_model, colour, mesh_shape, nice_step, pan_for_zoom, shaded_mesh,
     simulation_lines,
 };
 use crate::model::{BodyMesh, PathOperation, Paths, Run, Simulation, Stock};
@@ -222,4 +222,23 @@ fn the_body_keeps_its_light_tint_and_the_stock_left_differs() {
     assert_ne!(tint(BODY), tint(STOCK_LEFT));
     // The stock left is drawn under the paths too, so it stays as faint as the body.
     assert!(tint(STOCK_LEFT).a() <= eframe::egui::Color32::WHITE.gamma_multiply(0.25).a(), "{:?}", tint(STOCK_LEFT));
+}
+
+#[test]
+fn arrows_sit_along_a_cut_in_its_direction_and_a_short_one_gets_one() {
+    use eframe::egui::{Pos2, Vec2};
+    let p = |x: f32, y: f32| Pos2::new(x, y);
+    // 200 points right, then 100 down: marks at 40, 120, 200 (the corner) and 280 along it.
+    let marks = arrow_marks(&[p(0.0, 0.0), p(200.0, 0.0), p(200.0, 100.0)], 80.0);
+    let at: Vec<(f32, f32)> = marks.iter().map(|(q, _)| (q.x, q.y)).collect();
+    assert_eq!(at, vec![(40.0, 0.0), (120.0, 0.0), (200.0, 0.0), (200.0, 80.0)]);
+    assert_eq!(marks[0].1, Vec2::new(1.0, 0.0));
+    assert_eq!(marks[3].1, Vec2::new(0.0, 1.0), "down the second leg");
+    // Backwards, the arrows point the other way: they show the direction of travel.
+    let back = arrow_marks(&[p(200.0, 0.0), p(0.0, 0.0)], 80.0);
+    assert!(back.iter().all(|(_, d)| *d == Vec2::new(-1.0, 0.0)));
+    // A cut shorter than the spacing gets one arrow in its middle; a dot or nothing gets none.
+    assert_eq!(arrow_marks(&[p(0.0, 0.0), p(30.0, 0.0)], 80.0), vec![(p(15.0, 0.0), Vec2::new(1.0, 0.0))]);
+    assert!(arrow_marks(&[p(5.0, 5.0), p(5.2, 5.0)], 80.0).is_empty());
+    assert!(arrow_marks(&[], 80.0).is_empty());
 }

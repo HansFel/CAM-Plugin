@@ -288,11 +288,33 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     if let Some(setup) = setup {
         reply.insert("post".into(), json!({"default": setup.post}));
         reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+        lock_orientation(&mut reply, setup);
     }
     // The machine the setup runs on: its own, else the job's.
     let own = if follows { None } else { setup.and_then(|s| s.machine.as_deref()) };
     set_post(&mut reply, machine_post(own.or(found.machine.as_deref())));
     Ok(reply)
+}
+
+/// The setup's orientation as the dialog's: its value by default. A setup with operations keeps
+/// it (their positions are in its frame), so there the field offers only that one and is off, as
+/// is picking a face for it, with the reason; a different value left in the dialog would only be
+/// refused at Run.
+fn lock_orientation(reply: &mut Map<String, Value>, setup: &job::Setup) {
+    let current = json!(setup.orientation);
+    let count = setup.operations.len();
+    if count == 0 {
+        reply.insert("orientation".into(), json!({"default": current}));
+        return;
+    }
+    let why = hint(format!(
+        "fest: „{}“ hat {count} Bearbeitung{} in der Lage „{}“; für eine andere Lage eine neue Aufspannung anlegen",
+        setup.name,
+        if count == 1 { "" } else { "en" },
+        setup.orientation.label()
+    ));
+    reply.insert("orientation".into(), json!({"value": current, "default": current, "choices": [current], "enabled": false, "hint": why}));
+    reply.insert(crate::selection::ORIENTATION_FACE.into(), json!({"enabled": false, "hint": why}));
 }
 
 /// What the chosen tool number is in the job and which other tools of the job suit `entry`, as a

@@ -90,3 +90,29 @@ fn the_turned_host_turns_model_replies_only() {
     assert_eq!(stored["document"]["jobs"]["J"]["setups"][0]["point"], json!([1.0, 2.0, 3.0]), "stored data is never turned");
     assert_eq!(turned.run("model.mesh", json!({})).unwrap_err().command.as_deref(), Some("model.mesh"));
 }
+
+#[test]
+fn a_face_normal_gives_the_side_the_tool_comes_from_and_a_setup_corner_its_model_sides() {
+    use crate::zero::{BoxCorner, BoxSide::*};
+    assert_eq!(Orientation::from_normal([0.0, 0.0, 2.0]), Some(Orientation::PlusZ));
+    assert_eq!(Orientation::from_normal([0.0, 0.0, -1.0]), Some(Orientation::MinusZ));
+    assert_eq!(Orientation::from_normal([-1.0, 0.0, 0.0]), Some(Orientation::MinusX));
+    assert_eq!(Orientation::from_normal([0.0, 1.0, 0.0]), Some(Orientation::PlusY));
+    assert_eq!(Orientation::from_normal([0.6, 0.0, 0.8]), None);
+    assert_eq!(Orientation::from_normal([0.0; 3]), None);
+    // Machine X min, Y min, top in each frame, as model sides (see the table in turn.rs).
+    let top = [Min, Min, Max];
+    assert_eq!(Orientation::PlusZ.model_corner(top), BoxCorner { x: Min, y: Min, z: Max });
+    assert_eq!(Orientation::MinusZ.model_corner(top), BoxCorner { x: Min, y: Max, z: Min });
+    assert_eq!(Orientation::PlusX.model_corner(top), BoxCorner { x: Max, y: Min, z: Min });
+    assert_eq!(Orientation::MinusX.model_corner(top), BoxCorner { x: Min, y: Max, z: Min });
+    assert_eq!(Orientation::PlusY.model_corner(top), BoxCorner { x: Max, y: Max, z: Min });
+    assert_eq!(Orientation::MinusY.model_corner(top), BoxCorner { x: Min, y: Min, z: Min });
+    // Each corner is the turned point: the setup's lowest X and Y and its highest Z.
+    for o in [Orientation::PlusZ, Orientation::MinusZ, Orientation::PlusX, Orientation::MinusX, Orientation::PlusY, Orientation::MinusY] {
+        let (min, max) = ([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]);
+        let s = o.to_setup(o.model_corner(top).point(min, max));
+        let (lo, hi) = (o.to_setup(min), o.to_setup(max));
+        assert_eq!(s, [lo[0].min(hi[0]), lo[1].min(hi[1]), lo[2].max(hi[2])], "{o:?}");
+    }
+}

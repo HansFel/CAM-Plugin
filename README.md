@@ -347,6 +347,149 @@ refused ("das FCam-Panel zeigt einen älteren Stand") instead of acting on whate
 at its place. The panel does not refresh by itself yet when the design changes; "Aktualisieren"
 does.
 
+FCam 0.42.1 keeps the panel current by itself:
+
+- **Every FCam entry that changes FCam's data** (from the panel, the menu, the ribbon, a script
+  or FCam-Fenster) shows the jobs in the panel afterwards and writes the rows it now shows as
+  FCam's cache file `panel` in the design (`storage.put-blob`, part of the same undo step; format
+  in `src/panel/cache.rs`).
+- **A design-changed listener** (`runtime.listeners`, entry `panel` with `{"design": ...}`)
+  shows those rows again after undo and redo and when another design becomes active. It gets
+  only 1,000,000 fuel and 100 ms, far too little to read FCam's document (about 180 fuel a byte)
+  and build the rows (about 40,000 each), so it never does: it reads the cache file, checks that
+  it was made from the document as it is now (the document's length, one byte read), and hands
+  the cells over. Without a fitting file (a design FCam 0.42.0 or older wrote last) the panel
+  says "„Aktualisieren“ zeigt die Jobs dieser Konstruktion"; with more than 300 cells (about 50
+  rows) it says "Viele Zeilen: „Aktualisieren“ zeigt sie". Measured with SolidCraft 0.53: 47
+  operations (about 300 cells) take about 700,000 fuel.
+- **Cheaper for every call:** SolidCraft asks `ui-provider.describe` on each call of the plugin,
+  within that call's fuel. FCam read its panels from the compiled-in `plugin.json`, which took
+  3.6 million fuel a call; they are now built in code (`panel::declarations`, a test checks them
+  against `plugin.json`), and `about` takes about 230,000. The panel reads current jobs straight
+  from their saved JSON into small records (`src/panel/view.rs`), skipping what it does not show,
+  and lengths are written with whole numbers instead of `{:.3}` (`job::mm`, a test checks the
+  results are the same).
+- An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
+  refused as an older state once; "Aktualisieren" gives the new ones).
+
+FCam 0.43.11 stops the setup dialog from offering an orientation that Run refuses. The dialog
+hook now fills in the setup's own orientation. On a setup with operations it locks
+"Werkzeug kommt von" and "Bearbeitungsfläche anklicken" with the reason. The refusal at Run
+names the orientation that was asked for.
+
+FCam 0.43.9 widens how a setup's work zero is set. A new setup that names no zero now sits on
+the stock: the corner where the machine's X and Y are lowest, at the top the tool comes from,
+following the stock (in a turned setup that corner is found in the turned frame). A design
+without a body keeps the model origin. Existing setups keep their zero. The new mode `per_axis`
+("je Achse wahlweise") takes each axis on its own, from the stock's side (min, centre, max), the
+model box's side, or a picked or typed number. Picking also takes the centre of a model circle
+edge or of a bore or boss (its axis gives the two coordinates across it), and two edges of one
+corner give that corner. A pick while the zero sits on a box sets only the picked axes, and the
+others stay on the box. From 0.43.10 each axis also has its own pick field ("X anklicken", "Y anklicken",
+"Z anklicken", `zero_pick_x` to `zero_pick_z`): whatever is picked there gives only that axis,
+so an edge or a point sets just the one coordinate. The new selection field "Bearbeitungsfläche anklicken"
+(`orientation_face`) sets the orientation from one planar face: the tool comes from the side
+the face looks to. A slanted face is refused, because a 3-axis machine cannot reach it.
+SolidCraft 0.53 gives a closed edge's length as its polyline, so a circle is recognised from
+its start, its half-way point and a length within 1 %.
+
+FCam 0.43.8 changes what the FCam-Fenster draws. By default the toolpath view follows the
+active setup of the current job: it shows only that setup's toolpaths and switches with it.
+Choosing "Show toolpaths" on another setup, "Hide toolpaths" or "Close toolpaths" stops the
+following; the "Follow the active setup" box above the view turns it back on. The "Toolpaths"
+box hides or shows all toolpaths of the setup at once, and the boxes below it still show or hide
+single operations. Arrows along each cut, in 2D and 3D, mark the direction the tool travels
+("Direction" box). The G-code is unchanged.
+
+FCam 0.43.7 lets a smaller drill pre-drill holes found in the model (`model-holes`): a drill
+smaller than the holes is planned with its own diameter and point (a through hole goes only as
+far as that point needs), the program and the job's operation are named "… predrill D6 for holes
+D8", and the reply carries `predrill: true` and a warning that the holes still need their drill or
+a milling operation. A drill larger than the holes is refused, as it would cut them oversize.
+FCam's own tool choice (a hole operation with no tool) never takes a smaller drill: it would only
+pre-drill. Choosing the tool of an operation in the job (`job kind: tool`) renames an operation
+FCam named ("… holes D…") after the drill and returns the warning; FCam-Fenster shows a reply's
+`warnings` in the status line. Pinned in `model/tests.rs` (depths, names, refusal) and
+`toolpick/tests.rs` (choice, job tool change, names).
+
+FCam 0.43.6 adds new tools instead of replacing one. "Neues Werkzeug" opened the `tool` form
+with its default number 1 and `define`, which replaces the tool under that number: in a library
+that has a T1, every new tool replaced T1. The `tool` entry has a new action `add` ("Neu anlegen",
+`number_free` in `src/job.rs`): a number used in the target (library, job or a machine's set) is
+refused, naming the tool there and the lowest free number; `define` ("Anlegen / ändern") still
+changes a tool in place. FCam-Fenster's "+ Neues Werkzeug" (tool window, job list, job tools and
+machines) opens the form with `add` and the lowest free number (`model::new_tool_form`). Pinned
+in `job/tests.rs`, `model/tests.rs` and the host case `tool-bibliothek`.
+
+FCam-Fenster 0.43.5 offers the library's tools in a setup too: an operation's tool list and
+"+ Neue Bearbeitung" show, below the setup's tools, "aus der Werkzeugbibliothek, in den Job:" the
+library tools whose number neither the setup's machine nor the job uses yet (`model::from_library`,
+tested; those not fitting the operation greyed). Choosing one copies it into the job and then
+gives it to the operation, or opens the form with it. The two steps run as one chain in the
+worker (`Request::Chain`): the second only when the first went through, against the design's
+revision read again after it.
+
+FCam-Fenster 0.43.4 shows the tool library in a window of its own ("Werkzeuge" in the toolbar,
+or "Werkzeugfenster öffnen" where the library was in the job list): movable, resizable, folded up
+with its title bar, with a search field and "In Job:", the job tools go into (by default the one
+with the current setup). Each tool says how it stands there: "+ in den Job" when neither the job
+nor its machine has its number (copies it, the existing `copy` action with one tool), "im Job" or
+"in Maschine …" when it is there, and "im Job: …" with "Ersetzen" when that number holds another
+tool (`model::in_job`, tested). Change, renumber, copy and remove stay on each row. Whether the
+window is open is kept as `tools_window` in `fenster.json`.
+
+FCam-Fenster 0.43.3 gives the toolpath view the whole middle of the window. The job list sits
+beside it, docked left or right and resizable, or as a window of its own over the view, movable,
+resizable and folded up with its title bar; "☰ Jobs" in the toolbar shows or hides it, and the
+choice beside it says where it sits (`src/layout.rs`, kept in `fenster.json` as `list_place` and
+`list_shown`). The program opens beside the view instead of below it. The window starts at
+1280 × 820.
+
+FCam 0.43.2 takes "Tiefe bis" picked on the height of the picked edges or of the sketch itself
+as the floor, as it already did for picked faces: with "Oberkante bei" and "Oberkante Z" empty
+the cut runs from the design's highest point down to that height (the base of a boss), instead of
+being refused because the edges' height was taken as the top (`Flat::top_over` in `src/lib.rs`;
+`sketch`, `sketch-slot` and model edges; not engraving). Such picks were refused before, so no
+kept operation changes. A top that is given still refuses a bottom on it.
+
+FCam 0.43.1 cuts every outline of picked model edges. Up to 0.43.0 the closed loops of picked
+edges were made one region: the largest the outline, all others its islands, also loops beside
+it, so a contour around a round and a rounded square boss cut only the larger one. Now a loop is
+an island only when it lies inside another picked outline (`nest` in `src/edges.rs`), as the
+`sketch` entry treats separate profiles; pinned in `edges/tests.rs`.
+
+FCam 0.43.0 lets an open contour start where you say, and keeps the tool off the material by
+default (`src/open_start.rs`):
+
+- **"Start bei"** (`start_at`, on the `sketch` entry): click an edge near the end the cut is to
+  begin at, or pick a sketch point. FCam keeps it as `start_x`/`start_y` (model mm), turns each
+  open chain to begin at its end nearest that point, and cuts from there, whatever "Gleichlauf"
+  says: left and right are seen in that cutting direction, and climb or conventional follows
+  from the side (left: climb). The reply names `open_side` and `climb`. A point about as far
+  from both ends is refused. Without a start an open chain runs as it was joined (from the
+  first picked edge or curve) and "Gleichlauf" picks the direction, as before.
+- **"Seite bei offener Kontur" `auto`** (the form's new default): for model edges, the side the
+  vertical walls beside the edges face, where there is no material (`model.faces` normals point
+  out of the part); walls facing both ways, or no planar vertical wall, are refused with a hint
+  to choose left or right. A sketch has no material, so `auto` is left there. A field left out
+  stays left, so operations kept from before plan the same program.
+
+FCam 0.42.3 fixes an open contour of model edges that was refused on one side ("the tool
+does not fit the open contour") although the tool fits: model edges are exact to about 1e-10 mm,
+so a line running into the arc it touches turned by some 1e-11 rad, which was taken for a corner,
+and on the closing side the two offsets only touched. A turn up to 1e-9 rad is now no corner
+(`SMOOTH` in `fcam-core/src/open.rs`; pinned with the edges of a real notch in
+`edges/tests.rs`). "Tiefe bis" refused as not below the top now names both heights as model Z
+and says when "Oberkante bei" was left empty.
+
+FCam 0.42.2 keeps the form's live preview away from files. SolidCraft 0.53 previews an edit
+entry while its form is open: a dry run on a scratch copy of the design without the plugin's
+folder grants, where a file read fails the whole preview ("Vorschau: FCam: permission denied:
+files.read:cam"), even when FCam takes the error. FCam now asks `plugin.preview` at its first
+file access in a run; in a preview it reads no file (an entry that needs the machine list, the
+tool library or an old job file says that the preview cannot read it and Run will) and drops
+its file writes with the scratch run. Run is unchanged.
+
 FCam 0.39.2 fixes the dialogs of `setup`, `machine` and the operations: SolidCraft runs a dialog
 hook on a scratch host without file grants, and a refused read of the machine list there failed
 the whole run in the app ("permission denied"). The hook now reads no file at all; the machine

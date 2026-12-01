@@ -7,6 +7,7 @@ use crate::model::{self, Action, Overview};
 use crate::program::Program;
 use crate::t;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,9 @@ pub enum Request {
     /// Ask for the material-removal simulation of the shown paths with every reload, or not.
     Simulate(bool),
     Act(Action),
+    /// Actions run one after the other, each against the design as the one before left it; a
+    /// step that fails ends the chain (e.g. bring a tool into the job, then choose it).
+    Chain(Vec<Action>),
     /// The event connection of generation `n` ended: the app closed or restarted.
     Lost(u64),
 }
@@ -140,70 +144,96 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Everything queued now, in order; refreshes folded into one at the end.
-        let mut batch = vec![first];
+        let mut batch: VecDeque<Request> = VecDeque::from([first]);
         batch.extend(requests.try_iter());
         let mut refresh = false;
-        for request in batch {
-            match request {
-                Request::Refresh => refresh = true,
+        while let Some(request) = batch.pop_front() {
+            // An action, and the steps of a chain still to come after it.
+            let (action, rest) = match request {
+                Request::Refresh => {
+                    refresh = true;
+                    continue;
+                }
                 Request::ShowPaths(p) => {
                     paths_for = p;
                     refresh = true;
+                    continue;
                 }
                 Request::Simulate(enabled) => {
                     simulate = enabled;
                     refresh = true;
+                    continue;
                 }
-                Request::Lost(g) if g == generation => {
-                    fcam = None;
-                    design = None;
-                }
-                Request::Lost(_) => {}
-                Request::Act(action) => {
-                    let Some(f) = fcam.as_mut() else {
-                        send(Update::Message { ok: false, text: t!("no connection to SolidCraft").to_owned() });
-                        continue;
-                    };
-                    if action.touches_files() {
-                        watch_files_until = Some(Instant::now() + WATCH_FILES);
+                Request::Lost(g) => {
+                    if g == generation {
+                        fcam = None;
+                        design = None;
                     }
-                    send(Update::Busy(true));
-                    let outcome = act(f, &action, design.as_ref());
-                    send(Update::Busy(false));
-                    match outcome {
-                        Ok((mut text, reply)) => {
-                            let mut ok = true;
-                            if let Action::Show { job, setup } | Action::Post { job, setup } = &action
-                                && let Some(program) = Program::from_reply(job, setup, &reply)
-                            {
-                                // A machine with a whole folder path: FCam wrote into `cam`, the
-                                // window also writes the program and its sheet into that folder.
-                                if matches!(action, Action::Post { .. })
-                                    && reply.get("file").is_some()
-                                    && let Some(folder) = &program.machine_folder
-                                {
-                                    match crate::program::write_to(&program, folder) {
-                                        Ok(what) => text.push_str(&t!("; also {what}", what = what)),
-                                        Err(e) => {
-                                            ok = false;
-                                            text.push_str(&t!("; machine folder: {e}", e = e));
-                                        }
-                                    }
+                    continue;
+                }
+                Request::Act(action) => (action, Vec::new()),
+                Request::Chain(mut steps) if !steps.is_empty() => {
+                    let first = steps.remove(0);
+                    (first, steps)
+                }
+                Request::Chain(_) => continue,
+            };
+            let Some(f) = fcam.as_mut() else {
+                send(Update::Message { ok: false, text: t!("no connection to SolidCraft").to_owned() });
+                continue;
+            };
+            if action.touches_files() {
+                watch_files_until = Some(Instant::now() + WATCH_FILES);
+            }
+            send(Update::Busy(true));
+            let outcome = act(f, &action, design.as_ref());
+            send(Update::Busy(false));
+            // The next step of a chain runs only after this one went through, against the
+            // design as this step left it (its new revision, read again).
+            if outcome.is_ok() && !rest.is_empty() {
+                if let Ok(o) = f.run("overview", overview_params(None, false), None).and_then(|r| model::parse(&r)) {
+                    design = o.design.clone();
+                }
+                batch.push_front(Request::Chain(rest));
+            }
+            match outcome {
+                Ok((mut text, reply)) => {
+                    let mut ok = true;
+                    // FCam's warnings (a drill that only pre-drills its holes) stand out.
+                    let notes = warnings(&reply);
+                    if !notes.is_empty() {
+                        ok = false;
+                        text.push_str(&t!(" — warning: {notes}", notes = notes.join("; ")));
+                    }
+                    if let Action::Show { job, setup } | Action::Post { job, setup } = &action
+                        && let Some(program) = Program::from_reply(job, setup, &reply)
+                    {
+                        // A machine with a whole folder path: FCam wrote into `cam`, the
+                        // window also writes the program and its sheet into that folder.
+                        if matches!(action, Action::Post { .. })
+                            && reply.get("file").is_some()
+                            && let Some(folder) = &program.machine_folder
+                        {
+                            match crate::program::write_to(&program, folder) {
+                                Ok(what) => text.push_str(&t!("; also {what}", what = what)),
+                                Err(e) => {
+                                    ok = false;
+                                    text.push_str(&t!("; machine folder: {e}", e = e));
                                 }
-                                send(Update::Program(Box::new(program)));
                             }
-                            send(Update::Message { ok, text });
                         }
-                        Err(e) => {
-                            if lost(&e) {
-                                fcam = None;
-                            }
-                            send(Update::Message { ok: false, text: explain(&e) });
-                        }
+                        send(Update::Program(Box::new(program)));
                     }
-                    refresh = true;
+                    send(Update::Message { ok, text });
+                }
+                Err(e) => {
+                    if lost(&e) {
+                        fcam = None;
+                    }
+                    send(Update::Message { ok: false, text: explain(&e) });
                 }
             }
+            refresh = true;
         }
         if refresh && let Some(f) = fcam.as_mut() {
             if paths_for.is_some() {
@@ -397,6 +427,11 @@ fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Res
     Ok((action.done(&reply), reply))
 }
 
+/// The `warnings` of an FCam reply, if it has any.
+pub fn warnings(reply: &Value) -> Vec<&str> {
+    reply.get("warnings").and_then(Value::as_array).map(|w| w.iter().filter_map(Value::as_str).collect()).unwrap_or_default()
+}
+
 /// Whether an error means the connection is gone.
 fn lost(e: &str) -> bool {
     e.starts_with(t!("connection lost")) || e.starts_with(t!("SolidCraft closed the connection"))
@@ -408,4 +443,16 @@ pub fn explain(e: &str) -> String {
         return t!("The design has changed meanwhile: the tree is reloaded, please click again").to_owned();
     }
     e.strip_prefix("FCam: ").unwrap_or(e).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warnings;
+    use serde_json::json;
+
+    #[test]
+    fn a_replys_warnings_are_read_and_none_is_none() {
+        assert_eq!(warnings(&json!({"warnings": ["Vorbohren: T3 Ø6", 7, "zweite"]})), vec!["Vorbohren: T3 Ø6", "zweite"]);
+        assert!(warnings(&json!({"job": "Platte"})).is_empty());
+    }
 }

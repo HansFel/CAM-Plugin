@@ -16,6 +16,7 @@ mod app;
 mod control;
 mod i18n;
 mod icon;
+mod layout;
 mod model;
 mod palette;
 mod program;
@@ -41,7 +42,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title(format!("FCam-Fenster {}", version::VERSION))
-            .with_inner_size([520.0, 820.0])
+            .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([320.0, 240.0])
             .with_icon(std::sync::Arc::new(icon::window())),
         ..Default::default()

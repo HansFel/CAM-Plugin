@@ -176,19 +176,29 @@ pub fn settings_file() -> Option<PathBuf> {
 
 /// The language the window is set to (`auto` when nothing is saved).
 pub fn saved_choice() -> String {
-    let saved = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
-    saved.and_then(|v| v.get("language").and_then(|l| l.as_str()).map(str::to_owned)).unwrap_or_else(|| AUTO.to_owned())
+    saved_setting("language").unwrap_or_else(|| AUTO.to_owned())
 }
 
 /// Keeps `choice` as the window's language; the other settings in the file stay.
 pub fn save_choice(choice: &str) -> Result<(), String> {
+    save_setting("language", choice)
+}
+
+/// A text setting `key` kept in [`settings_file`], if saved.
+pub fn saved_setting(key: &str) -> Option<String> {
+    let saved = settings_file().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    saved.and_then(|v| v.get(key).and_then(|l| l.as_str()).map(str::to_owned))
+}
+
+/// Keeps the text setting `key` in [`settings_file`]; the other settings in the file stay.
+pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
     let path = settings_file().ok_or_else(|| "no folder for FCam-Fenster's settings".to_owned())?;
     let mut settings = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(serde_json::Value::is_object)
         .unwrap_or_else(|| serde_json::json!({}));
-    settings["language"] = serde_json::json!(choice);
+    settings[key] = serde_json::json!(value);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }

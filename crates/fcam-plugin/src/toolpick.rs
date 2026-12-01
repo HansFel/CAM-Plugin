@@ -121,7 +121,16 @@ fn choose(
         }
         let mut fields = recorded.clone();
         fields.insert("tool_number".into(), json!(tool.number));
-        match plans(host, &trial, s, zero, entry, &fields) {
+        // A smaller drill plans the holes as a pre-drill only: chosen by the user, never here,
+        // where the holes are to be drilled to size.
+        let outcome = planned(host, &trial, s, zero, entry, &fields).and_then(|p| {
+            if p.extra.get("predrill") == Some(&json!(true)) {
+                Err(refuse("tool_number", format!("T{} Ø{} würde nur vorbohren", tool.number, crate::job::mm(tool.diameter))))
+            } else {
+                Ok(())
+            }
+        });
+        match outcome {
             Ok(()) => {
                 recorded.insert("tool_number".into(), json!(tool.number));
                 *job = trial;
@@ -144,10 +153,22 @@ pub(crate) fn plans(
     entry: &str,
     fields: &Map<String, Value>,
 ) -> Result<(), EntryError> {
+    planned(host, job, s, zero, entry, fields).map(|_| ())
+}
+
+/// [`plans`] with the plan.
+pub(crate) fn planned(
+    host: &mut dyn Host,
+    job: &JobFile,
+    s: usize,
+    zero: [f64; 3],
+    entry: &str,
+    fields: &Map<String, Value>,
+) -> Result<crate::Planned, EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut filled = fields.clone();
     job::fill(host, job, setup, zero, entry, &entry_keys(entry), &mut filled)?;
-    plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled).map(|_| ())
+    plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled)
 }
 
 /// One library tool and what it suits.

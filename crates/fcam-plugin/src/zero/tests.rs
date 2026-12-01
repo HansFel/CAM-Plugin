@@ -88,6 +88,7 @@ fn a_box_zero_takes_its_corner_from_the_model_when_it_follows() {
         at: [9.0, 9.0, 9.0],
         corner: BoxCorner { x: BoxSide::Max, y: BoxSide::Min, z: BoxSide::Max },
         follows: true,
+        ..ZeroSetup::default()
     };
     assert_eq!(resolve(&mut design, &zero, None).expect("the box"), [60.0, -40.0, 25.0]);
     assert_eq!(current(&mut design, &zero).expect("the box follows"), [60.0, -40.0, 25.0]);
@@ -97,7 +98,7 @@ fn a_box_zero_takes_its_corner_from_the_model_when_it_follows() {
 #[test]
 fn a_zero_that_does_not_follow_uses_its_stored_point() {
     let mut design = plate();
-    let fixed = ZeroSetup { mode: ZeroMode::ModelBox, at: [1.0, 2.0, 3.0], corner: BoxCorner::default(), follows: false };
+    let fixed = ZeroSetup { mode: ZeroMode::ModelBox, at: [1.0, 2.0, 3.0], corner: BoxCorner::default(), follows: false, ..ZeroSetup::default() };
     assert_eq!(current(&mut design, &fixed).expect("the stored point"), [1.0, 2.0, 3.0]);
     let picked = ZeroSetup { mode: ZeroMode::Axes, at: [-10.0, 5.0, 0.0], ..fixed };
     assert_eq!(current(&mut design, &picked).expect("the picked axes"), [-10.0, 5.0, 0.0]);
@@ -121,7 +122,7 @@ fn a_point_zero_must_be_finite() {
 fn the_stock_box_takes_its_corner_from_the_setups_stock() {
     let mut design = plate();
     let corner = BoxCorner { x: BoxSide::Min, y: BoxSide::Center, z: BoxSide::Max };
-    let zero = ZeroSetup { mode: ZeroMode::StockBox, at: [1.0, 2.0, 3.0], corner, follows: true };
+    let zero = ZeroSetup { mode: ZeroMode::StockBox, at: [1.0, 2.0, 3.0], corner, follows: true, ..ZeroSetup::default() };
     // Without the stock there is nothing to take the corner from.
     let e = resolve(&mut design, &zero, None).unwrap_err();
     assert_eq!(e.field, "zero");

@@ -1,0 +1,10 @@
+{
+  "entry": "setup",
+  "description": "Nullpunkt am Rohteil, aber X an der angeklickten rechten Seite (X100): nur X kommt aus der Auswahl, Y und Z bleiben am Rohteil (FCam 0.43.9).",
+  "design": "fixtures/platte.sc",
+  "params": {"job": "Platte", "new": true, "zero": "stock_box", "box_z": "max", "zero_pick_x": [{"type": "face", "body": "Platte", "index": 4}]},
+  "expect": {
+    "reply": {"result": {"job": "Platte", "setup": {"zero": {"mode": "per_axis", "at": [100.0, 0.0, 10.0], "from": ["value", "stock", "stock"]}}}},
+    "model": {"body_count": 1}
+  }
+}

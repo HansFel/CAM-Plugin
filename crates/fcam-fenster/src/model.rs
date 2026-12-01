@@ -339,6 +339,65 @@ pub struct ToolRow {
     pub from: Option<String>,
 }
 
+/// How a tool of the library stands in a job, by its number: the job's own tools first, then
+/// the tool set of the machine the job runs on (a setup takes that set first).
+#[derive(Clone, Debug, PartialEq)]
+pub enum InJob {
+    /// Neither the job nor its machine has a tool with that number.
+    Missing,
+    /// The job has the same tool (the same line).
+    Same,
+    /// The job's machine has the same tool in its tool set.
+    InMachine(String),
+    /// The job (or its machine) has another tool under that number: its line.
+    Taken(String),
+}
+
+/// [`InJob`] for library tool `tool` in `job`, with the machine list `machines`.
+pub fn in_job(tool: &ToolRow, job: &Job, machines: &[MachineRow]) -> InJob {
+    if let Some(own) = job.tools.iter().find(|t| t.number == tool.number) {
+        return if own.line == tool.line { InJob::Same } else { InJob::Taken(own.line.clone()) };
+    }
+    let machine = job.machine.as_deref().and_then(|name| machines.iter().find(|m| m.name.eq_ignore_ascii_case(name)));
+    match machine.and_then(|m| m.tools.iter().find(|t| t.number == tool.number).map(|t| (m, t))) {
+        Some((m, t)) if t.line == tool.line => InJob::InMachine(m.name.clone()),
+        Some((_, t)) => InJob::Taken(t.line.clone()),
+        None => InJob::Missing,
+    }
+}
+
+/// The library tools a setup can take in: those whose number none of `have` (the setup's tools,
+/// the machine's set and the job's) uses yet, in the library's order. Bringing one copies it
+/// into the job; a number in use is left out, as taking it would replace a tool there.
+pub fn from_library<'a>(library: &'a [ToolRow], have: &[ToolRow]) -> Vec<&'a ToolRow> {
+    library.iter().filter(|t| !have.iter().any(|h| h.number == t.number)).collect()
+}
+
+/// The `tool` form for a new tool among `tools` (a job's, a machine's set or the library),
+/// with `place` (`ziel` and its job or machine): `action: add`, which refuses a used number
+/// instead of replacing that tool, and the lowest number free there.
+pub fn new_tool_form(tools: &[ToolRow], place: Value) -> Value {
+    let free = (1..=9999u32).find(|n| !tools.iter().any(|t| t.number == *n)).unwrap_or(9999);
+    let mut form = place;
+    form["action"] = json!("add");
+    form["number"] = json!(free);
+    form
+}
+
+/// The active setup whose toolpaths the view follows by default: the current setup of the job
+/// [`current_job`] names, as (job, setup), when it has an operation that is not skipped.
+pub fn active_setup(overview: &Overview) -> Option<(String, String)> {
+    let job = current_job(overview)?;
+    let setup = job.setups.iter().find(|s| s.current)?;
+    setup.operations.iter().any(|o| !o.skip).then(|| (job.name.clone(), setup.name.clone()))
+}
+
+/// The job new things go to: the one with the current setup, else the first readable one.
+pub fn current_job(overview: &Overview) -> Option<&Job> {
+    let readable = || overview.jobs.iter().filter(|j| j.error.is_none());
+    readable().find(|j| j.setups.iter().any(|s| s.current)).or_else(|| readable().next())
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct ToolList {
     #[serde(default)]

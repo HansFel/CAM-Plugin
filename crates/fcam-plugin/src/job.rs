@@ -16,7 +16,7 @@ use crate::machines::{self, MachineEntry};
 use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
 use crate::turn::{Orientation, Turned};
-use crate::zero::{self, BoxSide, ZeroMode, ZeroSetup};
+use crate::zero::{self, AxisFrom, BoxSide, ZeroMode, ZeroSetup};
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
@@ -30,13 +30,13 @@ const STORAGE_GET: &str = "storage.get";
 const STORAGE_PATCH: &str = "storage.patch";
 /// The key of the jobs in FCam's main document.
 pub(crate) const JOBS: &str = "jobs";
-const FORMAT: &str = "fcam-job";
+pub(crate) const FORMAT: &str = "fcam-job";
 /// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one);
 /// 3: a setup's zero is an object (mode, point, box corner, follows); an older zero, the point its
 /// picks or numbers gave, is read as mode `axes` with that point; 4: a setup has its stock (an
 /// older job reads as the box round the model, which is what it was cut from); 5: an operation
 /// may keep the picks its fields came from (`picked`), for editing it in its form.
-const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 5;
 /// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
 /// FCam's whole main document, all its jobs, as one `storage.get` reply gives it (the host keeps
@@ -300,11 +300,27 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
 /// together may be up to the host's 16 MiB. A host without that call gives it in one
 /// `storage.get` reply, up to 1 MiB.
 pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
+    match document_bytes(host)? {
+        Document::Saved(bytes) if bytes.is_empty() => Ok(Value::Null),
+        Document::Saved(bytes) => serde_json::from_slice(&bytes).map_err(not_json),
+        Document::Reply(value) => Ok(value),
+    }
+}
+
+/// FCam's main document as [`read_document`] gets it: its saved JSON, or from a host without
+/// `get-document` the `storage.get` reply's value.
+pub(crate) enum Document {
+    Saved(Vec<u8>),
+    Reply(Value),
+}
+
+/// FCam's main document unparsed, for a reader that takes only some of it (the panel).
+pub(crate) fn document_bytes(host: &mut dyn Host) -> Result<Document, EntryError> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let offset = bytes.len() as u64;
         let Some(part) = host.document_part(offset, DOCUMENT_PART)? else {
-            return document_from_reply(host);
+            return document_from_reply(host).map(Document::Reply);
         };
         if part.is_empty() {
             break;
@@ -314,10 +330,11 @@ pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
         }
         bytes.extend_from_slice(&part);
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).map_err(|e| EntryError::host(GET_DOCUMENT, format!("FCam's data in this design is not JSON: {e}")))
+    Ok(Document::Saved(bytes))
+}
+
+pub(crate) fn not_json(e: serde_json::Error) -> EntryError {
+    EntryError::host(GET_DOCUMENT, format!("FCam's data in this design is not JSON: {e}"))
 }
 
 /// The host call that reads FCam's main document in parts.
@@ -466,7 +483,7 @@ fn check_setup(setup: &Setup) -> Result<(), EntryError> {
     if setup.zero.at.iter().any(|c| !c.is_finite()) {
         return Err(refuse("zero_x", "der Nullpunkt muss aus endlichen Zahlen bestehen"));
     }
-    if setup.zero.follows && !is_box(setup.zero.mode) {
+    if setup.zero.follows && !setup.zero.uses_box() {
         return Err(refuse("follows", "nur ein Nullpunkt an einem Kasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
     }
     if Post::builtin(&setup.post).is_none() {
@@ -680,6 +697,15 @@ pub(crate) struct SetupInput {
     box_x: Option<BoxSide>,
     box_y: Option<BoxSide>,
     box_z: Option<BoxSide>,
+    /// For `per_axis`: where each axis comes from (`stock`, `model` or `value`); none: unchanged,
+    /// or `value` when a coordinate is given or picked for it.
+    zero_from_x: Option<AxisFrom>,
+    zero_from_y: Option<AxisFrom>,
+    zero_from_z: Option<AxisFrom>,
+    /// Which axes the picked `geometry` gave (set by the entry, not the form): a pick wins over
+    /// what `zero_from_*` says for its axis.
+    #[serde(default)]
+    zero_picked: [bool; 3],
     /// A box zero is found again from the model before each program; none: unchanged.
     follows: Option<bool>,
     /// The stock and its numbers; each none: unchanged (a new setup: the box round the model).
@@ -725,8 +751,44 @@ fn is_model_box(stock: &StockSetup) -> bool {
     *stock == StockSetup::default()
 }
 
-fn is_box(mode: ZeroMode) -> bool {
-    matches!(mode, ZeroMode::ModelBox | ZeroMode::StockBox)
+/// The zero's mode and, for `per_axis`, where each axis comes from, as `input` asks given the
+/// zero the setup had (`was`). A pick in a box mode keeps the box for the other axes: the zero
+/// becomes `per_axis` with the picked axes at the picked coordinates.
+fn zero_plan(input: &SetupInput, was: Option<ZeroSetup>) -> (ZeroMode, [AxisFrom; 3]) {
+    let given = [input.zero_x, input.zero_y, input.zero_z];
+    let picked = input.zero_picked;
+    let numbers = given.iter().any(Option::is_some);
+    let was_mode = was.map(|z| z.mode);
+    let asked_mode = match input.zero {
+        Some(mode) => mode,
+        None if numbers && was_mode == Some(ZeroMode::PerAxis) => ZeroMode::PerAxis,
+        None if numbers => ZeroMode::Axes,
+        None => was_mode.unwrap_or_default(),
+    };
+    let mode =
+        if picked.iter().any(|p| *p) && matches!(asked_mode, ZeroMode::ModelBox | ZeroMode::StockBox) { ZeroMode::PerAxis } else { asked_mode };
+    // What an axis comes from when nothing in the call says: as it was, or what the mode it
+    // switches from gave.
+    let base = match (asked_mode, was) {
+        (ZeroMode::ModelBox, _) => [AxisFrom::Model; 3],
+        (ZeroMode::PerAxis, Some(z)) if z.mode == ZeroMode::PerAxis => z.from,
+        (ZeroMode::PerAxis, Some(z)) if matches!(z.mode, ZeroMode::Point | ZeroMode::Axes) => [AxisFrom::Value; 3],
+        (ZeroMode::PerAxis, Some(z)) if z.mode == ZeroMode::ModelBox => [AxisFrom::Model; 3],
+        _ => [AxisFrom::Stock; 3],
+    };
+    let asked = [input.zero_from_x, input.zero_from_y, input.zero_from_z];
+    let from = std::array::from_fn(|i| {
+        if picked[i] {
+            AxisFrom::Value
+        } else if let Some(f) = asked[i] {
+            f
+        } else if given[i].is_some() {
+            AxisFrom::Value
+        } else {
+            base[i]
+        }
+    });
+    (mode, from)
 }
 
 /// The zero `input` asks for, given the one the setup had (`was`, none for a new setup): what the
@@ -734,19 +796,19 @@ fn is_box(mode: ZeroMode) -> bool {
 /// point; one that follows is resolved again before each program.
 fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stock: Option<&StockShape>) -> Result<ZeroSetup, EntryError> {
     let given = [input.zero_x, input.zero_y, input.zero_z];
-    let numbers = given.iter().any(Option::is_some);
-    let mode = input.zero.or(numbers.then_some(ZeroMode::Axes)).or(was.map(|z| z.mode)).unwrap_or_default();
+    let (mode, from) = zero_plan(input, was);
     let old = was.unwrap_or_default();
     let corner =
         zero::BoxCorner { x: input.box_x.unwrap_or(old.corner.x), y: input.box_y.unwrap_or(old.corner.y), z: input.box_z.unwrap_or(old.corner.z) };
-    let follows = input.follows.unwrap_or(old.follows && is_box(mode));
-    if follows && !is_box(mode) {
+    let planned = ZeroSetup { mode, at: [0.0; 3], corner, follows: false, from };
+    let follows = input.follows.unwrap_or(old.follows && planned.uses_box());
+    if follows && !planned.uses_box() {
         return Err(refuse("follows", "nur ein Nullpunkt am Modell- oder Rohteilkasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
     }
     let at = match mode {
         ZeroMode::ModelOrigin => {
             if given.iter().flatten().any(|v| *v != 0.0) {
-                return Err(refuse("zero", "der Modellursprung ist X0 Y0 Z0; für andere Koordinaten `axes` oder `point` wählen"));
+                return Err(refuse("zero", "der Modellursprung ist X0 Y0 Z0; für andere Koordinaten `axes`, `per_axis` oder `point` wählen"));
             }
             [0.0; 3]
         }
@@ -755,13 +817,27 @@ fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stoc
             if let Some(i) = given.iter().position(Option::is_some) {
                 return Err(refuse(
                     ["zero_x", "zero_y", "zero_z"][i],
-                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer und nichts ist gewählt; der Kasten gibt sie",
+                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer; der Kasten gibt sie (für einzelne Achsen „je Achse wahlweise“ wählen)",
                 ));
             }
-            zero::resolve(host, &ZeroSetup { mode, at: [0.0; 3], corner, follows }, stock)?
+            zero::resolve(host, &ZeroSetup { follows, ..planned }, stock)?
+        }
+        ZeroMode::PerAxis => {
+            let at = std::array::from_fn(|i| given[i].unwrap_or(old.at[i]));
+            zero::resolve(host, &ZeroSetup { at, follows, ..planned }, stock)?
         }
     };
-    Ok(ZeroSetup { mode, at, corner, follows })
+    let from = if mode == ZeroMode::PerAxis { from } else { [AxisFrom::Stock; 3] };
+    Ok(ZeroSetup { mode, at, corner, follows, from })
+}
+
+/// A new setup's zero when the call names none: the stock's corner where the machine's X and Y
+/// are lowest and the top the tool comes from (X min, Y min, Z max in the setup's frame),
+/// following the model.
+fn stock_zero(orientation: Orientation, shape: &StockShape) -> ZeroSetup {
+    let corner = orientation.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
+    let (min, max) = shape.min_max();
+    ZeroSetup { mode: ZeroMode::StockBox, at: corner.point(min, max), corner, follows: true, from: [AxisFrom::Stock; 3] }
 }
 
 pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, EntryError> {
@@ -827,7 +903,9 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             return Err(refuse(
                 "orientation",
                 format!(
-                    "`{name}` hat Bearbeitungen in der Lage „{}“; entferne sie zuerst oder lege eine neue Aufspannung an",
+                    "gewählt ist „{}“, aber `{name}` hat Bearbeitungen in der Lage „{}“ und behält sie; im Formular „{}“ lassen, die Bearbeitungen zuerst entfernen oder eine neue Aufspannung anlegen",
+                    orientation.label(),
+                    job.setups[i].orientation.label(),
                     job.setups[i].orientation.label()
                 ),
             ));
@@ -926,14 +1004,29 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
 }
 
 /// Resolves setup `i`'s stock against the model (it must hold the part) and then its zero, which
-/// may sit on that stock, and checks the setup.
+/// may sit on that stock, and checks the setup. A new setup whose call names no zero gets the
+/// stock zero ([`stock_zero`]); without a body to take the stock from, the model origin.
 fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupInput, was: Option<ZeroSetup>) -> Result<(), EntryError> {
-    let mode = job.setups.get(i).map(|s| (s.stock.kind, input.zero.or(was.map(|z| z.mode))));
-    let shape = match mode {
-        Some((kind, zero)) if needs_stock(kind, zero.unwrap_or_default()) => Some(setup_stock(host, job, i)?),
-        _ => None,
+    let (kind, orientation) = job.setups.get(i).map(|s| (s.stock.kind, s.orientation)).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let named = input.zero.is_some() || [input.zero_x, input.zero_y, input.zero_z].iter().any(Option::is_some);
+    let default = was.is_none() && !named;
+    let (mode, from) = zero_plan(input, was);
+    let on_stock = ZeroSetup { mode, from, ..ZeroSetup::default() }.uses_stock();
+    let shape = if needs_stock(kind, on_stock) || default {
+        match setup_stock(host, job, i) {
+            Ok(shape) => Some(shape),
+            // The box round a model that has no body yet: the zero stays at the model origin.
+            Err(_) if default && kind == StockKind::ModelBox => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
     };
-    let zero = zero_of(host, input, was, shape.as_ref())?;
+    let zero = match (default, &shape) {
+        (true, Some(shape)) => stock_zero(orientation, shape),
+        (true, None) => ZeroSetup::default(),
+        (false, _) => zero_of(host, input, was, shape.as_ref())?,
+    };
     let setup = job.setups.get_mut(i).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     setup.zero = zero;
     check_setup(setup)
@@ -942,8 +1035,8 @@ fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupI
 /// Whether a setup's stock must be resolved: the box round the model holds the part by itself, so
 /// it is read only when the zero sits on it. A job without a model (shapes from numbers) keeps
 /// working with it.
-fn needs_stock(kind: StockKind, zero: ZeroMode) -> bool {
-    kind != StockKind::ModelBox || zero == ZeroMode::StockBox
+fn needs_stock(kind: StockKind, zero_on_stock: bool) -> bool {
+    kind != StockKind::ModelBox || zero_on_stock
 }
 
 /// Setup `s`'s stock as exact geometry now, checked to hold the whole model; `from_preceding`
@@ -978,7 +1071,7 @@ pub(crate) fn setup_stock(host: &mut dyn Host, job: &JobFile, s: usize) -> Resul
 /// stock zero takes the stock's corner).
 pub(crate) fn setup_zero(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<[f64; 3], EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    if setup.zero.mode == ZeroMode::StockBox && setup.zero.follows {
+    if setup.zero.uses_stock() && setup.zero.follows {
         let shape = setup_stock(host, job, s)?;
         return zero::current_with(host, &setup.zero, Some(&shape));
     }
@@ -1039,6 +1132,9 @@ pub(crate) struct ToolEntryInput {
 pub(crate) enum ToolAction {
     #[default]
     Define,
+    /// Defines a new tool: as [`ToolAction::Define`], but a number already used in the target is
+    /// refused, naming the tool there and a free number, instead of replacing that tool.
+    Add,
     List,
     TakeSuitable,
     /// Copies the tools of a job, a machine's tool set or the library into the target (`ziel`).
@@ -1101,6 +1197,25 @@ fn tool_of(input: &ToolEntryInput) -> Result<Tool, EntryError> {
     Ok(tool)
 }
 
+/// With `action: add`: refuses `number` when `tools` (of `place`, e.g. „in der
+/// Werkzeugbibliothek“) has it, naming that tool and the lowest free number.
+fn number_free(input: &ToolEntryInput, tools: &[Tool], place: &str) -> Result<(), EntryError> {
+    if input.action != ToolAction::Add {
+        return Ok(());
+    }
+    let Some(there) = tools.iter().find(|t| t.number == input.number) else { return Ok(()) };
+    let free = (1..=9999u32).find(|n| !tools.iter().any(|t| t.number == *n)).unwrap_or(9999);
+    Err(refuse(
+        "number",
+        format!(
+            "T{} gibt es {place} schon ({} Ø{}); eine freie Nummer ist T{free}. Zum Ersetzen „Anlegen / ändern“ wählen",
+            input.number,
+            kind_name(there.kind),
+            mm(there.diameter)
+        ),
+    ))
+}
+
 /// The `tool` entry on the personal library: defines, changes or removes one of its tools.
 fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
     if input.take {
@@ -1110,6 +1225,7 @@ fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, En
     if input.remove {
         library::remove(&mut lib, input.number)?;
     } else {
+        number_free(input, &lib.tools, "in der Werkzeugbibliothek")?;
         let old = lib.tools.iter().find(|t| t.number == input.number).cloned();
         library::define(&mut lib, keep_unshown(tool_of(input)?, old.as_ref()))?;
     }
@@ -1131,7 +1247,7 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
         ToolAction::TakeSuitable => return crate::toolpick::take_suitable(host, &input.job),
         ToolAction::Copy => return copy_tools(host, &input),
         ToolAction::Renumber => return renumber_tool(host, &input),
-        ToolAction::Define => {}
+        ToolAction::Define | ToolAction::Add => {}
     }
     match input.ziel {
         ToolTarget::Library => return library_tool(host, &input),
@@ -1167,6 +1283,7 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
             return Err(refuse("number", format!("T{number} ist nicht im Job")));
         }
     } else {
+        number_free(&input, &job.tools, &format!("im Job „{}“", job.name))?;
         let fresh = tool_of(&input)?;
         match job.tools.iter_mut().find(|t| t.number == number) {
             Some(slot) => *slot = keep_unshown(fresh, Some(slot)),
@@ -1240,6 +1357,7 @@ fn machine_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, En
             return Err(refuse("number", format!("T{number} ist nicht im Werkzeugsatz von `{machine}`")));
         }
     } else {
+        number_free(input, &list.machines[i].tools, &format!("im Werkzeugsatz von „{machine}“"))?;
         let fresh = tool_of(input)?;
         let old = list.machines[i].tools.iter().find(|t| t.number == number).cloned();
         put(&mut list.machines[i].tools, keep_unshown(fresh, old.as_ref()));
@@ -1558,31 +1676,64 @@ pub(crate) fn op_tool(op: &OperationRecord) -> u64 {
 /// What the tree says of an operation besides its name and tool: its depth (or that it is picked
 /// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
 pub(crate) fn op_detail(op: &OperationRecord) -> String {
-    let number = |key: &str| op.params.get(key).and_then(Value::as_f64);
-    let mut parts = Vec::new();
-    if op.params.get("top_z").is_some_and(|v| !v.is_null()) {
-        parts.push("Oberkante am Modell".to_owned());
+    OpSummary::of(&op.params).detail()
+}
+
+/// The fields of an operation [`op_detail`] tells of; the panel reads them alone from the saved
+/// job ([`crate::panel`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OpSummary {
+    pub(crate) top_picked: bool,
+    pub(crate) bottom_picked: bool,
+    pub(crate) depth: Option<f64>,
+    pub(crate) stepdown: Option<f64>,
+    pub(crate) stock_to_leave: Option<f64>,
+    pub(crate) floor_stock: Option<f64>,
+    pub(crate) finish: bool,
+}
+
+impl OpSummary {
+    pub(crate) fn of(params: &Map<String, Value>) -> Self {
+        let number = |key: &str| params.get(key).and_then(Value::as_f64);
+        let given = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        OpSummary {
+            top_picked: given("top_z"),
+            bottom_picked: given("bottom_z"),
+            depth: number("depth"),
+            stepdown: number("stepdown"),
+            stock_to_leave: number("stock_to_leave"),
+            floor_stock: number("floor_stock"),
+            finish: params.get("finish").and_then(Value::as_bool) == Some(true),
+        }
     }
-    if op.params.get("bottom_z").is_some_and(|v| !v.is_null()) {
-        parts.push("Tiefe bis Modell".to_owned());
-    } else if let Some(d) = number("depth").filter(|d| *d > 0.0) {
-        parts.push(format!("Tiefe {}", mm(d)));
+
+    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing.
+    pub(crate) fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if self.top_picked {
+            parts.push("Oberkante am Modell".to_owned());
+        }
+        if self.bottom_picked {
+            parts.push("Tiefe bis Modell".to_owned());
+        } else if let Some(d) = self.depth.filter(|d| *d > 0.0) {
+            parts.push(format!("Tiefe {}", mm(d)));
+        }
+        if let Some(s) = self.stepdown {
+            parts.push(format!("Zustellung {}", mm(s)));
+        }
+        let wall = self.stock_to_leave.filter(|v| *v > 0.0);
+        let floor = self.floor_stock.filter(|v| *v > 0.0);
+        match (wall, floor) {
+            (Some(w), Some(f)) => parts.push(format!("Aufmaß Wand {} Boden {}", mm(w), mm(f))),
+            (Some(w), None) => parts.push(format!("Aufmaß Wand {}", mm(w))),
+            (None, Some(f)) => parts.push(format!("Aufmaß Boden {}", mm(f))),
+            (None, None) => {}
+        }
+        if self.finish {
+            parts.push("Schlichtgang".to_owned());
+        }
+        parts.iter().map(|p| format!(" · {p}")).collect()
     }
-    if let Some(s) = number("stepdown") {
-        parts.push(format!("Zustellung {}", mm(s)));
-    }
-    let wall = number("stock_to_leave").filter(|v| *v > 0.0);
-    let floor = number("floor_stock").filter(|v| *v > 0.0);
-    match (wall, floor) {
-        (Some(w), Some(f)) => parts.push(format!("Aufmaß Wand {} Boden {}", mm(w), mm(f))),
-        (Some(w), None) => parts.push(format!("Aufmaß Wand {}", mm(w))),
-        (None, Some(f)) => parts.push(format!("Aufmaß Boden {}", mm(f))),
-        (None, None) => {}
-    }
-    if op.params.get("finish").and_then(Value::as_bool) == Some(true) {
-        parts.push("Schlichtgang".to_owned());
-    }
-    parts.iter().map(|p| format!(" · {p}")).collect()
 }
 
 /// `job` ("Job"): shows the job's tree, posts a setup, makes a setup the current one, or edits a
@@ -1661,6 +1812,8 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
             None => Err(refuse(field, "welche Bearbeitung? Gib ihre Nummer an")),
         }
     };
+    // Warnings of the plan a change made (a drill that only pre-drills its holes).
+    let mut warnings: Option<Value> = None;
     match input.kind {
         JobKind::List => return Ok(summary(&job)),
         JobKind::Post => return post_job(host, &job, s),
@@ -1708,15 +1861,28 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
         }
         JobKind::Tool => {
             let i = index(input.number, "number")?;
-            let params = with_tool(host, &job, s, i, input.tool)?;
-            job.setups[s].operations[i].params = params;
+            let (params, planned) = with_tool(host, &job, s, i, input.tool)?;
+            let op = &mut job.setups[s].operations[i];
+            op.params = params;
+            // Holes named as FCam names them follow the drill: "… holes D8" or "… predrill D6 for
+            // holes D8", so a pre-drill shows in the tree; a name the user gave stays.
+            if op.entry == "model-holes" && op.name.contains(" holes D") {
+                op.name = planned.program.name.clone();
+            }
+            if let Some(w) = planned.extra.get("warnings") {
+                warnings = Some(w.clone());
+            }
         }
         JobKind::Machine => set_machine(host, &mut job, input.machine.as_deref())?,
         JobKind::SetupMachine => set_setup_machine(host, &mut job, s, input.machine.as_deref())?,
         JobKind::Delete | JobKind::Copy | JobKind::RenameJob => unreachable!("handled before the job is read"),
     }
     save(host, &job)?;
-    Ok(summary(&job))
+    let mut out = summary(&job);
+    if let Some(w) = warnings {
+        out["warnings"] = w;
+    }
+    Ok(out)
 }
 
 /// The machine of the machine list named `name` (any case); refused naming the machines there.
@@ -1770,7 +1936,7 @@ fn set_setup_machine(host: &mut dyn Host, job: &mut JobFile, s: usize, name: Opt
 /// Operation `i` of setup `s`'s fields with tool `tool` of the job: refused when the job lacks
 /// that tool, when it is not of a kind the operation cuts with, or when the operation does not
 /// plan with it (a drill of another size than the holes, say).
-fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Option<u32>) -> Result<Map<String, Value>, EntryError> {
+fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Option<u32>) -> Result<(Map<String, Value>, crate::Planned), EntryError> {
     let number = tool.ok_or_else(|| refuse("tool", "welches Werkzeug? Gib seine Nummer an"))?;
     let setup = &job.setups[s];
     let op = &setup.operations[i];
@@ -1790,9 +1956,9 @@ fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Optio
     let mut params = op.params.clone();
     params.insert("tool_number".into(), json!(number));
     let zero = setup_zero(host, job, s)?;
-    crate::toolpick::plans(host, job, s, zero, &op.entry, &params)
+    let planned = crate::toolpick::planned(host, job, s, zero, &op.entry, &params)
         .map_err(|e| refuse("tool", format!("„{}“ plant mit T{number} nicht: {}", op.name, e.reason)))?;
-    Ok(params)
+    Ok((params, planned))
 }
 
 /// `job` with `kind: copy` (or `rename_job`, then the old one goes): job `from` as a new job named
@@ -1890,7 +2056,20 @@ pub(crate) fn suggested_speeds(values: &Map<String, Value>) -> Option<(f64, f64,
 /// Job `name` from FCam's main document, checked; `None` when the document has none of that name.
 pub(crate) fn from_document(document: &Value, name: &str) -> Option<Result<JobFile, EntryError>> {
     let saved = document.get(JOBS)?.get(name)?;
-    Some(serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name)))
+    Some(from_saved(saved, name))
+}
+
+/// A job as the design keeps it. One of this version is read straight from the value (the
+/// panel's design-changed listener has 1,000,000 fuel for everything); an older one goes the
+/// long way through [`parse`], which upgrades it.
+pub(crate) fn from_saved(saved: &Value, name: &str) -> Result<JobFile, EntryError> {
+    let current =
+        saved.get("format").and_then(Value::as_str) == Some(FORMAT) && saved.get("version").and_then(Value::as_u64) == Some(u64::from(VERSION));
+    if current && let Ok(job) = JobFile::deserialize(saved) {
+        check(&job)?;
+        return Ok(job);
+    }
+    serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name))
 }
 
 /// The program name of setup `s`: the job's name, with the setup's when the job has several.
@@ -1935,7 +2114,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     let mut listed = Vec::new();
     let mut canned: Option<(bool, usize)> = None;
     // The stock is checked against the model as it is now, and gives a stock zero its corner.
-    let shape = if needs_stock(setup.stock.kind, setup.zero.mode) { Some(setup_stock(host, job, s)?) } else { None };
+    let shape = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
     let zero = zero::current_with(host, &setup.zero, shape.as_ref())?;
     // What the setup sheet lists beside the program: every operation, the skipped ones too.
     let mut sheet_operations = Vec::new();
@@ -2119,7 +2298,37 @@ pub(crate) fn post_label(post: &str) -> &str {
 }
 
 /// A length for the tree: at most three decimals, no trailing zeros, a decimal comma.
+///
+/// Written with whole numbers: Rust's `{:.3}` takes about 10,000 fuel a number in WebAssembly,
+/// and the panel's design-changed listener has 1,000,000 for all its rows. Rounds as `{:.3}` does
+/// (to the nearest thousandth); `mm_matches_the_formatter` checks it.
 pub(crate) fn mm(v: f64) -> String {
+    let scaled = v * 1000.0;
+    // A product that lands on a half may come from a number just above or below it: the
+    // formatter, which rounds the number itself, decides those (rare) ones.
+    if !scaled.is_finite() || scaled.abs() >= 1.0e15 || (scaled - scaled.trunc()).abs() == 0.5 {
+        return mm_formatted(v);
+    }
+    let milli = scaled.round();
+    // Exact below 2^53; the bound above keeps it there.
+    #[allow(clippy::cast_possible_truncation)]
+    let milli = milli as i64;
+    let (whole, frac) = (milli.unsigned_abs() / 1000, milli.unsigned_abs() % 1000);
+    let mut text = String::with_capacity(12);
+    if milli < 0 {
+        text.push('-');
+    }
+    text.push_str(&whole.to_string());
+    if frac > 0 {
+        text.push(',');
+        let digits = format!("{frac:03}");
+        text.push_str(digits.trim_end_matches('0'));
+    }
+    text
+}
+
+/// [`mm`] through Rust's formatter, for numbers too large for whole thousandths.
+pub(crate) fn mm_formatted(v: f64) -> String {
     let text = format!("{:.3}", v);
     let text = text.trim_end_matches('0').trim_end_matches('.');
     let text = if text == "-0" { "0" } else { text };
@@ -2151,6 +2360,7 @@ fn zero_note(zero: &ZeroSetup) -> String {
     let which = match zero.mode {
         ZeroMode::ModelBox => "Modellkasten",
         ZeroMode::StockBox => "Rohteilkasten",
+        ZeroMode::PerAxis => "je Achse",
         ZeroMode::ModelOrigin | ZeroMode::Point | ZeroMode::Axes => return String::new(),
     };
     let side = |s: BoxSide| match s {
@@ -2159,6 +2369,15 @@ fn zero_note(zero: &ZeroSetup) -> String {
         BoxSide::Max => "max",
     };
     let c = zero.corner;
+    if zero.mode == ZeroMode::PerAxis {
+        let axis = |i: usize, s: BoxSide| match zero.from[i] {
+            AxisFrom::Stock => format!("Rohteil {}", side(s)),
+            AxisFrom::Model => format!("Modell {}", side(s)),
+            AxisFrom::Value => "gewählt".to_owned(),
+        };
+        let follows = if zero.follows && zero.uses_box() { ", folgt" } else { "" };
+        return format!(" ({which}: X {}, Y {}, Z {}{follows})", axis(0, c.x), axis(1, c.y), axis(2, c.z));
+    }
     let follows = match (zero.follows, zero.mode) {
         (false, _) => "",
         (true, ZeroMode::StockBox) => ", folgt dem Rohteil",
@@ -2387,7 +2606,15 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
         form.insert("zero_y".into(), json!(setup.zero.at[1]));
         form.insert("zero_z".into(), json!(setup.zero.at[2]));
     }
-    if is_box(setup.zero.mode) {
+    if setup.zero.mode == ZeroMode::PerAxis {
+        for (i, (from, at)) in ["zero_from_x", "zero_from_y", "zero_from_z"].into_iter().zip(["zero_x", "zero_y", "zero_z"]).enumerate() {
+            form.insert(from.into(), json!(setup.zero.from[i]));
+            if setup.zero.from[i] == AxisFrom::Value {
+                form.insert(at.into(), json!(setup.zero.at[i]));
+            }
+        }
+    }
+    if setup.zero.uses_box() {
         form.insert("box_x".into(), json!(setup.zero.corner.x));
         form.insert("box_y".into(), json!(setup.zero.corner.y));
         form.insert("box_z".into(), json!(setup.zero.corner.z));

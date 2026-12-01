@@ -71,6 +71,10 @@ pub struct ViewState {
     pub simulate: bool,
     /// Operation numbers the user hid.
     pub hidden: BTreeSet<usize>,
+    /// The setup's toolpaths at all; off shows only the part, the stock and the zero.
+    pub toolpaths: bool,
+    /// Arrows along each cut in its direction of travel.
+    pub arrows: bool,
     /// The 3D view (0.35) instead of the flat projection: the part in its stock, turned by dragging.
     pub three_d: bool,
     pub orbit: Orbit,
@@ -89,6 +93,8 @@ impl Default for ViewState {
             show_model: true,
             simulate: false,
             hidden: BTreeSet::new(),
+            toolpaths: true,
+            arrows: true,
             // The 3D view first: the part in its stock reads at a glance (FCam-Fenster 0.38).
             three_d: true,
             orbit: Orbit::ISO,
@@ -256,6 +262,9 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
         {
             state.three_d = true;
         }
+        ui.checkbox(&mut state.toolpaths, t!("Toolpaths")).on_hover_text(t!("all toolpaths of the setup; the boxes below show or hide single operations"));
+        ui.add_enabled(state.toolpaths, egui::Checkbox::new(&mut state.arrows, t!("Direction")))
+            .on_hover_text(t!("arrows along each cut in the direction the tool travels"));
         ui.checkbox(&mut state.rapids, t!("Rapids"));
         ui.add_enabled(state.projection == Projection::Top && !state.three_d, egui::Checkbox::new(&mut state.cutter_width, t!("Cutter width")))
             .on_hover_text(t!("each cut as wide as its cutter: roughly what the operation removes"));
@@ -343,7 +352,14 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
     }
     if state.three_d {
         let stock_left = simulation.and_then(|s| s.mesh.as_ref()).map(|m| (m.positions.as_slice(), m.triangles.as_slice()));
-        let shown = view3d::Shown { hidden: &state.hidden, rapids: state.rapids, show_model: state.show_model, stock_left };
+        let shown = view3d::Shown {
+            hidden: &state.hidden,
+            rapids: state.rapids,
+            show_model: state.show_model,
+            toolpaths: state.toolpaths,
+            arrows: state.arrows,
+            stock_left,
+        };
         let fit = Fit::new(view3d::bounds(paths, state.orbit, &shown), rect, state.zoom, state.pan);
         painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
         view3d::draw(&painter, &fit, state.orbit, paths, &shown, hovered_op, ui.visuals().text_color());
@@ -366,7 +382,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut ViewState, paths: Option<&Paths>) -> 
     if let Some(stock) = &paths.stock {
         draw_stock(&painter, &fit, state.projection, stock, ui.visuals().text_color());
     }
-    for op in paths.operations.iter().filter(|op| !state.hidden.contains(&op.number)) {
+    for op in paths.operations.iter().filter(|op| state.toolpaths && !state.hidden.contains(&op.number)) {
         let faded = hovered_op.is_some_and(|n| n != op.number);
         draw_operation(&painter, &fit, state, op, faded);
     }
@@ -539,6 +555,53 @@ fn draw_stock(painter: &egui::Painter, fit: &Fit, projection: Projection, stock:
     }
 }
 
+/// Screen points apart that direction arrows are set along a cut.
+pub const ARROW_SPACING: f32 = 80.0;
+
+/// Where direction arrows go along a run drawn through `points` (screen): every `spacing` points
+/// of its length, starting half a spacing in, and one in the middle of a run shorter than that;
+/// each with its unit direction of travel there. Steps shorter than half a point are skipped.
+pub fn arrow_marks(points: &[Pos2], spacing: f32) -> Vec<(Pos2, Vec2)> {
+    let steps: Vec<(Pos2, Vec2, f32)> = points
+        .windows(2)
+        .filter_map(|w| {
+            let d = w[1] - w[0];
+            let len = d.length();
+            (len > 0.5).then(|| (w[0], d / len, len))
+        })
+        .collect();
+    let total: f32 = steps.iter().map(|s| s.2).sum();
+    if total <= 0.0 {
+        return Vec::new();
+    }
+    let mut at = if total < spacing { total / 2.0 } else { spacing / 2.0 };
+    let mut marks = Vec::new();
+    let mut walked = 0.0;
+    for (start, dir, len) in steps {
+        while at <= walked + len && marks.len() < 2000 {
+            marks.push((start + dir * (at - walked), dir));
+            at += spacing;
+        }
+        walked += len;
+    }
+    marks
+}
+
+/// A filled arrowhead at `tip`, pointing along `dir` (a unit vector), `size` points long.
+pub fn arrowhead(painter: &egui::Painter, tip: Pos2, dir: Vec2, size: f32, colour: Color32) {
+    let back = tip - dir * size;
+    let side = Vec2::new(-dir.y, dir.x) * (size * 0.45);
+    painter.add(Shape::convex_polygon(vec![tip, back + side, back - side], colour, Stroke::NONE));
+}
+
+/// The arrows of one cut drawn through `points`, half a head ahead of each mark so the head sits
+/// on the path.
+pub fn draw_arrows(painter: &egui::Painter, points: &[Pos2], colour: Color32) {
+    for (at, dir) in arrow_marks(points, ARROW_SPACING) {
+        arrowhead(painter, at + dir * 4.0, dir, 8.0, colour);
+    }
+}
+
 fn draw_operation(painter: &egui::Painter, fit: &Fit, state: &ViewState, op: &PathOperation, faded: bool) {
     let mut c = colour(op.number);
     if faded {
@@ -562,6 +625,9 @@ fn draw_operation(painter: &egui::Painter, fit: &Fit, state: &ViewState, op: &Pa
         if state.cutter_width && state.projection == Projection::Top && diameter > 0.0 {
             let width = (diameter * fit.scale) as f32;
             painter.line(points.clone(), Stroke::new(width, c.gamma_multiply(0.18)));
+        }
+        if state.arrows {
+            draw_arrows(painter, &points, c);
         }
         painter.line(points, Stroke::new(1.5, c));
     }

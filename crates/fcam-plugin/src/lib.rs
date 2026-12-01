@@ -18,6 +18,7 @@ mod job;
 mod library;
 mod machines;
 mod model;
+mod open_start;
 mod panel;
 pub use panel::Cell as PanelCell;
 mod preview;
@@ -169,6 +170,26 @@ pub trait Host {
         Ok(())
     }
 
+    /// [`Host::set_panel_data`] with cells it may keep, so a host that hands them on as they are
+    /// need not copy them.
+    fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, PanelCell)>) -> Result<(), EntryError> {
+        self.set_panel_data(panel, &cells)
+    }
+
+    /// Writes FCam's cache file `name` in the open design (`storage.put-blob` with `cache`, part
+    /// of the run's undo step). A host without design files keeps nothing.
+    fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), EntryError> {
+        let _ = (name, data);
+        Ok(())
+    }
+
+    /// Up to `len` bytes of FCam's file `name` from `offset` (`storage.get-blob`); empty past its
+    /// end. `None`: this host keeps no files.
+    fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        let _ = (name, offset, len);
+        Ok(None)
+    }
+
     /// Empties panel `panel`: `craft:plugin/ui.clear-data` on `wasm32`.
     fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
         let _ = panel;
@@ -193,7 +214,7 @@ pub(crate) const OPEN_FORM: &str = "forms.open";
 /// (what `job`'s `edit` form sends back).
 pub(crate) const REPLACE: &str = "replace";
 /// The selection fields an operation keeps with its record.
-const PICK_FIELDS: &[&str] = &[selection::PICKS, selection::DEPTH_AT];
+const PICK_FIELDS: &[&str] = &[selection::PICKS, selection::DEPTH_AT, selection::START_AT];
 
 /// The host call that writes into the granted folder (`job::CAM_GRANT`).
 const WRITE_FILE: &str = "files.write-file";
@@ -283,8 +304,120 @@ pub fn explain(entry: &str, e: &EntryError) -> String {
     dialog::explain(entry, e)
 }
 
-/// Runs `entry` with `params` (a JSON object), reading the design through `host`.
+/// Runs `entry` with `params` (a JSON object), reading the design through `host`. An entry that
+/// changed FCam's document then shows the jobs in FCam's panel and keeps its rows for the
+/// panel's listener ([`panel::jobs::after_change`]).
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
+    let mut tracked = Tracked { host, wrote: false, preview: None };
+    let reply = execute_entry(&mut tracked, entry, params)?;
+    if tracked.wrote {
+        // The change itself succeeded; a panel that cannot be shown or kept leaves it standing,
+        // and the listener then builds the rows itself.
+        let _ = panel::jobs::after_change(tracked.host);
+    }
+    Ok(reply)
+}
+
+/// The command that tells a run whether it is the form's live preview (SolidCraft 0.53).
+pub(crate) const PREVIEW: &str = "plugin.preview";
+/// How a file read in the form's preview fails (the preview has no folder grants).
+pub(crate) const PREVIEW_READS: &str = "die Vorschau im Formular hat keine Ordnerfreigabe und liest nicht ";
+
+/// A host that notes whether a run wrote FCam's document (`storage.patch`), and keeps the form's
+/// live preview away from files.
+///
+/// SolidCraft 0.53 previews an edit entry while its form is open: a dry run on a scratch copy of
+/// the design, with none of the plugin's folder grants. A file read or write there fails the whole
+/// preview ("Vorschau: … permission denied: files.read:cam"), even when FCam takes the error. So
+/// the first file access asks `plugin.preview` once; in a preview no file is asked for. A read
+/// fails with [`PREVIEW_READS`], not as a missing file, so the preview never refuses for an empty
+/// machine list or tool library that is really there; a write is dropped with the rest of the
+/// scratch run. Run itself runs with the grants and is not touched.
+struct Tracked<'a> {
+    host: &'a mut dyn Host,
+    wrote: bool,
+    /// Whether this run is the form's preview; asked at the first file access.
+    preview: Option<bool>,
+}
+
+impl Tracked<'_> {
+    fn previewing(&mut self) -> bool {
+        let host = &mut self.host;
+        *self
+            .preview
+            .get_or_insert_with(|| host.run(PREVIEW, json!({})).ok().and_then(|r| r.get("preview").and_then(Value::as_bool)).unwrap_or(false))
+    }
+}
+
+impl Host for Tracked<'_> {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        let reply = self.host.run(command, args)?;
+        if command == "storage.patch" {
+            self.wrote = true;
+        }
+        Ok(reply)
+    }
+
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        if self.previewing() {
+            return Ok(());
+        }
+        self.host.write_file(grant, path, data)
+    }
+
+    fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        if self.previewing() {
+            return Err(EntryError::host(job::READ_FILE, format!("{PREVIEW_READS}`{grant}/{path}`; „Ausführen“ liest sie")));
+        }
+        self.host.read_file(grant, path)
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.document_part(offset, len)
+    }
+
+    fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
+        self.host.open_form(entry, params)
+    }
+
+    fn progress(&mut self, fraction: f32, message: &str) {
+        self.host.progress(fraction, message);
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.host.cancelled()
+    }
+
+    fn design_token(&mut self) -> Option<Value> {
+        self.host.design_token()
+    }
+
+    fn set_panel_data(&mut self, panel: &str, cells: &[(String, PanelCell)]) -> Result<(), EntryError> {
+        self.host.set_panel_data(panel, cells)
+    }
+
+    fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, PanelCell)>) -> Result<(), EntryError> {
+        self.host.set_panel_cells(panel, cells)
+    }
+
+    fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), EntryError> {
+        self.host.put_blob(name, data)
+    }
+
+    fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.get_blob(name, offset, len)
+    }
+
+    fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        self.host.clear_panel(panel)
+    }
+
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        self.host.show_panel(panel, visible)
+    }
+}
+
+fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let mut save = true;
     let mut replace: Option<usize> = None;
@@ -323,7 +456,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
                 }
-                for key in [selection::DEPTH_AT, selection::TOP_AT] {
+                for key in [selection::DEPTH_AT, selection::TOP_AT, selection::START_AT] {
                     if let Some(picked) = fields.get_mut(key) {
                         turn.turn_value(picked);
                     }
@@ -352,6 +485,13 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                     })?
                 {
                     fields.insert("top_z".into(), json!(z));
+                }
+                // Where an open contour begins, likewise as model X and Y.
+                if TOP_PICK_ENTRIES.contains(&entry)
+                    && let Some([x, y]) = selection::start_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?
+                {
+                    fields.insert("start_x".into(), json!(x));
+                    fields.insert("start_y".into(), json!(y));
                 }
             }
             if entry == "setup" {
@@ -454,10 +594,17 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
     if fields.remove("zero_from_selection").is_some_and(|v| v != Value::Bool(false) && !v.is_null()) {
         return Err(refuse("zero_from_selection", "den Nullpunkt im Feld „Nullpunkt“ anklicken (Flächen, Kanten, Skizzenpunkt oder Kreis)"));
     }
-    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(selection::zero_pick(host, fields)?) {
+    if let Some(orientation) = selection::orientation_pick(host, fields)? {
+        fields.insert("orientation".into(), json!(orientation));
+    }
+    let picked = selection::zero_pick(host, fields)?;
+    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(picked) {
         if let Some(v) = value {
             fields.insert(key.into(), json!(v));
         }
+    }
+    if picked.iter().any(Option::is_some) {
+        fields.insert("zero_picked".into(), json!(picked.map(|v| v.is_some())));
     }
     Ok(())
 }
@@ -592,6 +739,8 @@ const SKETCH_ENTRY_KEYS: &[&str] = &[
     "complete",
     "close_open",
     "open_side",
+    "start_x",
+    "start_y",
     "stepdown",
     "stepover",
     "side",
@@ -808,6 +957,7 @@ pub(crate) fn contour_open_plan(
     paths: &[fcam_core::OpenPath],
     side: fcam_core::OpenSide,
     leads: &fcam_core::Leads,
+    from_start: bool,
 ) -> Result<Planned, EntryError> {
     use fcam_core::OpenSide;
     let tool = input.tool.tool(ToolKind::FlatEndmill)?;
@@ -817,7 +967,10 @@ pub(crate) fn contour_open_plan(
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
+    // From a start point ("Start bei") the cut runs along the chain as turned to begin there, the
+    // side seen that way; otherwise "Gleichlauf" picks the way (left forward is climb).
     let reverse = match side {
+        _ if from_start => false,
         OpenSide::On => false,
         OpenSide::Left => !input.climb,
         OpenSide::Right => input.climb,
@@ -838,6 +991,17 @@ pub(crate) fn contour_open_plan(
     };
     let path = fcam_core::contour_open(paths, &tool, &params, leads, &cut)?;
     let name = finish_name(input.name.unwrap_or_else(|| "Open contour".into()), input.finish);
+    let side_name = match side {
+        OpenSide::Left => "left",
+        OpenSide::Right => "right",
+        OpenSide::On => "on",
+    };
+    // Whether the cut climbs, as it comes out: from a start point it follows from the side.
+    let climb = match side {
+        OpenSide::On => None,
+        _ if from_start => Some(side == OpenSide::Left),
+        _ => Some(input.climb),
+    };
     let job = Job {
         name,
         tool,
@@ -847,7 +1011,15 @@ pub(crate) fn contour_open_plan(
         canned_cycles: None,
         work_offset: input.work_offset,
     };
-    plan_one(job, path, &cut.heights)
+    let mut planned = plan_one(job, path, &cut.heights)?;
+    planned.extra.insert("open_side".into(), json!(side_name));
+    if let Some(climb) = climb {
+        planned.extra.insert("climb".into(), json!(climb));
+    }
+    if from_start {
+        planned.extra.insert("from_start".into(), json!(true));
+    }
+    Ok(planned)
 }
 
 /// A contour in work coordinates (mm): the part's outline as a polygon or as regions.
@@ -1274,13 +1446,35 @@ impl Flat {
         let Some(z) = self.bottom_z.take() else { return Ok(()) };
         let depth = self.top.unwrap_or(default_top) - (z - zero_z);
         if !(depth.is_finite() && depth > 1e-9) {
+            // Both heights as model Z, and whether the top was left empty (then the entry's own
+            // top holds: the sketch plane, or the work zero), so that case is told apart from a
+            // top picked or typed too low.
+            let top_z = self.top.unwrap_or(default_top) + zero_z;
+            let (whence, then) =
+                if self.top.is_some() { ("der Oberkante", "") } else { ("der vorgegebenen Oberkante", " („Oberkante bei“ ist leer)") };
             return Err(refuse(
                 selection::DEPTH_AT,
-                "die gewählte Tiefe liegt nicht unter der Oberkante; eine tiefere Fläche, Kante oder einen Punkt wählen",
+                format!(
+                    "die gewählte Tiefe Z {} liegt nicht unter {whence} Z {}{then}; eine tiefere Fläche, Kante oder einen Punkt wählen oder die Oberkante höher wählen",
+                    job::mm(z),
+                    job::mm(top_z)
+                ),
             ));
         }
         self.depth = depth;
         Ok(())
+    }
+
+    /// The top a cut on `plane` (work Z: the sketch plane, or the height of the picked edges or
+    /// faces) runs from when "Oberkante bei" and "Oberkante Z" are empty: `plane`, unless "Tiefe
+    /// bis" was picked on that plane itself (within 0.001 mm), as on the floor beside a boss whose
+    /// base edges were picked. Then the plane is the floor and the cut runs from `part_top` (work
+    /// Z, the highest point of the design) down to it. Such a pick was refused before, so no kept
+    /// operation changes. Resolves a picked top first.
+    pub(crate) fn top_over(&mut self, plane: f64, part_top: f64, zero_z: f64) -> Result<f64, EntryError> {
+        self.resolve_top(zero_z)?;
+        let floor = self.top.is_none() && self.bottom_z.is_some_and(|z| ((z - zero_z) - plane).abs() <= 0.001);
+        Ok(if floor && part_top > plane + 1e-9 { part_top } else { plane })
     }
 
     /// Turns a picked top (`top_z`, model Z) into `top` (work Z), the work zero at model Z
@@ -1601,6 +1795,23 @@ mod guest {
             ui::set_data(panel, &updates).map_err(|e| super::EntryError::host("ui.set-data", describe(&e)))
         }
 
+        fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, panel::Cell)>) -> Result<(), super::EntryError> {
+            let updates: Vec<Datum> = cells.into_iter().map(|(path, cell)| Datum { path, value: owned(cell) }).collect();
+            ui::set_data(panel, &updates).map_err(|e| super::EntryError::host("ui.set-data", describe(&e)))
+        }
+
+        fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), super::EntryError> {
+            craft::plugin::storage::put_blob(name, data, true, false)
+                .map(|_| ())
+                .map_err(|e| super::EntryError::host("storage.put-blob", describe(&e)))
+        }
+
+        fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, super::EntryError> {
+            craft::plugin::storage::get_blob(Some(super::PLUGIN_ID), name, offset, len)
+                .map(Some)
+                .map_err(|e| super::EntryError::host("storage.get-blob", describe(&e)))
+        }
+
         fn clear_panel(&mut self, panel: &str) -> Result<(), super::EntryError> {
             ui::clear_data(panel).map_err(|e| super::EntryError::host("ui.clear-data", describe(&e)))
         }
@@ -1621,6 +1832,17 @@ mod guest {
             panel::Cell::Number(x) => Cell::Number(*x),
             panel::Cell::Text(t) => Cell::Text(t.clone()),
             panel::Cell::GeometryRef(r) => Cell::GeometryRef(r.clone()),
+        }
+    }
+
+    fn owned(cell: panel::Cell) -> Cell {
+        match cell {
+            panel::Cell::None => Cell::None,
+            panel::Cell::Flag(b) => Cell::Flag(b),
+            panel::Cell::Integer(i) => Cell::Integer(i),
+            panel::Cell::Number(x) => Cell::Number(x),
+            panel::Cell::Text(t) => Cell::Text(t),
+            panel::Cell::GeometryRef(r) => Cell::GeometryRef(r),
         }
     }
 
@@ -2249,13 +2471,19 @@ mod tests {
                             let known = ["profile", "edge", "face", "body", "sketch_point", "sketch_curve"];
                             assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
                         }
-                        assert!(
-                            key == selection::PICKS || key == selection::DEPTH_AT || key == selection::TOP_AT,
-                            "{name}: the selection fields are `{}`, `{}` and `{}`",
-                            selection::PICKS,
-                            selection::DEPTH_AT,
-                            selection::TOP_AT
-                        );
+                        let fields = [selection::PICKS, selection::DEPTH_AT, selection::TOP_AT, selection::START_AT, selection::ORIENTATION_FACE]
+                            .into_iter()
+                            .chain(selection::ZERO_AXIS_PICKS)
+                            .collect::<Vec<_>>();
+                        assert!(fields.contains(&key.as_str()), "{name}: the selection fields are {fields:?}");
+                        // Only `setup` resolves the face that sets its orientation.
+                        if key == selection::ORIENTATION_FACE || selection::ZERO_AXIS_PICKS.contains(&key.as_str()) {
+                            assert_eq!(name, "setup", "`{key}` is the setup entry's");
+                        }
+                        // Only the `sketch` entry resolves the top and the start.
+                        if key == selection::TOP_AT || key == selection::START_AT {
+                            assert!(TOP_PICK_ENTRIES.contains(&name), "{name}: `{key}` is the sketch entry's");
+                        }
                         &["minItems", "maxItems", "x-solidcraft-selection"]
                     }
                     _ => panic!("{name}.{key}: the dialog draws no {kind} field"),

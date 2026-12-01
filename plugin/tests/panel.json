@@ -6,7 +6,7 @@
   "expect": {"reply": {"result": {"rows": [
     {"id": "[\"job\",\"Platte\"]", "name": "Platte"},
     {"id": "[\"setup\",\"Platte\",\"Aufspannung 1\"]", "name": "Aufspannung 1"},
-    {"id": "[\"op\",\"Platte\",\"Aufspannung 1\",\"f918650f07b1f8d5\",0]", "name": "1 Rectangle contour"},
+    {"id": "[\"op\",\"Platte\",\"Aufspannung 1\",\"363b3a12e608fed3\",0]", "name": "1 Rectangle contour"},
     {"id": "[\"tool\",\"Platte\",1]", "name": "T1"}
   ]}}}
 }

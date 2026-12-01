@@ -1,5 +1,6 @@
 use super::{
     Item, Surface, body, curves, cylinders, depth_pick, edge_indices, fill, fill_model_edges, picked, plane_faces, positions, profiles, sketch,
+    start_pick,
 };
 use crate::testhost::Storage;
 use crate::{EntryError, Host, execute_with};
@@ -46,7 +47,7 @@ impl Host for Picks {
                 self.calls.push(command.into());
                 Ok(json!({"body": params["body"], "edges": [
                     {"index": 3, "name": "a|b", "mid": [0, 15, 20], "length": 30, "start": [0, 0, 20], "end": [0, 30, 20]},
-                    {"index": 5, "name": "c|d", "mid": [25, 15, 20], "length": 31.4159, "start": [25, 15, 20], "end": [25, 15, 20]},
+                    {"index": 5, "name": "c|d", "mid": [15, 15, 20], "length": 31.365_175_761_189_764, "start": [25, 15, 20], "end": [25, 15, 20]},
                     {"index": 7, "name": "e|f", "mid": [5, 5, 0], "length": 14.1421, "start": [0, 0, 0], "end": [10, 10, 0]}]}))
             }
             // Sketch 10 on a plane at Z 20: point p1, and circle c2 around p2.
@@ -200,21 +201,34 @@ fn the_setup_takes_its_work_zero_axis_by_axis_from_faces_edges_points_and_circle
     // Nothing picked: the typed zero.
     run(&mut host, json!([])).unwrap();
     assert_eq!(zero(&host), json!([1.0, 2.0, 3.0]));
-    // Refused on the selection field: a line, Z twice, a slanted face, a slanted or round edge, a cylinder, a body.
+    // The rim of the Ø10 hole (a whole circle round X20 Y15 at Z20): its centre. Its length is
+    // the polyline's, as SolidCraft 0.53 gives it for a Ø10 circle.
+    run(&mut host, json!([edge(5)])).unwrap();
+    assert_eq!(zero(&host), json!([20.0, 15.0, 20.0]));
+    // The hole's wall: its axis gives X and Y; Z stays as typed.
+    run(&mut host, json!([face(6)])).unwrap();
+    assert_eq!(zero(&host), json!([20.0, 15.0, 3.0]));
+    // The top face and an edge on it both give Z20: the same number twice is the corner, not a clash.
+    run(&mut host, json!([face(0), edge(3)])).unwrap();
+    assert_eq!(zero(&host), json!([0.0, 2.0, 20.0]));
+    // Refused on the selection field: a line, Z twice, a slanted face, a slanted edge, a body.
     for geometry in [
         json!([{"type": "external_sketch_curve", "sketch": 10, "id": "c4"}]),
-        json!([face(0), edge(3)]),
         json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}, {"type": "external_sketch_point", "sketch": 10, "id": "p2"}]),
         json!([face(2)]),
         json!([edge(7)]),
-        json!([edge(5)]),
-        json!([face(6)]),
         json!([{"type": "body", "body": "Body1"}]),
     ] {
         let e = run(&mut host, geometry.clone()).unwrap_err();
         assert_eq!(e.field, "geometry", "{geometry}: {e:?}");
     }
-    assert!(run(&mut host, json!([face(0), face(0)])).unwrap_err().reason.contains("Z ist durch zwei"));
+    // The front face is at Y0, point p1 at Y5: two different Y.
+    let clash = run(&mut host, json!([face(1), {"type": "external_sketch_point", "sketch": 10, "id": "p1"}])).unwrap_err();
+    assert!(clash.reason.contains("Y ist durch zwei Auswahlen verschieden"), "{clash:?}");
+
+    // The picked axes are marked, so a pick wins over a box for its axis.
+    run(&mut host, json!([face(0)])).unwrap();
+    assert_eq!(host.storage.job("Platte")["setups"][0]["zero"]["mode"], "axes");
     // The old option would read `selection.get`, which a read entry may not run on 0.44.
     let e = execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "zero_from_selection": true}"#).unwrap_err();
     assert_eq!(e.field, "zero_from_selection");
@@ -466,4 +480,92 @@ fn edit_outside_the_app_says_how_a_script_changes_the_operation() {
     assert!(e.reason.contains("replace: 1"), "{e:?}");
     let e = run(&mut host, "job", json!({"job": "Platte", "kind": "edit", "number": 2})).unwrap_err();
     assert_eq!(e.field, "number");
+}
+
+#[test]
+fn the_start_is_where_an_edge_was_clicked_or_a_sketch_point() {
+    let at = |pick: Value| {
+        let mut host = picks(json!([]));
+        let mut f = fields(json!({"start_at": pick}));
+        let out = start_pick(&mut host, "sketch", &mut f);
+        assert!(!f.contains_key("start_at"), "the pick field is used up");
+        out
+    };
+    // An edge: the point it was clicked at, near the end meant.
+    assert_eq!(at(json!([{"type": "edge", "body": "Body1", "index": 3, "point": [58.0, 70.0, 10.0]}])).unwrap(), Some([58.0, 70.0]));
+    // A sketch point: its position (p1 of sketch 10 is at model X5 Y5).
+    assert_eq!(at(json!([{"type": "external_sketch_point", "sketch": 10, "id": "p1"}])).unwrap(), Some([5.0, 5.0]));
+    assert_eq!(at(json!([])).unwrap(), None);
+    // An edge without its click point, a face, two picks: refused on the start field.
+    let edge = json!({"type": "edge", "body": "Body1", "index": 3});
+    for pick in [json!([edge.clone()]), json!([{"type": "face", "body": "Body1", "index": 0}]), json!([edge.clone(), edge])] {
+        assert_eq!(at(pick.clone()).unwrap_err().field, "start_at", "{pick}");
+    }
+}
+
+/// FCam 0.43.9: the face clicked in "Bearbeitungsfläche" sets where the tool comes from: the side
+/// the face looks to.
+#[test]
+fn a_picked_face_sets_the_side_the_tool_comes_from() {
+    let face = |index: u64| json!([{"type": "face", "body": "Body1", "index": index}]);
+    let mut host = picks(json!([]));
+    let run = |host: &mut Picks, picked: Value| {
+        let params = json!({"job": "Platte", "new": true, "zero": "model_origin", "orientation": "+z", "orientation_face": picked}).to_string();
+        execute_with(host, "setup", &params)
+    };
+    // The front face looks to −Y: the tool comes from −Y, whatever the form's list said.
+    run(&mut host, face(1)).unwrap();
+    assert_eq!(host.storage.job("Platte")["setups"][0]["orientation"], "-y");
+    // The top face: from above, the default, which the job file leaves out.
+    run(&mut host, face(0)).unwrap();
+    assert!(host.storage.job("Platte")["setups"][0]["orientation"].is_null());
+    // A slanted face, a round one and two faces are refused on the field.
+    for picked in [face(2), face(6), json!([{"type": "face", "body": "Body1", "index": 0}, {"type": "face", "body": "Body1", "index": 1}])] {
+        let e = run(&mut host, picked.clone()).unwrap_err();
+        assert_eq!(e.field, "orientation_face", "{picked}: {e:?}");
+    }
+}
+
+#[test]
+fn a_closed_edge_is_a_circle_only_when_its_length_fits_the_diameter() {
+    // SolidCraft 0.53's Ø10 boss at X12 Y7: start, half way round, polyline length.
+    let (start, mid) = ([16.089_340_965_789_887, 9.877_028_061_300_87, 3.0], [7.910_659_034_210_11, 4.122_971_938_699_134, 3.0]);
+    let centre = super::circle_centre(start, mid, 31.365_175_761_189_764).expect("a circle");
+    assert!((centre[0] - 12.0).abs() < 1e-9 && (centre[1] - 7.0).abs() < 1e-9 && centre[2] == 3.0, "{centre:?}");
+    // A closed square 10 × 10 from one corner to the opposite one: 40 mm round, not π · 14.1.
+    assert_eq!(super::circle_centre([0.0, 0.0, 0.0], [10.0, 10.0, 0.0], 40.0), None);
+    // Longer than the circle through the two points, or the two points one: no circle.
+    assert_eq!(super::circle_centre(start, mid, 33.0), None);
+    assert_eq!(super::circle_centre(start, start, 31.4), None);
+}
+
+/// FCam 0.43.9: one field per axis. What is picked there gives only that axis, so an edge (which
+/// fixes two axes) or a point sets just the one the field names.
+#[test]
+fn each_axis_takes_its_own_pick() {
+    let face = |index: u64| json!([{"type": "face", "body": "Body1", "index": index}]);
+    let edge = |index: u64| json!([{"type": "edge", "body": "Body1", "index": index}]);
+    let mut host = picks(json!([]));
+    let run = |host: &mut Picks, picks: Value| {
+        let mut params = json!({"job": "Platte", "new": true, "zero": "axes", "zero_x": 1, "zero_y": 2, "zero_z": 3});
+        for (k, v) in picks.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        execute_with(host, "setup", &params.to_string())
+    };
+    let zero = |host: &Picks| host.storage.job("Platte")["setups"][0]["zero"]["at"].clone();
+    // X from the edge along Y at X0 Z20 (its Z is not taken), Y from the front face at Y0, Z
+    // stays as typed.
+    run(&mut host, json!({"zero_pick_x": edge(3), "zero_pick_y": face(1)})).unwrap();
+    assert_eq!(zero(&host), json!([0.0, 0.0, 3.0]));
+    // Z from the hole's rim: its centre's Z only.
+    run(&mut host, json!({"zero_pick_z": edge(5)})).unwrap();
+    assert_eq!(zero(&host), json!([1.0, 2.0, 20.0]));
+    // The front face gives no Z; two picks in one axis field are refused there.
+    assert_eq!(run(&mut host, json!({"zero_pick_z": face(1)})).unwrap_err().field, "zero_pick_z");
+    let two = json!([{"type": "face", "body": "Body1", "index": 0}, {"type": "face", "body": "Body1", "index": 1}]);
+    assert_eq!(run(&mut host, json!({"zero_pick_x": two})).unwrap_err().field, "zero_pick_x");
+    // The common field and an axis field that disagree on X are refused.
+    let clash = run(&mut host, json!({"geometry": face(6), "zero_pick_x": edge(3)})).unwrap_err();
+    assert_eq!(clash.field, "zero_pick_x", "{clash:?}");
 }

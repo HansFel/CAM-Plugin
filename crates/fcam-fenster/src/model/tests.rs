@@ -376,3 +376,80 @@ fn renumbering_a_tool_asks_fcam_for_its_owner_and_says_how_many_operations_follo
     assert!(!library.edits() && library.touches_files());
     assert_eq!(library.done(&json!({"renumbered": {"operations": []}})), "tool library: T1 is now T2");
 }
+
+#[test]
+fn a_library_tool_is_missing_the_same_in_the_job_or_its_machine_or_its_number_taken() {
+    let tool = |number: u32, line: &str| ToolRow { number, line: line.into(), ..Default::default() };
+    let drill = tool(5, "T5 Bohrer Ø5");
+    let mut job = Job { name: "J".into(), tools: vec![tool(1, "T1 Fräser Ø6")], ..Default::default() };
+    assert_eq!(in_job(&drill, &job, &[]), InJob::Missing);
+    job.tools.push(drill.clone());
+    assert_eq!(in_job(&drill, &job, &[]), InJob::Same);
+    job.tools[1] = tool(5, "T5 Fräser Ø10");
+    assert_eq!(in_job(&drill, &job, &[]), InJob::Taken("T5 Fräser Ø10".into()));
+    // Not in the job, but in the tool set of the machine it runs on (named in any case).
+    job.tools.truncate(1);
+    job.machine = Some("haas".into());
+    let mut machine = MachineRow { name: "Haas".into(), line: "Haas".into(), tools: vec![drill.clone()], ..Default::default() };
+    assert_eq!(in_job(&drill, &job, std::slice::from_ref(&machine)), InJob::InMachine("Haas".into()));
+    machine.tools[0] = tool(5, "T5 Senker");
+    assert_eq!(in_job(&drill, &job, std::slice::from_ref(&machine)), InJob::Taken("T5 Senker".into()));
+    // The job's own tool counts first.
+    job.tools.push(drill.clone());
+    assert_eq!(in_job(&drill, &job, &[machine]), InJob::Same);
+}
+
+#[test]
+fn new_things_go_to_the_job_with_the_current_setup() {
+    let setup = |current| Setup { name: "A".into(), current, ..Default::default() };
+    let mut o = Overview::default();
+    assert!(current_job(&o).is_none());
+    o.jobs = vec![
+        Job { name: "kaputt".into(), error: Some("x".into()), ..Default::default() },
+        Job { name: "eins".into(), setups: vec![setup(false)], ..Default::default() },
+        Job { name: "zwei".into(), setups: vec![setup(true)], ..Default::default() },
+    ];
+    assert_eq!(current_job(&o).unwrap().name, "zwei");
+    o.jobs[2].setups[0].current = false;
+    assert_eq!(current_job(&o).unwrap().name, "eins", "else the first readable job");
+}
+
+#[test]
+fn a_setup_is_offered_the_library_tools_whose_numbers_are_free() {
+    let tool = |number: u32, line: &str| ToolRow { number, line: line.into(), ..Default::default() };
+    let library = vec![tool(1, "T1 Fräser Ø6"), tool(2, "T2 Bohrer Ø5"), tool(7, "T7 Fase 90°")];
+    // T1 is the setup's already (the same), T2 holds another tool there: only T7 is free.
+    let have = vec![tool(1, "T1 Fräser Ø6"), tool(2, "T2 Fräser Ø10")];
+    let offered: Vec<u32> = from_library(&library, &have).iter().map(|t| t.number).collect();
+    assert_eq!(offered, vec![7]);
+    assert_eq!(from_library(&library, &[]).len(), 3);
+}
+
+#[test]
+fn a_new_tool_opens_with_the_lowest_free_number_and_never_replaces_one() {
+    let tool = |number: u32| ToolRow { number, line: format!("T{number}"), ..Default::default() };
+    let form = new_tool_form(&[tool(1), tool(2), tool(4)], json!({"ziel": "library"}));
+    assert_eq!(form, json!({"ziel": "library", "action": "add", "number": 3}));
+    let form = new_tool_form(&[], json!({"ziel": "job", "job": "J"}));
+    assert_eq!((form["number"].as_u64(), form["job"].as_str()), (Some(1), Some("J")));
+}
+
+#[test]
+fn the_view_follows_the_current_setup_when_it_has_something_to_cut() {
+    let op = |skip| Operation { number: 1, name: "Kontur".into(), skip, ..Default::default() };
+    let setup = |name: &str, current, ops: Vec<Operation>| Setup { name: name.into(), current, operations: ops, ..Default::default() };
+    let mut o = Overview {
+        jobs: vec![Job {
+            name: "Platte".into(),
+            setups: vec![setup("A", false, vec![op(false)]), setup("B", true, vec![op(false)])],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(active_setup(&o), Some(("Platte".into(), "B".into())));
+    // Only skipped operations, or none: nothing to show.
+    o.jobs[0].setups[1].operations[0].skip = true;
+    assert_eq!(active_setup(&o), None);
+    o.jobs[0].setups[1].operations.clear();
+    assert_eq!(active_setup(&o), None);
+}

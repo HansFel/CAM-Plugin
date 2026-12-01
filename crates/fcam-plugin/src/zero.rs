@@ -61,6 +61,26 @@ pub(crate) enum ZeroMode {
     ModelBox,
     /// A corner of the stock's box (`box`); needs the stock (FCAM-STOCK).
     StockBox,
+    /// Each axis on its own (`from`): a side of the stock's or the model's box, or a picked or
+    /// typed coordinate.
+    PerAxis,
+}
+
+/// Where one axis of a [`ZeroMode::PerAxis`] zero comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum AxisFrom {
+    /// The side (`box`) of the setup's stock.
+    #[default]
+    Stock,
+    /// The side (`box`) of the model's box.
+    Model,
+    /// The coordinate in `at`: picked or typed.
+    Value,
+}
+
+fn all_stock(from: &[AxisFrom; 3]) -> bool {
+    *from == [AxisFrom::Stock; 3]
 }
 
 /// A setup's work zero: the mode, the resolved point, the box corner and whether it follows.
@@ -77,11 +97,35 @@ pub(crate) struct ZeroSetup {
     /// Recompute a box mode from the model before each program; the stored `at` is then only for
     /// display.
     pub(crate) follows: bool,
+    /// For [`ZeroMode::PerAxis`]: where each axis comes from.
+    #[serde(skip_serializing_if = "all_stock")]
+    pub(crate) from: [AxisFrom; 3],
 }
 
 impl Default for ZeroSetup {
     fn default() -> ZeroSetup {
-        ZeroSetup { mode: ZeroMode::ModelOrigin, at: [0.0; 3], corner: BoxCorner::default(), follows: false }
+        ZeroSetup { mode: ZeroMode::ModelOrigin, at: [0.0; 3], corner: BoxCorner::default(), follows: false, from: [AxisFrom::Stock; 3] }
+    }
+}
+
+impl ZeroSetup {
+    /// Whether the zero takes a box (the model's or the stock's) for at least one axis, so it can
+    /// follow the model.
+    pub(crate) fn uses_box(&self) -> bool {
+        match self.mode {
+            ZeroMode::ModelBox | ZeroMode::StockBox => true,
+            ZeroMode::PerAxis => self.from.iter().any(|f| *f != AxisFrom::Value),
+            ZeroMode::ModelOrigin | ZeroMode::Point | ZeroMode::Axes => false,
+        }
+    }
+
+    /// Whether the zero sits on the stock for at least one axis, so the stock must be resolved.
+    pub(crate) fn uses_stock(&self) -> bool {
+        match self.mode {
+            ZeroMode::StockBox => true,
+            ZeroMode::PerAxis => self.from.contains(&AxisFrom::Stock),
+            _ => false,
+        }
     }
 }
 
@@ -96,8 +140,8 @@ pub(crate) fn current(host: &mut dyn Host, zero: &ZeroSetup) -> Result<[f64; 3],
 pub(crate) fn current_with(host: &mut dyn Host, zero: &ZeroSetup, stock: Option<&StockShape>) -> Result<[f64; 3], EntryError> {
     match zero.mode {
         ZeroMode::ModelOrigin => Ok([0.0; 3]),
-        ZeroMode::ModelBox | ZeroMode::StockBox if zero.follows => resolve(host, zero, stock),
-        ZeroMode::Point | ZeroMode::Axes | ZeroMode::ModelBox | ZeroMode::StockBox => finite_at(zero.at),
+        ZeroMode::ModelBox | ZeroMode::StockBox | ZeroMode::PerAxis if zero.follows && zero.uses_box() => resolve(host, zero, stock),
+        ZeroMode::Point | ZeroMode::Axes | ZeroMode::ModelBox | ZeroMode::StockBox | ZeroMode::PerAxis => finite_at(zero.at),
     }
 }
 
@@ -115,6 +159,25 @@ pub(crate) fn resolve(host: &mut dyn Host, zero: &ZeroSetup, stock: Option<&Stoc
             let shape = stock.ok_or_else(|| refuse("zero", "der Nullpunkt am Rohteil-Kasten braucht den Rohteil der Aufspannung"))?;
             let (min, max) = shape.min_max();
             Ok(zero.corner.point(min, max))
+        }
+        ZeroMode::PerAxis => {
+            let model = if zero.from.contains(&AxisFrom::Model) { Some(model_box(host)?) } else { None };
+            let stock = match (zero.from.contains(&AxisFrom::Stock), stock) {
+                (false, _) => None,
+                (true, Some(shape)) => Some(shape.min_max()),
+                (true, None) => return Err(refuse("zero", "der Nullpunkt am Rohteil braucht den Rohteil der Aufspannung")),
+            };
+            let model = model.map(|(min, max)| zero.corner.point(min, max));
+            let stock = stock.map(|(min, max)| zero.corner.point(min, max));
+            let mut at = [0.0; 3];
+            for (i, slot) in at.iter_mut().enumerate() {
+                *slot = match zero.from[i] {
+                    AxisFrom::Value => zero.at[i],
+                    AxisFrom::Model => model.map_or(f64::NAN, |p| p[i]),
+                    AxisFrom::Stock => stock.map_or(f64::NAN, |p| p[i]),
+                };
+            }
+            finite_at(at)
         }
     }
 }

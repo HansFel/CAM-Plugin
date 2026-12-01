@@ -159,6 +159,63 @@ fn a_full_circle_becomes_an_island_of_the_pocket() {
 }
 
 #[test]
+fn picked_outlines_side_by_side_are_each_cut_not_one_the_island_of_the_other() {
+    // The 40 × 30 rectangle and beside it a circle of radius 25 around (100, 15) (start = end
+    // (125, 15), mid (75, 15), length 2π·25), larger than the rectangle. Up to 0.43.0 the largest
+    // loop was the outline and the rectangle its "island", so the outside contour cut the circle only.
+    let mut edges = rect_face_edges();
+    edges.push(json!({"index": 4, "name": "F9:side:c1|F9:top", "mid": [75.0, 15.0, 10.0],
+                       "length": 157.07963267948966, "start": [125.0, 15.0, 10.0], "end": [125.0, 15.0, 10.0]}));
+    let out = run(&mut host_with(edges), json!({"body": "Body1", "edges": "4, 0", "depth": 5, "tool_diameter": 6})).unwrap();
+    let ends = feed_ends(&gcode(&out));
+    // Ø6 outside: the rectangle's path at x −3 … 43, y −3 … 33; the circle's at radius 28.
+    let on_rect: Vec<_> = ends.iter().filter(|(x, _)| *x < 50.0).collect();
+    let on_circle: Vec<_> = ends.iter().filter(|(x, _)| *x > 50.0).collect();
+    assert!(!on_rect.is_empty() && !on_circle.is_empty(), "both outlines are cut: {ends:?}");
+    for (x, y) in &on_circle {
+        assert!(((x - 100.0).hypot(y - 15.0) - 28.0).abs() < 1e-3, "circle path at {x} {y}");
+    }
+    let min_x = on_rect.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+    let max_x = on_rect.iter().map(|e| e.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = on_rect.iter().map(|e| e.1).fold(f64::INFINITY, f64::min);
+    let max_y = on_rect.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        (min_x + 3.0).abs() < 1e-9 && (max_x - 43.0).abs() < 1e-9 && (min_y + 3.0).abs() < 1e-9 && (max_y - 33.0).abs() < 1e-9,
+        "rectangle path {min_x} {max_x} {min_y} {max_y}"
+    );
+    // A loop inside an outline stays its island, also when picked: the circle of radius 5 inside
+    // the rectangle is cut from outside the rectangle's pocket, never into it.
+    let mut edges = rect_face_edges();
+    edges.push(json!({"index": 4, "name": "F9:bore:side:0|Extrude1.end#2", "mid": [15.0, 15.0, 10.0],
+                       "length": 31.415927, "start": [25.0, 15.0, 10.0], "end": [25.0, 15.0, 10.0]}));
+    let out = run(&mut host_with(edges), json!({"body": "Body1", "edges": "0, 4", "kind": "pocket", "depth": 5, "tool_diameter": 6})).unwrap();
+    for (x, y) in feed_ends(&gcode(&out)) {
+        assert!((x - 20.0).hypot(y - 15.0) >= 8.0 - 1e-6, "the cut comes within the island at {x} {y}");
+    }
+}
+
+#[test]
+fn base_edges_picked_down_to_their_own_height_are_cut_from_the_top_of_the_part() {
+    // The rectangle's edges at Z 10 are the base of a boss; the design stands up to Z 25. "Tiefe
+    // bis" on Z 10 with "Oberkante bei" empty: from Z 25 down to Z 10, as top 25 and depth 15.
+    let tall = || {
+        let mut host = host_with(rect_face_edges());
+        host.replies
+            .insert("document.inspect".to_owned(), json!({"bodies": [{"name": "Body1", "bbox": {"min": [-60, -40, 0], "max": [60, 40, 25]}}]}));
+        host
+    };
+    let picked = run(&mut tall(), json!({"body": "Body1", "edges": "0", "bottom_z": 10, "tool_diameter": 6})).unwrap();
+    let typed = run(&mut tall(), json!({"body": "Body1", "edges": "0", "top": 25, "depth": 15, "tool_diameter": 6})).unwrap();
+    assert_eq!(gcode(&picked), gcode(&typed));
+    // A given top on the edges' height still refuses it, naming both heights.
+    let e = run(&mut tall(), json!({"body": "Body1", "edges": "0", "bottom_z": 10, "top": 10, "tool_diameter": 6})).unwrap_err();
+    assert_eq!(e.field, "depth_at");
+    // Where nothing stands above the edges there is no top to cut from: still refused.
+    let e = run(&mut host_with(rect_face_edges()), json!({"body": "Body1", "edges": "0", "bottom_z": 10, "tool_diameter": 6})).unwrap_err();
+    assert!(e.reason.contains("vorgegebenen Oberkante Z 10"), "{}", e.reason);
+}
+
+#[test]
 fn edges_at_two_heights_or_an_open_chain_are_refused() {
     // One edge at Z 11 among the Z 10 ones.
     let mut edges = rect_face_edges();
@@ -353,4 +410,158 @@ fn a_tessellated_arc_is_the_arc_of_the_cylinder_beside_it() {
     ] {
         assert!(cylinder_seg(&row, &wrong).is_none(), "{why}");
     }
+}
+
+/// The notch of CAM T2 (2026-12-01): its wall edges at Z 10 as `model.edges` gives them, and
+/// the walls as `model.faces` gives them (planes with outward normals, R7 cylinders).
+fn notch_host() -> Recorded {
+    let e = |index: usize, name: &str, a: [f64; 3], m: [f64; 3], b: [f64; 3], length: f64| json!({"index": index, "name": name, "start": a, "mid": m, "end": b, "length": length});
+    let edges = vec![
+        e(
+            9,
+            "F2:top|F6:side:l7",
+            [17.000000000759613, 93.00000000020086, 10.0],
+            [30.000000000188237, 93.00000000018781, 10.0],
+            [42.99999999961686, 93.00000000017478, 10.0],
+            25.99999999885725,
+        ),
+        e(
+            10,
+            "F2:top|F6:side:a9",
+            [17.000000000759613, 93.00000000020086, 10.0],
+            [12.050252532235602, 90.94974746846107, 10.0],
+            [10.000000000433161, 85.99999999996301, 10.0],
+            10.924719700397972,
+        ),
+        e(
+            11,
+            "F2:top|F6:side:l6",
+            [10.000000000269033, 70.00000000038695, 10.0],
+            [10.000000000351104, 78.00000000017496, 10.0],
+            [10.000000000433177, 85.999999999963, 10.0],
+            15.999999999576048,
+        ),
+        e(
+            12,
+            "F2:top|F6:side:l5",
+            [6.703260169160785e-11, 70.00000000038696, 10.0],
+            [5.000000000168027, 70.00000000038696, 10.0],
+            [10.000000000269022, 70.00000000038696, 10.0],
+            10.00000000020199,
+        ),
+        e(
+            18,
+            "F2:top|F6:side:l9",
+            [50.00000000007847, 70.00000000038696, 10.0],
+            [55.00000000007847, 70.00000000038696, 10.0],
+            [60.00000000007847, 70.00000000038696, 10.0],
+            10.0,
+        ),
+        e(
+            19,
+            "F2:top|F6:side:l8",
+            [49.99999999978231, 86.00000000002338, 10.0],
+            [49.999999999930395, 78.00000000020518, 10.0],
+            [50.00000000007847, 70.00000000038696, 10.0],
+            15.999999999636415,
+        ),
+        e(
+            20,
+            "F2:top|F6:side:a10",
+            [49.99999999978231, 86.00000000002338, 10.0],
+            [47.94974746803684, 90.94974746843924, 10.0],
+            [42.99999999961686, 93.00000000017478, 10.0],
+            10.924719700197207,
+        ),
+    ];
+    let mut host = host_with(edges);
+    let plane = |name: &str, n: [f64; 2]| json!({"name": name, "surface_type": "plane", "exact": true, "plane_normal": [n[0], n[1], 0.0]});
+    let cylinder = |name: &str, c: [f64; 2], r: f64| json!({"name": name, "surface_type": "cylinder", "exact": true, "cylinder": {"axis": [0.0, 0.0, 1.0], "origin": [c[0], c[1], 10.0], "radius": r}});
+    host.replies.insert(
+        "model.faces".into(),
+        json!({"body": "Body1", "faces": [
+            {"name": "F2:top", "surface_type": "plane", "exact": true, "plane_normal": [0.0, 0.0, 1.0]},
+            plane("F6:side:l5", [0.0, -1.0]),
+            plane("F6:side:l6", [1.0, -1.0259015859320583e-11]),
+            cylinder("F6:side:a9", [17.00000000069589, 85.99999999993813], 7.000000000262729),
+            plane("F6:side:l7", [-1.0029584001362234e-12, -1.0]),
+            cylinder("F6:side:a10", [42.99999999962414, 86.00000000001661], 7.000000000158175),
+            plane("F6:side:l8", [-1.0, -1.8510082356181084e-11]),
+            plane("F6:side:l9", [0.0, -1.0]),
+        ]}),
+    );
+    host
+}
+
+#[test]
+fn an_open_notch_of_model_edges_fits_the_tool_on_either_side() {
+    // CAM T2 (2026-12-01): the walls of a notch, 40 mm wide with R7 corners, as model.edges and
+    // model.faces give them, a Ø8 tool. The lines run into the arcs at a turn of some 1e-11 rad
+    // (the model is exact to about 1e-10 mm); on the notch's side that was taken for a corner
+    // and refused: "the tool does not fit the open contour".
+    let ends = |side: &str, lead: f64| {
+        let p = json!({"body": "Body1", "edges": "18, 19, 20, 9, 10, 11, 12", "complete": false, "depth": 10, "stepdown": 5, "tool_diameter": 8, "open_side": side, "lead_radius": lead, "climb": true});
+        let mut host = notch_host();
+        let out = run(&mut host, p).unwrap_or_else(|e| panic!("{side}, lead {lead}: {}", e.reason));
+        feed_ends(&gcode(&out))
+    };
+    let has = |ends: &[(f64, f64)], x: f64, y: f64| ends.iter().any(|(ex, ey)| (ex - x).abs() < 1e-6 && (ey - y).abs() < 1e-6);
+    for lead in [0.0, 10.0] {
+        // Edge 18 first, as picked: the chain runs from (0, 70) to (60, 70), so the notch is on
+        // its right. In the notch: walls at x 14 and 46, the R7 corners as R3, the top at y 89.
+        let right = ends("right", lead);
+        for (x, y) in [(14.0, 70.0), (14.0, 86.0), (17.0, 89.0), (43.0, 89.0), (46.0, 86.0), (46.0, 70.0)] {
+            assert!(has(&right, x, y), "right, lead {lead}: no ({x}, {y}) in {right:?}");
+        }
+        // On the block's side: x 6 and 54, the corners R11, the top at y 97.
+        let left = ends("left", lead);
+        for (x, y) in [(6.0, 74.0), (6.0, 86.0), (17.0, 97.0), (43.0, 97.0), (54.0, 86.0), (54.0, 74.0)] {
+            assert!(has(&left, x, y), "left, lead {lead}: no ({x}, {y}) in {left:?}");
+        }
+    }
+}
+
+#[test]
+fn an_open_contour_starts_where_picked_and_auto_keeps_the_tool_off_the_material() {
+    // The notch of CAM T2, a Ø8 tool, no lead: the tool plunges where the cut begins, and the
+    // first feed move along XY ends one wall further on.
+    let plan = |extra: Value| {
+        let mut p = json!({"body": "Body1", "edges": "18, 19, 20, 9, 10, 11, 12", "complete": false, "depth": 10, "stepdown": 5, "tool_diameter": 8, "climb": true});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        run(&mut notch_host(), p).unwrap_or_else(|e| panic!("{extra}: {}", e.reason))
+    };
+    let in_notch = |out: &Value| {
+        let ends = feed_ends(&gcode(out));
+        // Every move stays off the block: the notch (x 14..46 below y 89) or below the walls (y 66).
+        assert!(ends.iter().all(|(x, y)| (*y <= 66.0 + 1e-6) || ((14.0 - 1e-6..=46.0 + 1e-6).contains(x) && *y <= 89.0 + 1e-6)), "{ends:?}");
+        ends
+    };
+    // `auto` finds the notch's side (the walls face −Y and into the notch), as "right" gives it.
+    let auto = plan(json!({"open_side": "auto"}));
+    assert_eq!(auto["open_side"], "right");
+    assert_eq!(gcode(&auto), gcode(&plan(json!({"open_side": "right"}))));
+    in_notch(&auto);
+    // Left out, the side stays left as before (operations kept from before plan the same).
+    assert_eq!(gcode(&plan(json!({}))), gcode(&plan(json!({"open_side": "left"}))));
+    // Started at the (60, 70) end (edge 18 clicked at x 58): the cut begins there, x 60 → 0,
+    // and "auto" is now the left of that way: climb.
+    let from_60 = plan(json!({"open_side": "auto", "start_x": 58.0, "start_y": 70.0}));
+    assert_eq!((from_60["open_side"].as_str(), from_60["climb"].as_bool()), (Some("left"), Some(true)));
+    let ends = in_notch(&from_60);
+    assert_eq!(ends.first().copied(), Some((50.0, 66.0)), "plunged at (60, 66): {ends:?}");
+    // Started at the (0, 70) end with "right": begins at x 0 whatever "Gleichlauf" says, conventional.
+    for climb in [true, false] {
+        let from_0 = plan(json!({"open_side": "right", "start_x": 1.0, "start_y": 70.0, "climb": climb}));
+        assert_eq!(from_0["climb"], false);
+        let ends = in_notch(&from_0);
+        assert_eq!(ends.first().copied(), Some((10.0, 66.0)), "plunged at (0, 66): {ends:?}");
+        assert_eq!(ends.get(1).copied(), Some((14.0, 70.0)), "{ends:?}");
+    }
+    // A start as far from both ends says nothing; one coordinate alone is no point.
+    let mut p = json!({"body": "Body1", "edges": "18, 19, 20, 9, 10, 11, 12", "complete": false, "depth": 10, "tool_diameter": 8, "start_x": 30.0, "start_y": 50.0});
+    assert_eq!(run(&mut notch_host(), p.clone()).unwrap_err().field, "start_at");
+    p["start_x"] = json!(null);
+    assert_eq!(run(&mut notch_host(), p).unwrap_err().field, "start_at");
 }
