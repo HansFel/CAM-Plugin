@@ -278,6 +278,17 @@ pub(crate) struct WorkspaceSpec {
     pub(crate) on_exit: Option<String>,
 }
 
+/// The workspace "Fertigung": its id (the app names it `plugin:fcam/fertigung`).
+pub(crate) const WORKSPACE: &str = "fertigung";
+
+/// The workspace's ribbon: tabs of groups of entries, each entry in one place.
+pub(crate) const RIBBON: &[(&str, &[(&str, &[&str])])] = &[
+    ("Job", &[("Aufspannung", &["setup", "machine"]), ("Werkzeuge", &["tool"])]),
+    ("Bohren", &[("Bohrungen", &["hole-pattern", "model-holes", "model-bore"])]),
+    ("Fräsen", &[("Flächen", &["model-face", "rect"]), ("Konturen", &["sketch", "sketch-slot", "sketch-edge"])]),
+    ("Ausgabe", &[("Programm", &["job", "preview"]), ("Info", &["about"])]),
+];
+
 /// The jobs panel's toolbar: label and entry.
 const TOOLBAR: &[(&str, &str)] = &[
     ("Aktualisieren", jobs::REFRESH),
@@ -314,7 +325,29 @@ pub(crate) fn declarations() -> Declarations {
             nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],
         },
     };
-    Declarations { ui_version: 1, panels: vec![jobs], workspaces: Vec::new() }
+    let ribbon = RIBBON
+        .iter()
+        .map(|(tab, groups)| RibbonTab {
+            name: (*tab).into(),
+            groups: groups
+                .iter()
+                .map(|(group, entries)| RibbonGroup { name: (*group).into(), entries: entries.iter().map(|e| (*e).into()).collect() })
+                .collect(),
+        })
+        .collect();
+    let fertigung = WorkspaceSpec {
+        id: WORKSPACE.into(),
+        name: "Fertigung".into(),
+        icon: "cam".into(),
+        applies_to: vec![DesignKind::Part],
+        ribbon,
+        panels: vec![(DockZone::Right, vec![JOBS_PANEL.into()])],
+        builtin_panels: vec!["browser".into()],
+        // The same read entry as the listener: it shows the panel and the rows it keeps ready.
+        on_enter: Some(jobs::REFRESH.into()),
+        on_exit: None,
+    };
+    Declarations { ui_version: 1, panels: vec![jobs], workspaces: vec![fertigung] }
 }
 
 /// `runtime.ui` of `manifest`, read as the host reads it.

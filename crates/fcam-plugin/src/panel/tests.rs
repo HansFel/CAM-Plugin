@@ -90,6 +90,37 @@ fn every_entry_a_panel_or_workspace_names_exists() {
     }
 }
 
+/// FCam 0.44.0: the workspace "Fertigung" holds every operation entry once in its ribbon, docks the
+/// jobs panel where that panel may go, keeps the browser and refreshes on entering.
+#[test]
+fn the_fertigung_workspace_holds_every_operation_once_and_docks_the_jobs_panel() {
+    let d = declarations();
+    let [w] = d.workspaces.as_slice() else { panic!("one workspace: {:?}", d.workspaces) };
+    assert_eq!((w.id.as_str(), w.name.as_str(), w.icon.as_str()), (WORKSPACE, "Fertigung", "cam"));
+    assert_eq!(w.applies_to, vec![DesignKind::Part]);
+    let placed: Vec<&str> = w.ribbon.iter().flat_map(|t| &t.groups).flat_map(|g| &g.entries).map(String::as_str).collect();
+    let mut once = placed.clone();
+    once.sort_unstable();
+    once.dedup();
+    assert_eq!(once.len(), placed.len(), "an entry twice in the ribbon: {placed:?}");
+    for entry in crate::OPERATION_ENTRIES.iter().chain(&["setup", "tool", "machine", "job"]) {
+        assert!(placed.contains(entry), "`{entry}` is not in the ribbon");
+    }
+    // Distinct tab names, and group names distinct within each tab (the host refuses repeats).
+    let mut tabs: Vec<&str> = w.ribbon.iter().map(|t| t.name.as_str()).collect();
+    tabs.dedup();
+    assert_eq!(tabs.len(), w.ribbon.len());
+    for (zone, ids) in &w.panels {
+        for id in ids {
+            let panel = d.panels.iter().find(|p| p.id == *id).unwrap_or_else(|| panic!("no panel `{id}`"));
+            assert!(panel.zones.contains(zone), "`{id}` may not dock at {zone:?}");
+        }
+    }
+    assert_eq!(w.panels, vec![(DockZone::Right, vec![JOBS_PANEL.to_owned()])]);
+    assert_eq!(w.builtin_panels, vec!["browser".to_owned()]);
+    assert_eq!((w.on_enter.as_deref(), w.on_exit.as_deref()), (Some(jobs::REFRESH), None));
+}
+
 #[test]
 fn the_declarations_read_the_json_the_way_the_host_does() {
     // The worked example of SolidCraft 0.53's docs/plugins.md, "Plugin workspaces".

@@ -372,6 +372,20 @@ FCam 0.42.1 keeps the panel current by itself:
 - An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
   refused as an older state once; "Aktualisieren" gives the new ones).
 
+FCam 0.44.0 adds the workspace "Fertigung" (`plugin:fcam/fertigung`, for part designs). It
+is chosen in SolidCraft's workspace switcher beside Design and Render. Its ribbon holds every
+FCam entry once:
+- **Job:** `setup`, `machine`, `tool`.
+- **Bohren:** `hole-pattern`, `model-holes`, `model-bore`.
+- **Fräsen:** `model-face`, `rect`, `sketch`, `sketch-slot`, `sketch-edge`.
+- **Ausgabe:** `job`, `preview`, `about`.
+
+The jobs panel docks on the right and the browser stays. Entering runs the read entry `panel`
+with `{"workspace": "fertigung"}`. It has the listener's budget (1 s, 1,000,000 fuel), so it
+shows the rows FCam keeps ready and asks for the panel to be shown. It touches no file. No
+toolpath or G-code changes. After updating the plugin, SolidCraft must be restarted before the
+workspace is entered again.
+
 FCam 0.43.11 stops the setup dialog from offering an orientation that Run refuses. The dialog
 hook now fills in the setup's own orientation. On a setup with operations it locks
 "Werkzeug kommt von" and "Bearbeitungsfläche anklicken" with the reason. The refusal at Run

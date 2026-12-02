@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "Betreten der Arbeitsumgebung „Fertigung“ (FCam 0.44.0): der Enter-Hook zeigt das Panel mit den Zeilen, die FCam bereithält.",
+  "design": "fixtures/platte-panel.sc",
+  "params": {"workspace": "fertigung"},
+  "expect": {"reply": {"result": {"rows": 4, "cached": true}}}
+}

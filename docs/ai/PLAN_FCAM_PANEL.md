@@ -94,6 +94,12 @@ and with its own version bump.
   model-holes, model-bore), Fräsen (model-face, rect, sketch, sketch-slot, sketch-edge),
   Ausgabe (job, preview, about).
 - `on_enter` shows the panel and refreshes it. `on_exit` does nothing (1 s budget, read only).
+- Done in FCam 0.44.0, in review. Each entry appears once in the ribbon: Job (setup, machine,
+  tool), Bohren (hole-pattern, model-holes, model-bore), Fräsen (model-face, rect, sketch,
+  sketch-slot, sketch-edge), Ausgabe (job, preview, about). The icon is the app's `cam` and the
+  workspace applies to part designs. `on_enter` is the `panel` entry, which takes the cached
+  path like the listener. The 0.53 CLI's `plugin check` validates the workspace: a wrong ribbon
+  entry is refused.
 
 ### P5 — More panels (FCam 0.45.0)
 

@@ -61,6 +61,11 @@ impl Host for App {
         self.panels.clear(panel);
         Ok(())
     }
+
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        self.panels.shown.insert(panel.into(), visible);
+        Ok(())
+    }
 }
 
 impl App {
@@ -303,6 +308,27 @@ fn an_entry_from_the_menu_shows_its_change_in_the_panel_and_keeps_the_rows() {
     assert_eq!(changed(&mut app)["cached"], true);
     assert_eq!(app.panels.data, shown);
     assert!(app.read <= 1, "the listener read {} bytes of the document", app.read);
+}
+
+/// FCam 0.44.0: entering the workspace runs the refresh entry with `{"workspace": "fertigung"}`.
+/// It has the listener's budget, so it shows the rows kept ready (of the document only its
+/// length is read), asks for the panel, and touches no file.
+#[test]
+fn entering_the_workspace_shows_the_panel_with_the_rows_kept_ready() {
+    let mut app = platte();
+    let holes = json!({"job": "Platte", "x": 0, "y": 0, "columns": 3, "spacing_x": 10, "depth": 4, "tool_number": 2});
+    run(&mut app, "hole-pattern", holes).unwrap();
+    let shown = app.panels.data.clone();
+    let files = app.files.clone();
+    let writes = app.storage.writes;
+    app.panels = Panels::default();
+    app.read = 0;
+    let reply = run(&mut app, REFRESH, json!({"workspace": super::super::WORKSPACE})).unwrap();
+    assert_eq!(reply["cached"], true, "{reply}");
+    assert_eq!(app.panels.data, shown);
+    assert_eq!(app.panels.shown.get(JOBS_PANEL), Some(&true));
+    assert!(app.read <= 1, "the hook read {} bytes of the document", app.read);
+    assert_eq!((app.files.clone(), app.storage.writes), (files, writes), "the hook only reads");
 }
 
 #[test]

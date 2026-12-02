@@ -389,6 +389,13 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
         // The listener sends `{"design": ...}` (and `links` with `design.links_changed`, which FCam
         // does not ask for); the button and a script send anything else.
         REFRESH if params.contains_key("design") => on_design_changed(host, &params["design"]),
+        // Entering the workspace (`on_enter`, `{"workspace": "fertigung"}`): the hook has the
+        // listener's budget (1 s, 1,000,000 fuel), so it shows the rows kept ready the same way,
+        // and asks for the panel to be shown.
+        REFRESH if params.contains_key("workspace") => {
+            host.show_panel(JOBS_PANEL, true)?;
+            on_design_changed(host, &Value::Bool(true))
+        }
         REFRESH => {
             let rows = show(host)?;
             Ok(json!({"rows": rows}))
