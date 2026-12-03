@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "„Aktualisieren“ im Panel „FCam Maschinen“ (FCam 0.45.0): eine Leseaktion, die die Maschinenliste aus dem cam-Ordner liest und als Zeilen zeigt.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "maschinen", "event": "press", "path": "panel", "row": "", "value": null},
+  "expect": {"reply": {"result": {"file": "maschinen.fcam-machines.json", "rows": [{"id": "[\"machine\",\"Fräse\"]", "name": "Fräse"}]}}}
+}

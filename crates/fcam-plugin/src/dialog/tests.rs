@@ -148,9 +148,10 @@ fn an_operation_dialog_says_which_tool_its_number_is_in_the_job() {
     assert_eq!(reply["tool_number"]["hint"], "im Job: T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000");
     let reply = hook(&mut host, "rect", json!({"job": "Platte", "tool_number": 4}));
     assert!(reply["tool_number"]["hint"].as_str().unwrap().contains("T4 ist nicht im Job"), "{reply}");
-    // Without a number (a hole entry chooses one) or a job, and for other entries: nothing.
-    assert_eq!(hook(&mut host, "model-holes", json!({"job": "Platte"})), json!({}));
-    assert_eq!(hook(&mut host, "rect", json!({"tool_number": 1})), json!({}));
+    // Without a number (a hole entry chooses one) or a job: the dropdown alone (FCam 0.48.0,
+    // `toolchoice`); for other entries: nothing.
+    assert!(hook(&mut host, "model-holes", json!({"job": "Platte"})).get("tool_number").is_none());
+    assert!(hook(&mut host, "rect", json!({"tool_number": 1})).get("job").is_none());
     assert_eq!(hook(&mut host, "job", json!({"job": "Platte"})), json!({}));
     // The hook reads and never writes.
     let writes = host.0.writes;

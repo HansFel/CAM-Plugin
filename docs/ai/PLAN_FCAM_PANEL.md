@@ -107,6 +107,11 @@ and with its own version bump.
 - Maschinen: the machine list, with `on_edit` → `forms.open("machine", …)`.
 - Both stay within 8 panels and read files only from edit entries, never from a listener or a
   hook (no file grants there).
+- Done in FCam 0.45.0, in review: `src/panel/lists.rs`. Werkzeuge lists the library; Maschinen lists
+  the machines with their tool sets indented. Toolbars: Aktualisieren, Neu, Bearbeiten (Maschinen also
+  "Werkzeug dazu"). No listener: the read entries `panel-tools` / `panel-machines` fill them, and
+  `execute_with` refreshes them after a run wrote their file. Both dock right in "Fertigung".
+  Removing stays in the forms; the panels write no file.
 
 ### P6 — The role of FCam-Fenster
 

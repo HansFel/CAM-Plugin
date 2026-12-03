@@ -735,7 +735,7 @@ fn fill_model_edges(host: &mut dyn Host, items: &[Item], fields: &mut Map<String
     let Some(body) = body(items)?.filter(|_| !edges.is_empty() || !faces.is_empty()) else {
         return Err(refuse(
             "sketch",
-            "eine Skizze eintragen oder unter „Profile, Kurven, Kanten oder Fläche“ Skizzenkurven, ein Profil, Modellkanten oder ebene Flächen auswählen",
+            "eine Skizze eintragen oder unter „Kontur anklicken“ Skizzenkurven, ein Profil, Modellkanten oder ebene Flächen auswählen",
         ));
     };
     if !edges.is_empty() && !faces.is_empty() {

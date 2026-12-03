@@ -817,7 +817,7 @@ fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stoc
             if let Some(i) = given.iter().position(Option::is_some) {
                 return Err(refuse(
                     ["zero_x", "zero_y", "zero_z"][i],
-                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer; der Kasten gibt sie (für einzelne Achsen „je Achse wahlweise“ wählen)",
+                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer; der Kasten gibt sie (für einzelne Achsen „je Achse wählbar“ wählen)",
                 ));
             }
             zero::resolve(host, &ZeroSetup { follows, ..planned }, stock)?
@@ -2025,6 +2025,7 @@ pub(crate) fn form_params(job: &str, setup: &str, number: usize, op: &OperationR
             params.insert(key.clone(), value.clone());
         }
     }
+    crate::toolchoice::with_choice(&op.entry, &mut params);
     params.insert("job".into(), json!(job));
     params.insert("setup".into(), json!(setup));
     params.insert("add".into(), json!(true));

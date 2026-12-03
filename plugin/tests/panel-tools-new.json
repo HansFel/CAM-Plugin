@@ -1,0 +1,7 @@
+{
+  "entry": "panel-new",
+  "description": "„Neues Werkzeug“ öffnet das Werkzeugformular nur in der App; ein Skript bekommt die Absage.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "press", "path": "panel-new", "row": "", "value": null},
+  "expect": {"error": "interactive_required"}
+}

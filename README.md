@@ -372,6 +372,81 @@ FCam 0.42.1 keeps the panel current by itself:
 - An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
   refused as an older state once; "Aktualisieren" gives the new ones).
 
+FCam 0.48.0 suggests tools in the operation dialogs and adds a filter to the tools panel.
+
+- **Tool dropdown.** Every operation dialog has a field "Werkzeug" above "Werkzeugnummer". It
+  offers only tools that suit the operation: first the current setup's own (its machine's tool
+  set and the job's tools), then the tool library's. The best one is preselected. The line under
+  the field names the chosen tool and the other suitable ones. A library tool comes into the job
+  when the operation runs. The hole entries also offer "automatisch", where FCam picks the first
+  tool the holes plan with, as before. SolidCraft 0.53 lets a dropdown hold only fixed options, so
+  the list shows T1 to T99. "andere Nummer" turns on the number field for higher numbers.
+  Scripts still send `tool_number`; `tool` is optional (`"7"`, `"auto"` or `"other"`).
+- **Library copy for the dialog.** The dialog hook may read no files, so FCam keeps a short copy
+  of the tool library in its per-user settings (`user-storage@0.1`, a new capability: SolidCraft
+  asks to approve it on install). Every edit entry that reads the library brings the copy up to
+  date. A library changed in FCam-Fenster shows in the dropdown after the next FCam command that
+  edits, such as an operation or "Werkzeug".
+- **Tools panel filter.** The panel "FCam Werkzeuge" has filter fields between its toolbar and the
+  table: Art (kind), Ø ab, Ø bis, Schneide ab (least flute length) and Suche (words in the number,
+  kind or description). A row under the table says how many tools the filter hides. "Filter
+  leeren" shows all again. The filter is a per-user setting, so it stays after "Aktualisieren" and
+  in the next session. It is saved by the new edit entry `tools-filter` (32 of 32 entries now),
+  which changes nothing in the design.
+
+FCam 0.47.0 shortens the texts SolidCraft 0.53 cuts off. A ribbon button shows about six
+characters per word, so the ribbon labels are now Aufsp., Werkz., Masch., Muster, Bohren, Helix,
+Planen, Kontur, Nut, Fase, Job, Bahnen and Panels. Long dialog choices and field titles are short
+now, and their details moved into the field's tooltip (`description`). The menu entry
+"Übersicht" opens the docked FCam panels (`panels`); the fixed overview window (`overview`) has
+no menu place any more and stays available to scripts, MCP and FCam-Fenster.
+
+FCam 0.46.0 offers only operations made from the model or its sketches. The menu, the ribbon and
+FCam-Fenster's "+ New operation" no longer offer `rect` (a rectangle from typed numbers). It stays
+runnable for operations already in a job, for their edit forms and for scripts. The `hole-pattern`
+dialog lost its typed grid (`x`, `y`, `columns`, `rows`, `spacing_x`, `spacing_y`). Its pick field
+"Skizzenpunkte oder Kreise" gives the holes, and a new pattern Run from the dialog without picks is
+refused on that field. A script that sends no `geometry` keeps its own grid or positions. No
+toolpath or G-code changes for the same input.
+
+Also in 0.46.0:
+- **New operation on a picked setup.** The jobs panel has a second toolbar: "Kontur / Tasche",
+  "Bohren", "Bohrbild", "Helix / Gewinde", "Planen", "Nut", "Fase / Gravur" (`panel-add-*`). With
+  a setup row picked (or one of its operations), the button makes that setup current and opens the
+  operation's form for it (`{"job", "add": true, "setup"}`). The form's Run refuses should another
+  setup become current meanwhile.
+- **Listener without `ui.clear-data`.** SolidCraft 0.53 refuses `clear-data` from a listener and a
+  workspace hook ("denied: ui.clear-data from listener"). They now overwrite the rows, each with
+  all its columns, and blank the rows after them. They show at most 26 rows (more: the hint to
+  press "Aktualisieren"); a small job took 600,000 to 700,000 of their 1,000,000 fuel.
+- **At most 32 entries.** The tools and machines panels' "Aktualisieren", "Neu" and "Bearbeiten"
+  run the jobs panel's `panel`, `panel-new` and `panel-open`; the event's `panel` says which list.
+  Only "Werkzeug dazu" (`panel-machines-tool`) has an entry of its own.
+
+FCam 0.45.2 adds the menu entry "FCam-Panels zeigen" (`panels`, also in the ribbon: Job →
+Panels). It opens the jobs, tools and machines panels again and fills them. SolidCraft 0.53 has
+no menu of its own to reopen a plugin panel the user closed; only the plugin can.
+
+FCam 0.45.1 keeps SolidCraft's own panels in "Fertigung": the browser, history, the sketch
+palette (lines and construction lines), the assistant, the parts list, the parts library and the
+2D timeline. A plugin workspace shows only the app panels it names, and 0.44.0 named only the
+browser, so a sketch drawn there had no palette.
+
+FCam 0.45.0 adds two docked panels beside the jobs panel, also placed in "Fertigung":
+- **FCam Werkzeuge** (`werkzeuge`) lists the tool library (`werkzeuge.fcam-tools.json`).
+  "Neues Werkzeug" opens the `tool` form on the library with the lowest free number.
+  "Bearbeiten" or a double click opens the form with the tool's values.
+- **FCam Maschinen** (`maschinen`) lists the machine list (`maschinen.fcam-machines.json`), each
+  machine with its tool set indented below it. "Neue Maschine" opens the `machine` form with a
+  free name. "Werkzeug dazu" opens the `tool` form on the picked machine's tool set. "Bearbeiten"
+  opens the machine's or the tool's form.
+
+Both lists are files, and a listener or workspace hook gets no folder grant. So these panels
+have no listener: "Aktualisieren" (the read entries `panel-tools`, `panel-machines`) fills them.
+They are filled again after the `tool` or `machine` entry wrote their file, but not in a form's
+preview. The panels never write a file themselves; changing and removing stay in the forms.
+No toolpath or G-code changes.
+
 FCam 0.44.0 adds the workspace "Fertigung" (`plugin:fcam/fertigung`, for part designs). It
 is chosen in SolidCraft's workspace switcher beside Design and Render. Its ribbon holds every
 FCam entry once:

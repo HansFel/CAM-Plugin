@@ -26,6 +26,24 @@ pub(crate) const DOWN: &str = "panel-down";
 pub(crate) const SKIP: &str = "panel-skip";
 pub(crate) const REMOVE: &str = "panel-remove";
 
+/// The second toolbar (FCam 0.46.0): a new operation on the picked setup. Each button is its own
+/// entry (a button's event names only its entry): entry, label, and the operation entry whose
+/// form it opens. Only operations from the model or its sketches.
+pub(crate) const ADD: &[(&str, &str, &str)] = &[
+    ("panel-add-sketch", "Kontur / Tasche", "sketch"),
+    ("panel-add-holes", "Bohren", "model-holes"),
+    ("panel-add-pattern", "Bohrbild", "hole-pattern"),
+    ("panel-add-bore", "Helix / Gewinde", "model-bore"),
+    ("panel-add-face", "Planen", "model-face"),
+    ("panel-add-slot", "Nut", "sketch-slot"),
+    ("panel-add-edge", "Fase / Gravur", "sketch-edge"),
+];
+
+/// The operation entry an add button opens.
+fn added(entry: &str) -> Option<&'static str> {
+    ADD.iter().find(|(e, ..)| *e == entry).map(|(_, _, op)| *op)
+}
+
 /// What a row shows, and so what its actions act on.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RowRef {
@@ -253,10 +271,9 @@ fn document_is(host: &mut dyn Host, len: u64) -> Result<Option<bool>, EntryError
     Ok(host.document_part(offset, 2)?.map(|part| part.len() == want))
 }
 
-/// The most cells the listener hands over: about 50 rows. Each takes about 1,500 fuel to read
-/// and hand on, and the listener has 1,000,000 for everything (measured with SolidCraft 0.53:
-/// 64 rows fit, 84 did not).
-pub(crate) const LISTENER_CELLS: usize = 300;
+/// The most kept cells the listener reads: [`LISTENER_ROWS`] full rows. Each cell takes fuel to
+/// read and hand on, and the listener has 1,000,000 for everything.
+pub(crate) const LISTENER_CELLS: usize = LISTENER_ROWS * (ROW_KEYS.len() + 1);
 
 /// What the listener finds in FCam's cache file.
 enum Cached {
@@ -298,10 +315,52 @@ fn cached(host: &mut dyn Host) -> Cached {
 /// The panel's one row when the listener cannot show the jobs: what to press. Its id is no row
 /// FCam knows, so the buttons refuse it.
 fn hint(host: &mut dyn Host, text: &str) -> Result<Value, EntryError> {
-    host.clear_panel(JOBS_PANEL)?;
     let cells = vec![(format!("{ROWS}/0/id"), Cell::Text("hint".into())), (format!("{ROWS}/0/name"), Cell::Text(text.into()))];
-    host.set_panel_cells(JOBS_PANEL, cells)?;
+    replace_rows(host, cells, 1)?;
     Ok(json!({"rows": 0, "hint": text}))
+}
+
+/// The cells the listener and the workspace hook hand over in all: each costs about 2,000 of
+/// their 1,000,000 fuel, besides a large fixed part (SolidCraft 0.53: a small job with 329 cells
+/// took 800,000 to 900,000).
+const LISTENER_HANDOVER: usize = 240;
+/// The rows they blank past those they show, at the least: what a change of one or two
+/// operations leaves over. With fewer rows shown they blank more, up to [`LISTENER_HANDOVER`].
+const BLANKED_ROWS: usize = 8;
+/// The most rows they show: each with all its 7 cells, and [`BLANKED_ROWS`] after them.
+pub(crate) const LISTENER_ROWS: usize = LISTENER_HANDOVER / (ROW_KEYS.len() + 1) - BLANKED_ROWS;
+
+/// Every cell a row may have, besides its id.
+const ROW_KEYS: [&str; 6] = ["indent", "name", "kind", "tool", "info", "state"];
+
+/// Sets the panel to `cells` (rows `0..rows`) without `ui.clear-data`: SolidCraft 0.53 lets a
+/// listener and a workspace hook only set cells ("denied: ui.clear-data from listener"). So each
+/// shown row gets every column, an empty one blank, and rows after them are blanked (at least
+/// [`BLANKED_ROWS`], more as the handover allows), so nothing of what the panel showed before
+/// stays. A blanked row has the empty id, which the buttons refuse.
+fn replace_rows(host: &mut dyn Host, cells: Vec<(String, Cell)>, rows: usize) -> Result<(), EntryError> {
+    let mut given: std::collections::BTreeMap<String, Cell> = cells.into_iter().collect();
+    let total = (LISTENER_HANDOVER / (ROW_KEYS.len() + 1)).max(rows + BLANKED_ROWS);
+    let mut out = Vec::with_capacity(total * (ROW_KEYS.len() + 1));
+    for i in 0..total {
+        // One number formatted per row; the keys are appended (formatting is dear in wasm).
+        let mut row = String::with_capacity(ROWS.len() + 12);
+        row.push_str(ROWS);
+        row.push('/');
+        row.push_str(&i.to_string());
+        row.push('/');
+        for key in std::iter::once("id").chain(ROW_KEYS) {
+            let mut path = row.clone();
+            path.push_str(key);
+            let cell = match given.remove(&path) {
+                Some(cell) if i < rows => cell,
+                _ if key == "indent" => Cell::Integer(0),
+                _ => Cell::Text(String::new()),
+            };
+            out.push((path, cell));
+        }
+    }
+    host.set_panel_cells(JOBS_PANEL, out)
 }
 
 /// The design-changed listener: the rows FCam keeps, when they fit the document and are not too
@@ -310,19 +369,19 @@ fn hint(host: &mut dyn Host, text: &str) -> Result<Value, EntryError> {
 /// no FCam data in it, the panel is emptied.
 fn on_design_changed(host: &mut dyn Host, design: &Value) -> Result<Value, EntryError> {
     if design.is_null() {
-        host.clear_panel(JOBS_PANEL)?;
+        replace_rows(host, Vec::new(), 0)?;
         return Ok(json!({"rows": 0}));
     }
     match cached(host) {
+        Cached::Fits(cells) if row_count(&cells) > LISTENER_ROWS => hint(host, "Viele Zeilen: „Aktualisieren“ zeigt sie"),
         Cached::Fits(cells) => {
             let rows = row_count(&cells);
-            host.clear_panel(JOBS_PANEL)?;
-            host.set_panel_cells(JOBS_PANEL, cells)?;
+            replace_rows(host, cells, rows)?;
             Ok(json!({"rows": rows, "cached": true}))
         }
         Cached::TooMany => hint(host, "Viele Zeilen: „Aktualisieren“ zeigt sie"),
         Cached::Missing if document_is(host, 0).ok().flatten() == Some(true) => {
-            host.clear_panel(JOBS_PANEL)?;
+            replace_rows(host, Vec::new(), 0)?;
             Ok(json!({"rows": 0}))
         }
         Cached::Missing => hint(host, "„Aktualisieren“ zeigt die Jobs dieser Konstruktion"),
@@ -385,6 +444,10 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
         Value::Null => Map::new(),
         _ => return Err(refuse("params", "die Felder sind ein Objekt")),
     };
+    // The tools and machines panels' buttons and rows run these entries too (FCam 0.46.0).
+    if let Some(action) = super::lists::route(entry, params.get("panel").and_then(Value::as_str)) {
+        return super::lists::run(host, action, Value::Object(params));
+    }
     match entry {
         // The listener sends `{"design": ...}` (and `links` with `design.links_changed`, which FCam
         // does not ask for); the button and a script send anything else.
@@ -456,6 +519,26 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
             }
             let f = find_op(host, &row)?;
             act(host, json!({"job": f.job, "setup": f.setup, "kind": "remove", "number": f.number}))
+        }
+        e if added(e).is_some() => {
+            let op = added(e).unwrap_or_default();
+            // The picked setup, the setup of a picked operation, or a picked job's current one.
+            let (job_name, setup) = match picked(&params).map_err(|_| refuse("row", "erst eine Aufspannung im FCam-Panel wählen"))? {
+                RowRef::Setup { job, setup } | RowRef::Op { job, setup, .. } => (job, Some(setup)),
+                RowRef::Job { job } | RowRef::Tool { job, .. } => (job, None),
+            };
+            let job = job::load(host, &job_name)?;
+            let setup = match setup {
+                Some(name) => job.setups.iter().find(|s| s.name == name).ok_or_else(stale)?.name.clone(),
+                None => job.current()?.name.clone(),
+            };
+            // New operations go into the current setup: the picked one becomes it, and the form
+            // carries it, so its Run refuses should another become current meanwhile.
+            if job.current != setup {
+                act(host, json!({"job": job.name, "setup": setup, "kind": "current"}))?;
+            }
+            open(host, op, json!({"job": job.name, "add": true, "setup": setup}))?;
+            Ok(json!({"job": job.name, "setup": setup, "entry": op}))
         }
         other => Err(refuse("entry", format!("`{other}` ist kein Eintrag des FCam-Panels"))),
     }

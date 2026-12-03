@@ -1358,7 +1358,8 @@ fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
     );
     assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
     // The form opens with the operation's fields and setup identity, and replaces it in place.
-    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1})));
+    // The tool dropdown shows the operation's tool (FCam 0.48.0).
+    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1, "tool": "1"})));
     assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
     assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
     assert_eq!(data["library"], json!({"tools": []}));

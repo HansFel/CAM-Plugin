@@ -13,8 +13,10 @@
 //!   every change to itself, so a refusal of the fields themselves shows as "⚠" at its field
 //!   while the user fills the dialog, not only after Run. Whatever needs the model (the stock
 //!   against the part, picked zero geometry) is left to Run.
-//! - The operation entries: which tool the chosen number is in the job (or that the job lacks
-//!   it), as a hint on `tool_number`, and a hint on `job` when the design has no job of that name.
+//! - The operation entries: the tool dropdown `tool`, narrowed to the tools that suit
+//!   ([`crate::toolchoice`], FCam 0.48.0); with "andere Nummer" which tool the typed number is in
+//!   the job (or that the job lacks it), as a hint on `tool_number`; and a hint on `job` when the
+//!   design has no job of that name.
 //!
 //! The app's hook may not mark a field invalid, and its budget is small: 250 ms, 10 M fuel and 16
 //! MiB, also when the app runs it before every Run, where a hook over budget fails the run
@@ -38,7 +40,27 @@ fn properties(entry: &str) -> Option<Map<String, Value>> {
     let start = format!("{{\"name\":\"{entry}\"");
     let line = MANIFEST.lines().map(str::trim).find(|l| l.starts_with(&start))?;
     let parsed: Value = serde_json::from_str(line.trim_end_matches(',')).ok()?;
-    parsed.pointer("/input_schema/properties")?.as_object().cloned()
+    let mut properties = parsed.pointer("/input_schema/properties")?.as_object().cloned()?;
+    // A shared field (`{"$ref": "#/$defs/tool"}`) as the app inlines it: the definition, with the
+    // keys beside the reference in place of its own.
+    if properties.values().any(|p| p.get("$ref").is_some()) {
+        let defs = MANIFEST.lines().map(str::trim).find_map(|l| l.strip_prefix("\"$defs\": "));
+        let defs: Value = defs.and_then(|d| serde_json::from_str(d.trim_end_matches(',')).ok()).unwrap_or_default();
+        for property in properties.values_mut() {
+            let Value::Object(own) = property else { continue };
+            let Some(name) = own.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) else { continue };
+            let Some(Value::Object(mut def)) = defs.get(name).cloned() else { continue };
+            def.extend(own.iter().filter(|(k, _)| k.as_str() != "$ref").map(|(k, v)| (k.clone(), v.clone())));
+            *property = Value::Object(def);
+        }
+    }
+    Some(properties)
+}
+
+/// Whether the manifest declares `entry` an edit entry (`"effect":"edit"`).
+pub(crate) fn edits(entry: &str) -> bool {
+    let start = format!("{{\"name\":\"{entry}\",\"effect\":\"edit\"");
+    MANIFEST.lines().map(str::trim).any(|l| l.starts_with(&start))
 }
 
 /// A refusal as the app shows it: the reason after the dialog's name of the field at fault
@@ -133,6 +155,14 @@ impl Host for Dry<'_> {
     fn open_form(&mut self, _: &str, _: Value) -> Result<(), EntryError> {
         Ok(())
     }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, _: &str, _: &str) -> Result<(), EntryError> {
+        Ok(())
+    }
 }
 
 /// The app as the hook gets it: SolidCraft gives the hook no folder grants, and a refused file read
@@ -163,6 +193,14 @@ impl Host for NoFiles<'_> {
     fn open_form(&mut self, _: &str, _: Value) -> Result<(), EntryError> {
         Ok(())
     }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, _: &str, _: &str) -> Result<(), EntryError> {
+        Err(EntryError::host("user-storage.set", "the dialog hook saves no settings"))
+    }
 }
 
 /// The reply to `update-fields` for `entry` with the dialog's `values` (a JSON object).
@@ -184,7 +222,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
     serde_json::to_string(&Value::Object(reply)).map_err(|e| refuse("values", e.to_string()))
 }
 
-fn hint(text: String) -> String {
+pub(crate) fn hint(text: String) -> String {
     if text.len() <= MAX_HINT {
         return text;
     }
@@ -317,25 +355,43 @@ fn lock_orientation(reply: &mut Map<String, Value>, setup: &job::Setup) {
     reply.insert(crate::selection::ORIENTATION_FACE.into(), json!({"enabled": false, "hint": why}));
 }
 
-/// What the chosen tool number is in the job and which other tools of the job suit `entry`, as a
-/// hint (the app's dialog cannot list them by name: a hook's choices are a subset of the
-/// manifest's fixed ones); a tool of the wrong kind, and a job the design lacks, as a warning.
+/// The operation dialogs: the tool dropdown ([`crate::toolchoice`]); with "andere Nummer" (or a
+/// script's number) also what that number is in the job and which other tools of the job suit
+/// `entry`, as a hint; a tool of the wrong kind, and a job the design lacks, as a warning. The job
+/// is read once: the hook's budget is small.
 fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
-    let Some(name) = name else { return Ok(reply) };
-    let document = job::read_document(host)?;
-    let Some(found) = job::from_document(&document, name) else {
-        warn(&mut reply, "job", &format!("diese Konstruktion hat keinen Job `{name}`; mit „Aufspannung“ und „Neuer Job“ anlegen"));
-        return Ok(reply);
-    };
-    let Ok(mut found) = found else { return Ok(reply) };
+    let mut found = None;
+    if let Some(name) = name {
+        let document = job::read_document(host)?;
+        match job::from_document(&document, name) {
+            None => warn(&mut reply, "job", &format!("diese Konstruktion hat keinen Job `{name}`; mit „Aufspannung“ und „Neuer Job“ anlegen")),
+            Some(Ok(mut job)) => {
+                // The current setup's tools: its machine's tool set, then the job's own.
+                job::attach_machines(host, &mut job);
+                found = Some(job);
+            }
+            Some(Err(_)) => {}
+        }
+    }
+    for (field, patch) in crate::toolchoice::dialog_fields(host, entry, values, found.as_ref()) {
+        reply.insert(field, patch);
+    }
+    // The number counts only with "andere Nummer", or without the dropdown (a script).
+    let counts = matches!(values.get(crate::toolchoice::FIELD).and_then(Value::as_str), None | Some(crate::toolchoice::OTHER));
+    if let (Some(name), Some(found), true) = (name, &found, counts) {
+        number_hint(&mut reply, entry, values, name, found);
+    }
+    Ok(reply)
+}
+
+/// What the typed tool number is in the job, as a hint on `tool_number`.
+fn number_hint(reply: &mut Map<String, Value>, entry: &str, values: &Map<String, Value>, name: &str, found: &job::JobFile) {
     let Some(number) = values.get("tool_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
-        return Ok(reply);
+        return;
     };
-    // The current setup's tools: its machine's tool set, then the job's own.
-    job::attach_machines(host, &mut found);
-    let Ok(setup) = found.current() else { return Ok(reply) };
+    let Ok(setup) = found.current() else { return };
     let tools = found.tools_of(setup);
     let kinds = job::tool_kinds(entry, values);
     let others: Vec<String> = tools
@@ -350,7 +406,8 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
                 Some(m) if found.in_machine_set(setup, number) => format!("Maschine {m}"),
                 _ => "im Job".to_owned(),
             };
-            reply.insert("tool_number".into(), json!({"hint": hint(format!("{place}: {}{also}", job::tool_line(tool)))}));
+            let slot = reply.entry("tool_number".to_owned()).or_insert_with(|| json!({}));
+            slot["hint"] = Value::String(hint(format!("{place}: {}{also}", job::tool_line(tool))));
         }
         Some(tool) => {
             let wanted: Vec<String> = kinds.iter().map(|k| job::kind_name(*k)).collect();
@@ -359,21 +416,16 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
             } else {
                 format!("; passend im Job: {}", others.join(", "))
             };
-            warn(
-                &mut reply,
-                "tool_number",
-                &format!("T{number} ist ein {}; hier passt {}{choose}", job::kind_name(tool.kind), wanted.join(" oder ")),
-            );
+            warn(reply, "tool_number", &format!("T{number} ist ein {}; hier passt {}{choose}", job::kind_name(tool.kind), wanted.join(" oder ")));
         }
         None => warn(
-            &mut reply,
+            reply,
             "tool_number",
             &format!(
                 "T{number} ist nicht im Job `{name}`: mit „Werkzeug“ anlegen; sonst nimmt die Bearbeitung es aus der Werkzeugliste, wenn es dort ist"
             ),
         ),
     }
-    Ok(reply)
 }
 
 /// A refused "Tiefe bis" pick in a turned setup, with the direction the tool comes from there:

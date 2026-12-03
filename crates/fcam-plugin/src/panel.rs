@@ -14,9 +14,11 @@
 //! as slash paths with typed scalars ([`Cell`]).
 
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 mod cache;
 pub(crate) mod jobs;
+pub(crate) mod lists;
 mod view;
 
 /// The jobs panel: FCam's jobs, setups, operations and tools.
@@ -283,11 +285,35 @@ pub(crate) const WORKSPACE: &str = "fertigung";
 
 /// The workspace's ribbon: tabs of groups of entries, each entry in one place.
 pub(crate) const RIBBON: &[(&str, &[(&str, &[&str])])] = &[
-    ("Job", &[("Aufspannung", &["setup", "machine"]), ("Werkzeuge", &["tool"])]),
+    ("Job", &[("Aufspannung", &["setup", "machine"]), ("Werkzeuge", &["tool"]), ("Panels", &[SHOW])]),
     ("Bohren", &[("Bohrungen", &["hole-pattern", "model-holes", "model-bore"])]),
-    ("Fräsen", &[("Flächen", &["model-face", "rect"]), ("Konturen", &["sketch", "sketch-slot", "sketch-edge"])]),
+    ("Fräsen", &[("Flächen", &["model-face"]), ("Konturen", &["sketch", "sketch-slot", "sketch-edge"])]),
     ("Ausgabe", &[("Programm", &["job", "preview"]), ("Info", &["about"])]),
 ];
+
+/// The app's own panels the workspace keeps (SolidCraft 0.53 `panel_runtime/production.rs`). A
+/// plugin workspace shows only the panels it names: without `sketch-options` a sketch drawn in
+/// "Fertigung" had no palette for lines and construction lines (FCam 0.45.1).
+pub(crate) const BUILTIN_PANELS: &[&str] = &["browser", "history", "sketch-options", "assistant", "bom", "parts-library", "timeline-2d"];
+
+/// The menu entry "Übersicht" that opens FCam's panels again (FCam 0.45.2; named "Übersicht" since 0.47.0, the
+/// fixed overview window lost its menu place). SolidCraft 0.53 has no menu of
+/// its own for a plugin panel the user closed: only the plugin's `show-panel` opens it again.
+pub(crate) const SHOW: &str = "panels";
+
+/// [`SHOW`]: opens the jobs, tools and machines panels and fills them. The jobs come from the
+/// design; the two lists are files, read when the run has the folder grant, else left as they are.
+pub(crate) fn show_all(host: &mut dyn crate::Host) -> Result<Value, crate::EntryError> {
+    let panels = [JOBS_PANEL, lists::TOOLS_PANEL, lists::MACHINES_PANEL];
+    for panel in panels {
+        host.show_panel(panel, true)?;
+    }
+    let jobs = jobs::run(host, jobs::REFRESH, Value::Null)?;
+    let count = |reply: Result<Value, crate::EntryError>| reply.ok().and_then(|r| r["rows"].as_array().map(Vec::len));
+    let tools = count(lists::run(host, lists::TOOLS_REFRESH, Value::Null));
+    let machines = count(lists::run(host, lists::MACHINES_REFRESH, Value::Null));
+    Ok(json!({"shown": panels, "jobs": jobs["rows"].as_array().map_or(0, Vec::len), "tools": tools, "machines": machines}))
+}
 
 /// The jobs panel's toolbar: label and entry.
 const TOOLBAR: &[(&str, &str)] = &[
@@ -307,24 +333,35 @@ pub(crate) const COLUMNS: &[(&str, &str)] = &[("name", "Name"), ("kind", "Art"),
 /// them.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
 pub(crate) fn declarations() -> Declarations {
-    let toolbar = TOOLBAR.iter().map(|(label, entry)| ButtonSpec { label: (*label).into(), icon: None, entry: (*entry).into() }).collect();
-    let table = TableSpec {
-        bind: jobs::ROWS.into(),
-        row_id: "id".into(),
-        columns: COLUMNS.iter().map(|(key, label)| Column { key: (*key).into(), label: (*label).into(), unit: None }).collect(),
-        select: SelectionMode::Single,
-        on_select: None,
-        on_edit: Some(jobs::OPEN.into()),
-    };
-    let jobs = PanelSpec {
-        id: JOBS_PANEL.into(),
-        title: "FCam".into(),
-        zones: vec![DockZone::Right, DockZone::Bottom],
-        layout: Layout {
-            root: 0,
-            nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],
-        },
-    };
+    let mut jobs = table_panel(JOBS_PANEL, "FCam", TOOLBAR, jobs::ROWS, COLUMNS, jobs::OPEN);
+    // A second toolbar between the first and the table: a new operation on the picked setup.
+    let add = jobs::ADD.iter().map(|(entry, label, _)| ButtonSpec { label: (*label).into(), icon: None, entry: (*entry).into() }).collect();
+    let table = jobs.layout.nodes.pop().expect("the table");
+    jobs.layout.nodes.push(Node { widget: Widget::Toolbar(add) });
+    jobs.layout.nodes.push(table);
+    jobs.layout.nodes[0] = Node { widget: Widget::Group(vec![1, 2, 3]) };
+    // Their rows open with the jobs panel's entry too: the event names the panel.
+    let mut tools = table_panel(lists::TOOLS_PANEL, "FCam Werkzeuge", lists::TOOLS_TOOLBAR, lists::ROWS, lists::COLUMNS, jobs::OPEN);
+    // The filter between the toolbar and the table (FCam 0.48.0).
+    let fields = lists::FILTER_FIELDS
+        .iter()
+        .map(|(key, label, kind)| Field {
+            key: (*key).into(),
+            label: (*label).into(),
+            kind: match *kind {
+                "choice" => FieldKind::Choice,
+                "length" => FieldKind::Length,
+                _ => FieldKind::Text,
+            },
+            choices: if *kind == "choice" { lists::kind_choices() } else { Vec::new() },
+            on_change: Some(lists::TOOLS_FILTER.into()),
+        })
+        .collect();
+    let table = tools.layout.nodes.pop().expect("the table");
+    tools.layout.nodes.push(Node { widget: Widget::Form(FormSpec { bind: lists::FILTER.into(), fields }) });
+    tools.layout.nodes.push(table);
+    tools.layout.nodes[0] = Node { widget: Widget::Group(vec![1, 2, 3]) };
+    let machines = table_panel(lists::MACHINES_PANEL, "FCam Maschinen", lists::MACHINES_TOOLBAR, lists::ROWS, lists::COLUMNS, jobs::OPEN);
     let ribbon = RIBBON
         .iter()
         .map(|(tab, groups)| RibbonTab {
@@ -341,13 +378,35 @@ pub(crate) fn declarations() -> Declarations {
         icon: "cam".into(),
         applies_to: vec![DesignKind::Part],
         ribbon,
-        panels: vec![(DockZone::Right, vec![JOBS_PANEL.into()])],
-        builtin_panels: vec!["browser".into()],
+        panels: vec![(DockZone::Right, vec![JOBS_PANEL.into(), lists::TOOLS_PANEL.into(), lists::MACHINES_PANEL.into()])],
+        builtin_panels: BUILTIN_PANELS.iter().map(|p| (*p).into()).collect(),
         // The same read entry as the listener: it shows the panel and the rows it keeps ready.
         on_enter: Some(jobs::REFRESH.into()),
         on_exit: None,
     };
-    Declarations { ui_version: 1, panels: vec![jobs], workspaces: vec![fertigung] }
+    Declarations { ui_version: 1, panels: vec![jobs, tools, machines], workspaces: vec![fertigung] }
+}
+
+/// A panel of a toolbar over a table with single selection, whose rows open with `on_edit`.
+fn table_panel(id: &str, title: &str, toolbar: &[(&str, &str)], bind: &str, columns: &[(&str, &str)], on_edit: &str) -> PanelSpec {
+    let toolbar = toolbar.iter().map(|(label, entry)| ButtonSpec { label: (*label).into(), icon: None, entry: (*entry).into() }).collect();
+    let table = TableSpec {
+        bind: bind.into(),
+        row_id: "id".into(),
+        columns: columns.iter().map(|(key, label)| Column { key: (*key).into(), label: (*label).into(), unit: None }).collect(),
+        select: SelectionMode::Single,
+        on_select: None,
+        on_edit: Some(on_edit.into()),
+    };
+    PanelSpec {
+        id: id.into(),
+        title: title.into(),
+        zones: vec![DockZone::Right, DockZone::Bottom],
+        layout: Layout {
+            root: 0,
+            nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],
+        },
+    }
 }
 
 /// `runtime.ui` of `manifest`, read as the host reads it.

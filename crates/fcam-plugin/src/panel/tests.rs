@@ -103,9 +103,11 @@ fn the_fertigung_workspace_holds_every_operation_once_and_docks_the_jobs_panel()
     once.sort_unstable();
     once.dedup();
     assert_eq!(once.len(), placed.len(), "an entry twice in the ribbon: {placed:?}");
-    for entry in crate::OPERATION_ENTRIES.iter().chain(&["setup", "tool", "machine", "job"]) {
+    for entry in crate::OFFERED_ENTRIES.iter().chain(&["setup", "tool", "machine", "job"]) {
         assert!(placed.contains(entry), "`{entry}` is not in the ribbon");
     }
+    // FCam 0.46.0: only operations made from the model or its sketches are offered.
+    assert!(!placed.contains(&"rect"), "the typed rectangle is offered: {placed:?}");
     // Distinct tab names, and group names distinct within each tab (the host refuses repeats).
     let mut tabs: Vec<&str> = w.ribbon.iter().map(|t| t.name.as_str()).collect();
     tabs.dedup();
@@ -116,8 +118,14 @@ fn the_fertigung_workspace_holds_every_operation_once_and_docks_the_jobs_panel()
             assert!(panel.zones.contains(zone), "`{id}` may not dock at {zone:?}");
         }
     }
-    assert_eq!(w.panels, vec![(DockZone::Right, vec![JOBS_PANEL.to_owned()])]);
-    assert_eq!(w.builtin_panels, vec!["browser".to_owned()]);
+    // FCam 0.45.0: the tool library and the machine list dock beside the jobs.
+    let right = vec![JOBS_PANEL.to_owned(), lists::TOOLS_PANEL.to_owned(), lists::MACHINES_PANEL.to_owned()];
+    assert_eq!(w.panels, vec![(DockZone::Right, right)]);
+    assert_eq!(d.panels.len(), 3);
+    // The app's own panels stay, the sketch palette among them (FCam 0.45.1).
+    for kept in ["browser", "sketch-options", "history"] {
+        assert!(w.builtin_panels.iter().any(|p| p == kept), "`{kept}` is hidden in the workspace");
+    }
     assert_eq!((w.on_enter.as_deref(), w.on_exit.as_deref()), (Some(jobs::REFRESH), None));
 }
 
@@ -216,4 +224,44 @@ fn a_host_without_panels_ignores_them() {
     assert!(host.set_panel_data(JOBS_PANEL, &[("/x".to_owned(), Cell::Flag(true))]).is_ok());
     assert!(host.clear_panel(JOBS_PANEL).is_ok());
     assert!(host.show_panel(JOBS_PANEL, false).is_ok());
+}
+
+/// FCam 0.46.0: the menu and the ribbon offer only operations made from the model or its
+/// sketches; the typed rectangle stays runnable (jobs, scripts, its edit form) without a place.
+#[test]
+fn only_operations_from_the_model_or_its_sketches_have_a_menu_or_ribbon_place() {
+    let m = manifest();
+    for e in m["runtime"]["entries"].as_array().unwrap() {
+        let name = e["name"].as_str().unwrap();
+        if !crate::OPERATION_ENTRIES.contains(&name) {
+            continue;
+        }
+        let slots: Vec<&str> = e["slots"].as_array().map(|s| s.iter().filter_map(|s| s["kind"].as_str()).collect()).unwrap_or_default();
+        if crate::OFFERED_ENTRIES.contains(&name) {
+            assert_eq!(slots, ["menu", "ribbon"], "`{name}`");
+        } else {
+            assert!(slots.is_empty(), "`{name}` is offered: {slots:?}");
+        }
+    }
+    let pattern = &m["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "hole-pattern").unwrap()["input_schema"]["properties"];
+    for typed in ["x", "y", "columns", "rows", "spacing_x", "spacing_y"] {
+        assert!(pattern.get(typed).is_none(), "the hole pattern's dialog still has `{typed}`");
+    }
+}
+/// FCam 0.47.0: SolidCraft 0.53 cuts a ribbon button's label after about six characters per
+/// word ("Aufsp…", "Werkz…"), so every FCam ribbon label keeps its words that short; the menu
+/// entry "Übersicht" opens the docked panels, and the fixed overview window has no place.
+#[test]
+fn ribbon_labels_fit_and_the_overview_opens_the_panels() {
+    let m = manifest();
+    let entries = m["runtime"]["entries"].as_array().unwrap();
+    for e in entries {
+        for slot in e["slots"].as_array().into_iter().flatten().filter(|s| s["kind"] == "ribbon") {
+            let label = slot["name"].as_str().unwrap();
+            assert!(label.split_whitespace().all(|w| w.chars().count() <= 6), "`{}`: ribbon label `{label}` is cut", e["name"]);
+        }
+    }
+    let slots = |name: &str| entries.iter().find(|e| e["name"] == name).unwrap()["slots"].clone();
+    assert!(slots("overview").is_null(), "the overview window still has a menu place");
+    assert_eq!(slots(SHOW)[0], json!({"kind": "menu", "name": "Übersicht"}));
 }

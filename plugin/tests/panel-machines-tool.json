@@ -1,0 +1,7 @@
+{
+  "entry": "panel-machines-tool",
+  "description": "„Werkzeug dazu“ auf der Maschine „Fräse“ liest die Maschinenliste und öffnet das Werkzeugformular nur in der App.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "maschinen", "event": "press", "path": "panel-machines-tool", "row": "[\"machine\",\"Fräse\"]", "value": null},
+  "expect": {"error": "interactive_required"}
+}

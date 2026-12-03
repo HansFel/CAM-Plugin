@@ -1065,12 +1065,12 @@ impl FcamWindow {
     }
     /// The operation entries as one guided menu. New operations go only to the setup marked current.
     fn new_operation_menu(&mut self, ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: &Setup) {
-        let entries: [(&str, &str); 8] = [
+        // Only operations made from the model or its sketches (FCam 0.46.0).
+        let entries: [(&str, &str); 7] = [
             ("sketch", t!("Contour / pocket from a sketch or the model")),
-            ("rect", t!("Rectangle: contour or pocket")),
             ("model-face", t!("Facing")),
             ("model-holes", t!("Holes from the model")),
-            ("hole-pattern", t!("Hole pattern from points")),
+            ("hole-pattern", t!("Hole pattern from sketch points")),
             ("model-bore", t!("Helix, thread milling or tapping")),
             ("sketch-slot", t!("Slot from sketch curves")),
             ("sketch-edge", t!("Chamfer or engraving")),

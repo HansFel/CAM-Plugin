@@ -28,6 +28,7 @@ mod slot;
 mod stock;
 #[cfg(test)]
 mod testhost;
+mod toolchoice;
 mod toolpick;
 mod turn;
 mod view;
@@ -71,10 +72,28 @@ pub const ENTRIES: &[&str] = &[
     "panel-down",
     "panel-skip",
     "panel-remove",
+    "panel-add-sketch",
+    "panel-add-holes",
+    "panel-add-pattern",
+    "panel-add-bore",
+    "panel-add-face",
+    "panel-add-slot",
+    "panel-add-edge",
+    "panel-machines-tool",
+    "tools-filter",
+    "panels",
 ];
 /// The entries that plan one operation, and so can be added to a job.
 pub(crate) const OPERATION_ENTRIES: &[&str] =
     &["rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
+/// The operation entries the app offers for a new operation (menu, ribbon, FCam-Fenster): only
+/// those made from the model or its sketches (FCam 0.46.0). `rect` takes only typed numbers; it
+/// stays for operations already in a job and for scripts, but has no menu or ribbon place.
+#[cfg(test)]
+pub(crate) const OFFERED_ENTRIES: &[&str] = &["hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
+/// The fields of a hole pattern typed as a grid. The dialog no longer has them (FCam 0.46.0); a
+/// script and an operation already in a job still give them.
+const PATTERN_GRID_KEYS: &[&str] = &["x", "y", "columns", "rows", "spacing_x", "spacing_y"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -202,6 +221,20 @@ pub trait Host {
         let _ = (panel, visible);
         Ok(())
     }
+
+    /// FCam's per-user setting `key` as JSON text (`user-storage@0.1`, `user-storage.get` on
+    /// `wasm32`); `None` when it is not there or the host keeps no settings.
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Saves FCam's per-user setting `key` (`user-storage.set`). SolidCraft refuses it from read
+    /// entries and the dialog hook. A host without settings keeps nothing.
+    fn user_set(&mut self, key: &str, json: &str) -> Result<(), EntryError> {
+        let _ = (key, json);
+        Ok(())
+    }
 }
 
 /// FCam's plugin id, as its manifest gives it: the wasm host calls name their data by it.
@@ -308,12 +341,16 @@ pub fn explain(entry: &str, e: &EntryError) -> String {
 /// changed FCam's document then shows the jobs in FCam's panel and keeps its rows for the
 /// panel's listener ([`panel::jobs::after_change`]).
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
-    let mut tracked = Tracked { host, wrote: false, preview: None };
+    let mut tracked = Tracked { host, wrote: false, preview: None, files: Vec::new(), edits: dialog::edits(entry) };
     let reply = execute_entry(&mut tracked, entry, params)?;
     if tracked.wrote {
         // The change itself succeeded; a panel that cannot be shown or kept leaves it standing,
         // and the listener then builds the rows itself.
         let _ = panel::jobs::after_change(tracked.host);
+    }
+    // The tool library or the machine list written: their panels show them again (FCam 0.45.0).
+    for path in std::mem::take(&mut tracked.files) {
+        let _ = panel::lists::after_write(tracked.host, &path);
     }
     Ok(reply)
 }
@@ -338,6 +375,12 @@ struct Tracked<'a> {
     wrote: bool,
     /// Whether this run is the form's preview; asked at the first file access.
     preview: Option<bool>,
+    /// The files of the `cam` folder this run wrote, each once.
+    files: Vec<String>,
+    /// Whether the entry is an edit entry: SolidCraft fails a read entry that saves a per-user
+    /// setting ("read entry may not use the host import user-storage.set"), even when FCam takes
+    /// the error, so a read entry never asks.
+    edits: bool,
 }
 
 impl Tracked<'_> {
@@ -362,7 +405,11 @@ impl Host for Tracked<'_> {
         if self.previewing() {
             return Ok(());
         }
-        self.host.write_file(grant, path, data)
+        self.host.write_file(grant, path, data)?;
+        if !self.files.iter().any(|f| f == path) {
+            self.files.push(path.to_owned());
+        }
+        Ok(())
     }
 
     fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
@@ -415,6 +462,17 @@ impl Host for Tracked<'_> {
     fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
         self.host.show_panel(panel, visible)
     }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, key: &str, json: &str) -> Result<(), EntryError> {
+        if !self.edits || self.previewing() {
+            return Ok(());
+        }
+        self.host.user_set(key, json)
+    }
 }
 
 fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
@@ -434,6 +492,8 @@ fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<Strin
             }
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
             if OPERATION_ENTRIES.contains(&entry) {
+                // The dialog's tool dropdown names the tool number (FCam 0.48.0).
+                toolchoice::apply(fields)?;
                 replace = replace_number(fields.remove(REPLACE))?;
                 // The picks as the app sent them, before they are turned and read, and the fields
                 // there were before, so the job's record knows which fields came from them.
@@ -461,7 +521,20 @@ fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<Strin
                         turn.turn_value(picked);
                     }
                 }
+                // The dialog sends its selection field even when nothing is picked; a script that
+                // gives no `geometry` keeps its own positions, grid or single hole.
+                let dialog_without_picks = fields.get("geometry").is_some_and(|g| g.is_null() || g.as_array().is_some_and(Vec::is_empty));
                 selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
+                // A new hole pattern from the dialog comes from the sketch: its points or circles
+                // picked. Without them it would be one hole at the zero.
+                if entry == "hole-pattern"
+                    && dialog_without_picks
+                    && replace.is_none()
+                    && fields.get("at").and_then(Value::as_str).is_none_or(|a| a.trim().is_empty())
+                    && !PATTERN_GRID_KEYS.iter().any(|k| fields.contains_key(*k))
+                {
+                    return Err(refuse("geometry", "Skizzenpunkte oder Kreise anklicken: das Bohrbild entsteht aus der Skizze"));
+                }
                 // The depth picked on the model is kept as the bottom's model Z, so a job plans
                 // the operation again without the pick. A refused pick in a turned setup names the
                 // setup's tool direction.
@@ -783,6 +856,7 @@ fn sketch_route(params: Value) -> (Value, bool) {
 fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, EntryError> {
     Ok(match entry {
         "about" => about(),
+        panel::SHOW => panel::show_all(host)?,
         "setup" => {
             let mut params = params;
             let turn = view::wanted(&mut params)?;
@@ -804,6 +878,8 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         | panel::jobs::DOWN
         | panel::jobs::SKIP
         | panel::jobs::REMOVE => panel::jobs::run(host, entry, params)?,
+        e if panel::jobs::ADD.iter().any(|(name, ..)| *name == e) => panel::jobs::run(host, entry, params)?,
+        e if panel::lists::ENTRIES.contains(&e) => panel::lists::run(host, entry, params)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
@@ -1819,6 +1895,14 @@ mod guest {
         fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), super::EntryError> {
             ui::show_panel(panel, visible).map_err(|e| super::EntryError::host("ui.show-panel", describe(&e)))
         }
+
+        fn user_get(&mut self, key: &str) -> Result<Option<String>, super::EntryError> {
+            craft::plugin::user_storage::get(key).map_err(|e| super::EntryError::host("user-storage.get", describe(&e)))
+        }
+
+        fn user_set(&mut self, key: &str, json: &str) -> Result<(), super::EntryError> {
+            craft::plugin::user_storage::set(key, json).map_err(|e| super::EntryError::host("user-storage.set", describe(&e)))
+        }
     }
 
     use craft::plugin::types::{ColorRole, Datum, Value as Cell};
@@ -2324,6 +2408,20 @@ mod tests {
         assert_eq!(one(json!({"depth": 8, "tool_diameter": 4, "length": 3})), "params");
     }
 
+    /// FCam 0.46.0: the dialog has no typed grid, so its Run without picked points or circles is
+    /// refused on the pick field instead of drilling one hole at the zero. A script that sends no
+    /// `geometry` still drills its own grid or single hole.
+    #[test]
+    fn a_hole_pattern_from_the_dialog_needs_picked_points() {
+        for nothing in [json!([]), Value::Null] {
+            let e = run("hole-pattern", json!({"geometry": nothing, "depth": 8, "tool_diameter": 4})).unwrap_err();
+            assert_eq!(e.field, "geometry", "{}", e.reason);
+            assert!(e.reason.contains("Skizzenpunkte"), "{}", e.reason);
+        }
+        let out = run("hole-pattern", json!({"depth": 8, "tool_diameter": 4})).unwrap();
+        assert!(out["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Z-8")), "{out}");
+    }
+
     #[test]
     fn a_hole_pattern_drills_at_picked_positions_less_the_work_zero() {
         // Model (30, 10) and (5, 5) with the work zero at model (10, 0): work X20 Y10 and X-5 Y5.
@@ -2382,7 +2480,9 @@ mod tests {
     fn the_plugin_dialog_can_draw_every_entry() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // `x-solidcraft-section`: a heading above the field (SolidCraft 0.50).
-        const NOTES: &[&str] = &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-section"];
+        // `x-solidcraft-enabled-when`: greyed, but kept and sent (SolidCraft 0.53).
+        const NOTES: &[&str] =
+            &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-enabled-when", "x-solidcraft-section"];
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         for entry in manifest["runtime"]["entries"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
@@ -2442,7 +2542,20 @@ mod tests {
                 let svg = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{name}: {}: {e}", file.display()));
                 assert!(svg.len() <= 64 * 1024 && svg.contains("viewBox=\"0 0 64 64\""), "{name}: {icon}");
             }
-            let properties = schema["properties"].as_object().unwrap();
+            // A shared field (`$ref` into the manifest's `$defs`) as the app inlines it on loading.
+            let properties: serde_json::Map<String, Value> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, p)| {
+                    let Some(r) = p.get("$ref").and_then(Value::as_str) else { return (key.clone(), p.clone()) };
+                    let def = r.strip_prefix("#/$defs/").and_then(|d| manifest["$defs"].get(d)).unwrap_or_else(|| panic!("{name}.{key}: `{r}`"));
+                    let mut field = def.as_object().unwrap().clone();
+                    field.extend(p.as_object().unwrap().iter().filter(|(k, _)| k.as_str() != "$ref").map(|(k, v)| (k.clone(), v.clone())));
+                    (key.clone(), Value::Object(field))
+                })
+                .collect();
+            let properties = &properties;
             for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
                 assert!(properties.contains_key(required.as_str().unwrap()), "{name}: {required} is required but no field");
             }
@@ -2493,8 +2606,10 @@ mod tests {
                 }
                 // A shown-when condition (SolidCraft 0.46) names another field of this entry that
                 // is a choice, and only values it offers.
-                if let Some(condition) = p.get("x-solidcraft-visible-when") {
-                    check_condition(name, key, condition, properties);
+                for when in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+                    if let Some(condition) = p.get(when) {
+                        check_condition(name, key, condition, properties);
+                    }
                 }
             }
         }

@@ -14,6 +14,8 @@ struct App {
     scripted: bool,
     /// The bytes of FCam's document read through `get-document`.
     read: usize,
+    /// A listener's or a workspace hook's call: SolidCraft refuses `ui.clear-data` there.
+    listening: bool,
 }
 
 impl Host for App {
@@ -58,6 +60,9 @@ impl Host for App {
     }
 
     fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        if self.listening {
+            return Err(EntryError::host("ui.clear-data", "denied: ui.clear-data from listener"));
+        }
         self.panels.clear(panel);
         Ok(())
     }
@@ -79,7 +84,8 @@ impl App {
         let column = |i: usize, key: &str| text(format!("{ROWS}/{i}/{key}")).unwrap_or_default();
         (0..)
             .map_while(|i| {
-                let id = text(format!("{ROWS}/{i}/id"))?;
+                // The rows a listener blanked have the empty id.
+                let id = text(format!("{ROWS}/{i}/id")).filter(|id| !id.is_empty())?;
                 Some((id, column(i, "name"), column(i, "kind"), column(i, "state")))
             })
             .collect()
@@ -97,6 +103,7 @@ impl App {
 }
 
 fn run(app: &mut App, entry: &str, params: Value) -> Result<Value, EntryError> {
+    app.listening = params.get("design").is_some() || params.get("workspace").is_some();
     execute_with(app, entry, &params.to_string()).map(|text| serde_json::from_str(&text).unwrap())
 }
 
@@ -301,12 +308,12 @@ fn an_entry_from_the_menu_shows_its_change_in_the_panel_and_keeps_the_rows() {
     run(&mut app, "hole-pattern", holes).unwrap();
     // No refresh pressed: the entry itself showed the new operation.
     assert!(app.rows().iter().any(|r| r.1 == "3 Hole pattern"), "{:?}", app.rows());
-    let shown = app.panels.data.clone();
+    let shown = app.rows();
     // The listener then reads the kept rows, and of the document only its length.
     app.panels = Panels::default();
     app.read = 0;
     assert_eq!(changed(&mut app)["cached"], true);
-    assert_eq!(app.panels.data, shown);
+    assert_eq!(app.rows(), shown);
     assert!(app.read <= 1, "the listener read {} bytes of the document", app.read);
 }
 
@@ -318,14 +325,14 @@ fn entering_the_workspace_shows_the_panel_with_the_rows_kept_ready() {
     let mut app = platte();
     let holes = json!({"job": "Platte", "x": 0, "y": 0, "columns": 3, "spacing_x": 10, "depth": 4, "tool_number": 2});
     run(&mut app, "hole-pattern", holes).unwrap();
-    let shown = app.panels.data.clone();
+    let shown = app.rows();
     let files = app.files.clone();
     let writes = app.storage.writes;
     app.panels = Panels::default();
     app.read = 0;
     let reply = run(&mut app, REFRESH, json!({"workspace": super::super::WORKSPACE})).unwrap();
     assert_eq!(reply["cached"], true, "{reply}");
-    assert_eq!(app.panels.data, shown);
+    assert_eq!(app.rows(), shown);
     assert_eq!(app.panels.shown.get(JOBS_PANEL), Some(&true));
     assert!(app.read <= 1, "the hook read {} bytes of the document", app.read);
     assert_eq!((app.files.clone(), app.storage.writes), (files, writes), "the hook only reads");
@@ -420,4 +427,84 @@ fn the_listener_hands_over_no_more_rows_than_its_fuel_allows() {
     run(&mut app, REFRESH, json!({})).unwrap();
     assert_eq!(app.panels.data, all);
     assert!(app.rows().iter().any(|r| r.1 == format!("{n} Hole pattern")));
+}
+
+/// FCam 0.45.2: "Übersicht" (until 0.47.0 "FCam-Panels zeigen") opens all three panels again and fills the jobs, also when
+/// the lists in the `cam` folder are missing.
+#[test]
+fn the_menu_entry_opens_every_panel_again_and_fills_the_jobs() {
+    let mut app = platte();
+    app.panels = Panels::default();
+    let reply = run(&mut app, super::super::SHOW, json!({})).unwrap();
+    for panel in [JOBS_PANEL, super::super::lists::TOOLS_PANEL, super::super::lists::MACHINES_PANEL] {
+        assert_eq!(app.panels.shown.get(panel), Some(&true), "{panel} {reply}");
+    }
+    assert_eq!(reply["jobs"], 6);
+    assert_eq!(app.rows().len(), 6);
+    assert_eq!((reply["tools"].clone(), reply["machines"].clone()), (json!(0), json!(0)));
+}
+/// FCam 0.46.0: SolidCraft refuses `ui.clear-data` from a listener ("denied: ui.clear-data from
+/// listener"). The listener overwrites the rows instead: a shorter list leaves nothing of the
+/// longer one, not even a column the new row leaves empty.
+#[test]
+fn the_listener_replaces_the_rows_without_clearing_the_panel() {
+    let mut app = platte();
+    let before = app.rows();
+    assert_eq!(before.len(), 6);
+    let contour = app.row("1 Rectangle contour");
+    let kept = (app.storage.document.clone(), app.storage.blobs.clone());
+    press(&mut app, REMOVE, &contour).unwrap();
+    let shorter = app.rows();
+    assert_eq!(shorter.len(), 5);
+    // Undo: the longer list again, then redo: the shorter one, each through the listener only.
+    let after = (app.storage.document.clone(), app.storage.blobs.clone());
+    (app.storage.document, app.storage.blobs) = kept;
+    assert_eq!(changed(&mut app)["cached"], true);
+    assert_eq!(app.rows(), before);
+    (app.storage.document, app.storage.blobs) = after;
+    assert_eq!(changed(&mut app)["cached"], true);
+    assert_eq!(app.rows(), shorter);
+    // The row that moved up keeps no column of the row that stood there.
+    let tool_row = shorter.iter().position(|r| r.1 == "T1").unwrap();
+    let state = app.panels.cell(JOBS_PANEL, &format!("{ROWS}/{tool_row}/tool"));
+    assert_eq!(state, Some(&Cell::Text(String::new())));
+    // The rows after the list are blanked, not left standing.
+    let last = format!("{ROWS}/{}/name", shorter.len());
+    assert_eq!(app.panels.cell(JOBS_PANEL, &last), Some(&Cell::Text(String::new())));
+}
+
+/// FCam 0.46.0: a setup picked in the panel takes a new operation. Its add button makes the setup
+/// current and opens the operation's form for it; the form's Run then adds the operation there.
+#[test]
+fn a_picked_setup_takes_a_new_operation_from_the_second_toolbar() {
+    let mut app = platte();
+    run(&mut app, "setup", json!({"job": "Platte", "name": "Rückseite"})).unwrap();
+    run(&mut app, REFRESH, json!({})).unwrap();
+    let front = app.row("Aufspannung 1");
+    press(&mut app, "panel-add-pattern", &front).unwrap();
+    let (entry, form) = app.forms.pop().unwrap();
+    assert_eq!(entry, "hole-pattern");
+    assert_eq!(form, json!({"job": "Platte", "add": true, "setup": "Aufspannung 1"}));
+    assert_eq!(app.storage.job("Platte")["current"], "Aufspannung 1");
+    // The panel shows the setup as current at once.
+    assert!(app.rows().iter().any(|r| r.1 == "Aufspannung 1" && r.3 == "aktuell"), "{:?}", app.rows());
+    // The form's Run, with what the form carries: the operation goes into that setup.
+    let mut fields = form.as_object().unwrap().clone();
+    for (k, v) in json!({"at": "5, 5", "depth": 4, "tool_number": 2}).as_object().unwrap() {
+        fields.insert(k.clone(), v.clone());
+    }
+    run(&mut app, "hole-pattern", Value::Object(fields.clone())).unwrap();
+    let job = app.storage.job("Platte");
+    assert_eq!(job["setups"][0]["operations"].as_array().unwrap().len(), 3);
+    assert_eq!(job["setups"][1]["operations"].as_array().map_or(0, Vec::len), 0);
+    // A form left open while another setup became current is refused, not put elsewhere.
+    run(&mut app, "job", json!({"job": "Platte", "setup": "Rückseite", "kind": "current"})).unwrap();
+    assert!(run(&mut app, "hole-pattern", Value::Object(fields)).is_err());
+    // An operation row stands for its setup; without a pick the button says what to pick.
+    let op = app.row("1 Rectangle contour");
+    press(&mut app, "panel-add-bore", &op).unwrap();
+    assert_eq!(app.forms.pop().unwrap().1["setup"], "Aufspannung 1");
+    let e = press(&mut app, "panel-add-face", "").unwrap_err();
+    assert!(e.reason.contains("Aufspannung"), "{}", e.reason);
+    assert!(app.forms.is_empty());
 }
