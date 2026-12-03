@@ -2577,7 +2577,8 @@ mod tests {
                     ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
                     ("integer", false) => &["minimum", "maximum"],
                     ("boolean", false) => &[],
-                    ("string", true) => &["enum"],
+                    // A bare `enum` shows its English values; FCam 0.49.3 titles every choice in German.
+                    ("string", true) => panic!("{name}.{key}: a choice needs `oneOf` with a title per value"),
                     // A choice with shown titles (SolidCraft 0.45): each option a value and a title.
                     ("string", false) if p.get("oneOf").is_some() => {
                         for option in p["oneOf"].as_array().unwrap() {

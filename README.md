@@ -372,6 +372,11 @@ FCam 0.42.1 keeps the panel current by itself:
 - An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
   refused as an older state once; "Aktualisieren" gives the new ones).
 
+FCam 0.49.3 shows every choice in its dialogs in German: tool kind and material, target, machine
+kind, contour or pocket, side, bore kind, facing strategy and direction, chamfer or engraving. The
+values stay the same (`flat_endmill`, `pocket`, ...), so scripts, MCP calls and saved jobs keep
+working; only the dialog shows titles. A test refuses a bare `enum` in a dialog.
+
 FCam 0.49.2 is ready for SolidCraft 0.54 and still runs on 0.53.
 
 - **A sentence on top of each dialog.** SolidCraft 0.54 no longer shows the plugin's description

@@ -1413,7 +1413,7 @@ fn a_changed_tool_keeps_what_its_form_does_not_show_while_it_stays_that_cutter()
 fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
     let manifest: Value = serde_json::from_str(include_str!("../../../../plugin/plugin.json")).unwrap();
     let entry = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "tool").unwrap();
-    let kinds: Vec<&str> = entry["input_schema"]["properties"]["kind"]["enum"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+    let kinds: Vec<&str> = entry["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap().iter().map(|k| k["const"].as_str().unwrap()).collect();
     assert_eq!(kinds, super::TOOL_FORM_KINDS);
     // A kind the form does not offer is not opened in it.
     assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), super::Owner::Library), Value::Null);
