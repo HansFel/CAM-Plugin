@@ -372,6 +372,43 @@ FCam 0.42.1 keeps the panel current by itself:
 - An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
   refused as an older state once; "Aktualisieren" gives the new ones).
 
+FCam 0.49.2 is ready for SolidCraft 0.54 and still runs on 0.53.
+
+- **A sentence on top of each dialog.** SolidCraft 0.54 no longer shows the plugin's description
+  above every form. It shows the command's own `description` instead and takes the dialog's title
+  from the schema's `title`. Every FCam command with a menu place now has both. The title is its
+  menu name, so the dialogs keep the names they had in 0.53.
+- **Help with a paragraph per tab.** Each tab of "FCam Hilfe" starts with a short paragraph (a text
+  widget shows fixed text, which a table cell would cut), then the table of terms.
+- **Panel layouts in files.** The four panels' layouts are in `plugin/layouts/<panel>.json`
+  (`"layout": {"file": ...}`, SolidCraft 0.53 and later), packed into the zip as `fcam/layouts/`.
+  plugin.json is smaller by about 7 KB and leaves 16 KiB free again. A test writes the files from
+  the code with `FCAM_WRITE_LAYOUTS=1` and checks that they match it.
+- The host tests pass with the SolidCraft 0.54.1 CLI and with the 0.53 CLI.
+
+FCam 0.49.0 lets each machine move out of the work in its own way.
+
+- **Before each tool change.** The machine dialog has a field "Vor Werkzeugwechsel" for lines in
+  the control's language, separated by `|`, such as `G53 G0 Z0` (Heidenhain:
+  `L Z+0 R0 FMAX M91`). FCam writes them after the spindle stops and before the tool change.
+  The tool then goes across in X and Y first and comes down in Z last.
+- **Park at the end.** The field "Parken am Ende" holds the lines written before the program's
+  end code: first Z up in machine coordinates, then aside. Aside can be in machine coordinates
+  (`G53 G0 Z0 | G53 G0 X500 Y-200`) or in the work offset (`G53 G0 Z0 | G0 X500 Y-200`), so a big
+  or slow machine need not travel to its end.
+- **Checked lines.** FCam only takes lines it can vouch for. Allowed: rapids in machine
+  coordinates (`G53 G0`, Klartext `M91`/`M92`), rapids across in X and Y once Z is up, and codes
+  that move nothing (`M5`, `M9`, `G49`). Refused: feeds, arcs, `G28`/`G91`, a spindle start, a
+  program end, and a Z move in the work offset. Without macros the programs stay as they were.
+  Plasma tables have no macros.
+- **Help panel (0.49.1).** The menu entry "FCam Hilfe" (formerly "Über FCam", the entry `about`) opens the
+  panel "FCam Hilfe". It explains FCam in German, one tab per area: Start, Job, Aufspannung,
+  Bearbeitungen, Werkzeuge, Maschinen, Programm and Panels. Each tab is a table of term and
+  explanation. `about` still answers with the version, the entries and the posts.
+- **Job actions in German (0.49.1).** The field "Aktion" of the form "Job" shows German titles, such as
+  "Anzeigen", "Programm schreiben" and "Bearbeitung ändern". Scripts still send `list`, `post`
+  and the other keys.
+
 FCam 0.48.0 suggests tools in the operation dialogs and adds a filter to the tools panel.
 
 - **Tool dropdown.** Every operation dialog has a field "Werkzeug" above "Werkzeugnummer". It

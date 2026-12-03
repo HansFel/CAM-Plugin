@@ -21,6 +21,7 @@ mod helix;
 mod klartext;
 mod lead;
 mod machine;
+mod macros;
 mod offset;
 mod open;
 mod ops;
@@ -42,6 +43,7 @@ pub use gcode::{Operation, Program, emit, parse, parse_lines, work_offset_code};
 pub use helix::{HelixParams, ThreadParams, helical_bore, thread_mill};
 pub use lead::{Lead, Leads};
 pub use machine::{MAX_MACHINE_NAME, Machine, MachineKind, Overload, RotaryAxis, Torch, reach};
+pub use macros::{MAX_MACRO_LINE, MAX_MACRO_LINES, check_macro, macro_lines};
 pub use offset::offset_regions;
 pub use open::{OpenContourParams, OpenPath, OpenSide};
 pub use ops::{

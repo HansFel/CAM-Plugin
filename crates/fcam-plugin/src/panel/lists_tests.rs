@@ -102,7 +102,8 @@ fn press(app: &mut App, panel: &str, action: &str, row: &str) -> Result<Value, E
 }
 
 fn library_tool(app: &mut App, number: u32, kind: &str, diameter: f64) {
-    let tool = json!({"ziel": "library", "number": number, "kind": kind, "diameter": diameter, "flute_length": 22, "feed": 500, "spindle_rpm": 10000});
+    let tool =
+        json!({"ziel": "library", "number": number, "kind": kind, "diameter": diameter, "flute_length": 22, "feed": 500, "spindle_rpm": 10000});
     run(app, "tool", tool).unwrap();
 }
 

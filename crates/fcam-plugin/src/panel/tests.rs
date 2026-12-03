@@ -37,8 +37,19 @@ fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
     let m = manifest();
     assert!(m["capabilities"].as_array().unwrap().iter().any(|c| c == "ui@0.1"), "ui@0.1 is missing");
     let d = declarations();
-    // What `describe` builds in code is exactly what the manifest declares.
+    // `FCAM_WRITE_LAYOUTS=1`: writes the layout files (`plugin/layouts/<panel>.json`) from the code.
+    if std::env::var_os("FCAM_WRITE_LAYOUTS").is_some() {
+        for panel in &d.panels {
+            let text = serde_json::to_string_pretty(&panel.layout).unwrap() + "\n";
+            std::fs::write(super::layout_path(&format!("layouts/{}.json", panel.id)), text).unwrap();
+        }
+    }
+    // What `describe` builds in code is exactly what the manifest declares, each panel's layout
+    // in its own file (FCam 0.49.2: they took a tenth of plugin.json's 64 KiB).
     assert_eq!(Ok(d.clone()), parse(MANIFEST));
+    for (panel, declared) in d.panels.iter().zip(m["runtime"]["ui"]["panels"].as_array().unwrap()) {
+        assert_eq!(declared["layout"], serde_json::json!({"file": format!("layouts/{}.json", panel.id)}), "{}", panel.id);
+    }
     assert_eq!(d.ui_version, 1, "ui_version 2 (controls) works only from plugin.json, not through describe");
     assert!(d.panels.iter().any(|p| p.id == JOBS_PANEL));
 }
@@ -121,7 +132,8 @@ fn the_fertigung_workspace_holds_every_operation_once_and_docks_the_jobs_panel()
     // FCam 0.45.0: the tool library and the machine list dock beside the jobs.
     let right = vec![JOBS_PANEL.to_owned(), lists::TOOLS_PANEL.to_owned(), lists::MACHINES_PANEL.to_owned()];
     assert_eq!(w.panels, vec![(DockZone::Right, right)]);
-    assert_eq!(d.panels.len(), 3);
+    // The help panel (FCam 0.49.1) opens from the menu, not with the workspace.
+    assert_eq!(d.panels.len(), 4);
     // The app's own panels stay, the sketch palette among them (FCam 0.45.1).
     for kept in ["browser", "sketch-options", "history"] {
         assert!(w.builtin_panels.iter().any(|p| p == kept), "`{kept}` is hidden in the workspace");
@@ -264,4 +276,44 @@ fn ribbon_labels_fit_and_the_overview_opens_the_panels() {
     let slots = |name: &str| entries.iter().find(|e| e["name"] == name).unwrap()["slots"].clone();
     assert!(slots("overview").is_null(), "the overview window still has a menu place");
     assert_eq!(slots(SHOW)[0], json!({"kind": "menu", "name": "Übersicht"}));
+}
+
+/// FCam 0.49.1: "FCam Hilfe" (the entry `about`) opens the help panel with a row per term in
+/// every tab, and still names the entries and posts.
+#[test]
+fn the_help_opens_its_panel_with_every_topic_filled() {
+    let mut host = PanelHost::default();
+    let reply = crate::execute_with(&mut host, "about", "{}").unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["entries"], serde_json::json!(ENTRIES));
+    assert_eq!(reply["help"][0], "Start");
+    assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
+    for topic in help::TOPICS {
+        assert!(!topic.rows.is_empty() && !topic.rows[0].0.is_empty(), "{}", topic.label);
+        assert!(topic.intro.ends_with('.') && topic.intro.chars().count() <= 300, "{}: its paragraph", topic.label);
+        for (i, (_, text)) in topic.rows.iter().enumerate() {
+            assert_eq!(host.panels.cell(help::HELP_PANEL, &format!("{}/{i}/text", topic.bind)), Some(&Cell::Text((*text).into())));
+            assert!(text.chars().count() <= 120, "{}: a short row: {text}", topic.label);
+        }
+    }
+    // Every job action the help names is one the form offers.
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let job = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "job").unwrap();
+    let titles: Vec<&str> =
+        job["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap().iter().map(|o| o["title"].as_str().unwrap()).collect();
+    assert_eq!(titles.len(), 15);
+    let job_help = help::TOPICS.iter().find(|t| t.label == "Job").unwrap();
+    for title in titles {
+        assert!(job_help.rows.iter().any(|(term, _)| *term == format!("Aktion: {title}")), "the help explains `{title}`");
+    }
+}
+
+/// The job form's actions, now with German titles, are still exactly FCam's job kinds.
+#[test]
+fn every_job_action_of_the_form_is_a_job_kind() {
+    let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
+    let job = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "job").unwrap();
+    for o in job["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap() {
+        assert!(serde_json::from_value::<crate::job::JobKind>(o["const"].clone()).is_ok(), "{o}");
+    }
 }

@@ -1,0 +1,331 @@
+{
+  "root": 0,
+  "nodes": [
+    {
+      "widget": {
+        "tabs": [
+          {
+            "label": "Start",
+            "child": 1
+          },
+          {
+            "label": "Job",
+            "child": 4
+          },
+          {
+            "label": "Aufspannung",
+            "child": 7
+          },
+          {
+            "label": "Bearbeitungen",
+            "child": 10
+          },
+          {
+            "label": "Werkzeuge",
+            "child": 13
+          },
+          {
+            "label": "Maschinen",
+            "child": 16
+          },
+          {
+            "label": "Programm",
+            "child": 19
+          },
+          {
+            "label": "Panels",
+            "child": 22
+          }
+        ]
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "FCam macht aus dem Modell NC-Programme. Der Weg: Maschine (wenn du willst), Aufspannung, Werkzeuge, Bearbeitungen, Bahnen ansehen, Programm schreiben, an der Maschine prüfen."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/start",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          5,
+          6
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Ein Job hält alles, was ein Teil braucht: seine Aufspannungen, Bearbeitungen und Werkzeuge. Der Dialog „Job“ zeigt ihn, schreibt das Programm und ordnet ihn; „Aktion“ sagt, was geschieht."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/job",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          8,
+          9
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Eine Aufspannung ist eine Lage des Teils in der Maschine. Sie legt fest, woher das Werkzeug kommt, wo der Nullpunkt liegt, was das Rohteil ist und für welche Steuerung das Programm geschrieben wird."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/aufspannung",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          11,
+          12
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Jede Bearbeitung kommt in die aktuelle Aufspannung und wird in ihrer Reihenfolge ins Programm geschrieben. Geometrie wird im Modell angeklickt; das Werkzeug schlägt FCam aus den passenden vor."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/bearbeitungen",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          14,
+          15
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Werkzeuge gibt es an drei Orten: im Job, im Werkzeugsatz einer Maschine und in deiner Bibliothek. Der Dialog „Werkzeug“ legt sie an, ändert, kopiert und übernimmt sie zwischen diesen Orten."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/werkzeuge",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          17,
+          18
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Die Maschinenliste beschreibt deine Maschinen. FCam prüft jedes Programm gegen die Maschine seiner Aufspannung und schreibt es in ihrer Sprache, mit ihrer Endung und in ihren Programmordner."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/maschinen",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          20,
+          21
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Das Programm entsteht pro Aufspannung. FCam liest es zurück und vergleicht es mit dem Werkzeugweg, bevor es gespeichert wird. Spannmittel und Halter prüft FCam nicht."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/programm",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    },
+    {
+      "widget": {
+        "group": [
+          23,
+          24
+        ]
+      }
+    },
+    {
+      "widget": {
+        "text": "Die Panels zeigen Jobs, Werkzeuge und Maschinen und bleiben beim Ändern des Modells aktuell. Ein Doppelklick auf eine Zeile öffnet sie im passenden Dialog."
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/panels",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "term",
+              "label": "Begriff",
+              "unit": null
+            },
+            {
+              "key": "text",
+              "label": "Erklärung",
+              "unit": null
+            }
+          ],
+          "select": "none",
+          "on_select": null,
+          "on_edit": null
+        }
+      }
+    }
+  ]
+}

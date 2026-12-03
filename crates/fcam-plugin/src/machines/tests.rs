@@ -104,7 +104,7 @@ fn op(name: &str, tool: Tool, rpm: f64, path: Toolpath) -> Operation {
 }
 
 fn program(operations: Vec<Operation>) -> Program {
-    Program { name: "Prüfung".into(), operations, work_offset: None }
+    Program { name: "Prüfung".into(), operations, work_offset: None, ..Default::default() }
 }
 
 #[test]
@@ -465,4 +465,36 @@ fn the_machine_dialog_names_the_machines_there_and_loads_one_by_its_name() {
     let new = hook(&mut folder, json!({"name": "Laser"}));
     assert!(new["name"]["hint"].as_str().unwrap().starts_with("neue Maschine „Laser“"), "{new:?}");
     assert_eq!(new.len(), 1, "nothing loaded for a new name");
+}
+
+/// FCam 0.49.0: a mill's macros before each tool change and at the end, lines separated by `|`,
+/// checked in its control's language; the form gives them back as typed.
+#[test]
+fn a_mill_keeps_its_tool_change_and_park_macros_checked_in_its_controls_language() {
+    let mut folder = Folder::default();
+    let with = changed(changed(mill(), "tool_change_macro", json!("G53 G0 Z0")), "park_macro", json!(" G53 G0 Z0 | G0 X500 Y-200 |"));
+    run(&mut folder, with).unwrap();
+    let entry = only(&mut folder);
+    assert_eq!(entry.machine.tool_change_macro, ["G53 G0 Z0"]);
+    assert_eq!(entry.machine.park_macro, ["G53 G0 Z0", "G0 X500 Y-200"]);
+    let form = super::form(&entry);
+    assert_eq!((form["tool_change_macro"].as_str(), form["park_macro"].as_str()), (Some("G53 G0 Z0"), Some("G53 G0 Z0 | G0 X500 Y-200")));
+    run(&mut folder, form).unwrap();
+    assert_eq!(only(&mut folder), entry, "back unchanged through the form");
+    // Across before Z is up, Z in the work offset, a Klartext line for a G-code control: refused on the field.
+    for (field, text) in [("park_macro", "G0 X500 Y-200"), ("tool_change_macro", "G0 Z50"), ("tool_change_macro", "L Z+0 R0 FMAX M91")] {
+        let e = run(&mut folder, changed(mill(), field, json!(text))).unwrap_err();
+        assert_eq!(e.field, field, "{text}: {}", e.reason);
+        assert!(e.reason.contains("Fräse 1"), "{}", e.reason);
+    }
+    // Heidenhain takes its own lines.
+    let heidenhain = changed(changed(mill(), "post", json!("heidenhain")), "tool_change_macro", json!("L Z+0 R0 FMAX M91"));
+    run(&mut folder, heidenhain).unwrap();
+    assert_eq!(only(&mut folder).machine.tool_change_macro, ["L Z+0 R0 FMAX M91"]);
+    // A plasma table has none; leaving the field out removes the macro.
+    let e = run(&mut folder, changed(plasma(), "park_macro", json!("G53 G0 Z0"))).unwrap_err();
+    assert_eq!(e.field, "park_macro");
+    run(&mut folder, mill()).unwrap();
+    assert!(only(&mut folder).machine.tool_change_macro.is_empty());
+    assert!(!folder.text().contains("macro"), "not written when empty: {}", folder.text());
 }

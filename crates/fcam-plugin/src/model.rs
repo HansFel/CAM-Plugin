@@ -737,7 +737,7 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
     } else {
         format!("{} holes D{}", input.body, mm(diameter))
     };
-    let program = Program { name, operations, work_offset: None };
+    let program = Program { name, operations, work_offset: None, ..Default::default() };
     let mut extra = serde_json::Map::new();
     if predrill {
         extra.insert("predrill".into(), json!(true));

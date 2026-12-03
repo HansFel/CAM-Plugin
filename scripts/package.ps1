@@ -1,6 +1,7 @@
 # Builds FCam's plugin package: target\package\fcam-<version>.zip with plugin.json and fcam.wasm.
 # Needs the wasm32-unknown-unknown target and wasm-tools (path in $env:WASM_TOOLS, or on PATH).
-# target\package\fcam also gets the icons and the host test cases (plugin\tests); the zip has no tests.
+# target\package\fcam also gets the icons, the panel layouts (plugin\layouts) and the host test cases
+# (plugin\tests); the zip has no tests.
 # -Test runs them afterwards with `solidcraft-cli plugin test --require-cases`
 # (path in $env:SOLIDCRAFT_CLI, or on PATH).
 param([switch]$Test)
@@ -15,7 +16,7 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Copy-Item plugin\plugin.json "$dir\plugin.json"
 # robocopy /MIR keeps the folder exactly like the source; exit codes below 8 are success.
-foreach ($sub in 'icons', 'tests') {
+foreach ($sub in 'icons', 'layouts', 'tests') {
     robocopy "plugin\$sub" "$dir\$sub" /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { exit $LASTEXITCODE }
 }
@@ -35,6 +36,10 @@ try {
     # The commands' icons (`x-solidcraft-icon` in plugin.json), as fcam/icons/<name>.svg.
     foreach ($icon in Get-ChildItem plugin\icons -Filter *.svg) {
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $icon.FullName, "fcam/icons/$($icon.Name)", 'Optimal') | Out-Null
+    }
+    # The panels' layouts (`"layout": {"file": "layouts/<panel>.json"}`, FCam 0.49.2).
+    foreach ($layout in Get-ChildItem plugin\layouts -Filter *.json) {
+        [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $layout.FullName, "fcam/layouts/$($layout.Name)", 'Optimal') | Out-Null
     }
 } finally {
     $archive.Dispose()

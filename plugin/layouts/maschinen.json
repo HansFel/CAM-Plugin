@@ -1,0 +1,67 @@
+{
+  "root": 0,
+  "nodes": [
+    {
+      "widget": {
+        "group": [
+          1,
+          2
+        ]
+      }
+    },
+    {
+      "widget": {
+        "toolbar": [
+          {
+            "label": "Aktualisieren",
+            "icon": null,
+            "entry": "panel"
+          },
+          {
+            "label": "Neue Maschine",
+            "icon": null,
+            "entry": "panel-new"
+          },
+          {
+            "label": "Werkzeug dazu",
+            "icon": null,
+            "entry": "panel-machines-tool"
+          },
+          {
+            "label": "Bearbeiten",
+            "icon": null,
+            "entry": "panel-open"
+          }
+        ]
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/rows",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "name",
+              "label": "Name",
+              "unit": null
+            },
+            {
+              "key": "kind",
+              "label": "Art",
+              "unit": null
+            },
+            {
+              "key": "info",
+              "label": "Details",
+              "unit": null
+            }
+          ],
+          "select": "single",
+          "on_select": null,
+          "on_edit": "panel-open"
+        }
+      }
+    }
+  ]
+}

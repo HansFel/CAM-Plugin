@@ -31,6 +31,7 @@ fn peck_drilling_reaches_depth_retracts_and_reads_back_for_linuxcnc() {
         name: "Drill test".into(),
         operations: vec![Operation { name: "Holes".into(), tool, spindle_rpm: 2400.0, coolant: true, path }],
         work_offset: Some(2),
+        ..Default::default()
     };
     let post = Post::builtin("linuxcnc").unwrap();
     let text = emit(&program, &post).unwrap();
@@ -52,6 +53,7 @@ fn canned_cycles_write_each_hole_as_one_block_and_read_back() {
             name: "Cycles".into(),
             operations: vec![Operation { name: "Holes".into(), tool: tool.clone(), spindle_rpm: 2400.0, coolant: false, path }],
             work_offset: None,
+            ..Default::default()
         }
     };
     let mut post = Post::linuxcnc();
@@ -173,6 +175,7 @@ fn drill_cycles_that_do_not_match_their_moves_are_written_move_by_move() {
             name: "x".into(),
             operations: vec![Operation { name: "o".into(), tool: tool.clone(), spindle_rpm: 2000.0, coolant: false, path }],
             work_offset: None,
+            ..Default::default()
         };
         let text = emit(&program, &post).unwrap();
         assert!(
@@ -324,6 +327,7 @@ fn one_op(path: Toolpath, tool: Tool) -> Program {
         name: "Comp".into(),
         operations: vec![Operation { name: "Contour".into(), tool, spindle_rpm: 8000.0, coolant: false, path }],
         work_offset: None,
+        ..Default::default()
     }
 }
 
@@ -913,6 +917,7 @@ fn drill_program() -> Program {
         work_offset: None,
         name: "Bracket (rev 2)".into(),
         operations: vec![Operation { name: "Drill".into(), tool: t, spindle_rpm: 3000.0, coolant: true, path }],
+        ..Default::default()
     }
 }
 
@@ -983,6 +988,7 @@ fn written_program_reads_back_as_the_same_path() {
         work_offset: None,
         name: "p".into(),
         operations: vec![Operation { name: "Pocket".into(), tool: tool(6.0), spindle_rpm: 12000.0, coolant: false, path: path.clone() }],
+        ..Default::default()
     };
     for arcs in [true, false] {
         let mut post = Post::rs274();
@@ -1015,6 +1021,7 @@ fn every_post_writes_within_its_own_precision() {
         work_offset: None,
         name: "p".into(),
         operations: vec![Operation { name: "Pocket".into(), tool: tool(6.0), spindle_rpm: 12000.0, coolant: false, path: path.clone() }],
+        ..Default::default()
     };
     let mut inch = Post::rs274();
     inch.units = Units::Inch;
@@ -1051,6 +1058,7 @@ fn every_post_writes_within_its_own_precision() {
         work_offset: None,
         name: "e".into(),
         operations: vec![Operation { path: Toolpath::new(vec![Move::Rapid { to: Vec3::new(0.0, 0.0, 10.0) }]), ..program.operations[0].clone() }],
+        ..Default::default()
     };
     let r = readback(&text, &empty, &Post::rs274()).unwrap();
     assert_eq!(r.max_deviation, r.reach);
@@ -1068,6 +1076,7 @@ fn arc_too_short_to_write_is_never_a_full_circle() {
         work_offset: None,
         name: "p".into(),
         operations: vec![Operation { name: "o".into(), tool: tool(6.0), spindle_rpm: 1000.0, coolant: false, path: Toolpath::new(moves) }],
+        ..Default::default()
     };
     let text = emit(&program, &Post::rs274()).unwrap();
     assert!(!text.contains("G2 ") && !text.contains("G3 "), "{text}");
@@ -1151,6 +1160,7 @@ fn hostile_values_are_errors_never_panics() {
             work_offset: None,
             name: "x".into(),
             operations: vec![Operation { name: "o".into(), tool: tool(6.0), spindle_rpm: b, coolant: false, path }],
+            ..Default::default()
         };
         let _ = emit(&program, &Post::rs274());
     }
@@ -1224,6 +1234,7 @@ fn an_arc_slot_keeps_its_arc() {
         name: "Slot".into(),
         operations: vec![Operation { name: "Slot".into(), tool: tool(4.0), spindle_rpm: 4000.0, coolant: false, path }],
         work_offset: None,
+        ..Default::default()
     };
     let post = Post::builtin("linuxcnc").unwrap();
     let text = emit(&program, &post).unwrap();
@@ -1863,6 +1874,7 @@ fn an_open_contour_keeps_arcs_as_arcs_and_reads_back() {
         name: "Open".into(),
         operations: vec![Operation { name: "Open".into(), tool: tool(6.0), spindle_rpm: 2000.0, coolant: false, path: toolpath }],
         work_offset: None,
+        ..Default::default()
     };
     let post = Post::builtin("linuxcnc").unwrap();
     let text = emit(&program, &post).unwrap();
@@ -1889,6 +1901,7 @@ fn every_builtin_post_writes_and_reads_back_a_contour_and_a_drill_job() {
             Operation { name: "Drill".into(), tool: drill_tool, spindle_rpm: 3000.0, coolant: false, path: drill_path },
         ],
         work_offset: Some(2),
+        ..Default::default()
     };
     // Klartext has no work offset to write: its own test below.
     for name in Post::BUILTIN.iter().filter(|n| **n != "heidenhain") {
@@ -1951,6 +1964,7 @@ fn tapped_holes_are_written_as_rigid_tapping_or_refused() {
         name: "Tap".into(),
         operations: vec![Operation { name: "M6".into(), tool: m6.clone(), spindle_rpm: 500.0, coolant: false, path: path.clone() }],
         work_offset: None,
+        ..Default::default()
     };
     for name in Post::BUILTIN {
         let post = Post::builtin(name).unwrap();
@@ -1983,6 +1997,7 @@ fn tapped_holes_are_written_as_rigid_tapping_or_refused() {
         name: "Tap".into(),
         operations: vec![Operation { name: "M6".into(), tool: m6, spindle_rpm: 500.0, coolant: false, path: broken }],
         work_offset: None,
+        ..Default::default()
     };
     assert!(emit(&program, &Post::linuxcnc()).is_err());
 }
@@ -2430,7 +2445,7 @@ mod time_tests {
     }
 
     fn program(ops: Vec<Operation>) -> Program {
-        Program { name: "t".into(), operations: ops, work_offset: None }
+        Program { name: "t".into(), operations: ops, work_offset: None, ..Default::default() }
     }
 
     #[test]
@@ -2568,6 +2583,7 @@ fn a_helically_bored_hole_is_round_and_flat_and_reads_back_for_every_post() {
         name: "Bore".into(),
         operations: vec![Operation { name: "Bore".into(), tool: mill.clone(), spindle_rpm: 8000.0, coolant: false, path }],
         work_offset: None,
+        ..Default::default()
     };
     for name in Post::BUILTIN {
         let post = Post::builtin(name).unwrap();
@@ -2640,6 +2656,7 @@ fn a_milled_thread_rises_one_pitch_a_turn_in_its_hand() {
         name: "Thread".into(),
         operations: vec![Operation { name: "M10".into(), tool: mill.clone(), spindle_rpm: 6000.0, coolant: false, path }],
         work_offset: None,
+        ..Default::default()
     };
     for name in Post::BUILTIN {
         let post = Post::builtin(name).unwrap();
@@ -2684,6 +2701,7 @@ fn heidenhain_klartext_writes_numbered_blocks_and_reads_back() {
             Operation { name: "Drill".into(), tool: drill_tool, spindle_rpm: 3000.0, coolant: false, path: drill_path },
         ],
         work_offset: None,
+        ..Default::default()
     };
     let post = Post::heidenhain();
     post.validate().unwrap();
@@ -2748,6 +2766,7 @@ fn a_plasma_torch_cuts_holes_first_and_is_lit_only_from_pierce_to_rapid() {
         name: "Sheet".into(),
         operations: vec![Operation { name: "Cut".into(), tool: torch.clone(), spindle_rpm: 1.0, coolant: false, path: path.clone() }],
         work_offset: None,
+        ..Default::default()
     };
     let post = Post::builtin("plasma").unwrap();
     let text = emit(&program, &post).unwrap();
@@ -2776,4 +2795,68 @@ fn a_plasma_torch_cuts_holes_first_and_is_lit_only_from_pierce_to_rapid() {
     assert!(plasma(&path, &mill, &p).is_err());
     mill.cut_height = Some(1.5);
     assert!(mill.validate().is_err(), "a cut height belongs to a torch");
+}
+
+/// FCam 0.49.0: a machine's tool change macro goes before each tool change, the first one too,
+/// with the spindle stopped; after it the tool goes across first and comes down last. The park
+/// macro goes before the end code. The program still reads back.
+#[test]
+fn a_machines_macros_go_out_of_the_work_before_each_tool_change_and_park_at_the_end() {
+    let mut program = drill_program();
+    let mut second = program.operations[0].clone();
+    second.tool.number = 2;
+    program.operations = vec![program.operations[0].clone(), second];
+    program.tool_change_macro = vec!["G53 G0 Z0".into()];
+    program.park_macro = vec!["G53 G0 Z0".into(), "G53 G0 X500 Y-200".into()];
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    let first = "(Drill: T3 D5 drill)\nG53 G0 Z0\nM5\nT3 M6\nG43 H3\nS3000 M3\nM8\nG0 X10 Y10\nG0 Z10\nG0 Z2\nG1 Z-10 F200";
+    assert!(text.contains(first), "{text}");
+    let change = "(Drill: T2 D5 drill)\nM9\nM5\nG53 G0 Z0\nM5\nT2 M6\nG43 H2\nS3000 M3\nM8\nG0 X10 Y10\nG0 Z10\nG0 Z2";
+    assert!(text.contains(change), "{text}");
+    assert!(text.ends_with("G0 Z10\nM9\nM5\nG53 G0 Z0\nG53 G0 X500 Y-200\nM30\n"), "{text}");
+    assert!(readback(&text, &program, &Post::linuxcnc()).unwrap().within());
+    // Aside in the work offset: a big or slow machine need not travel to its end.
+    program.park_macro = vec!["G53 G0 Z0".into(), "G0 X500 Y-200".into()];
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    assert!(text.ends_with("M5\nG53 G0 Z0\nG0 X500 Y-200\nM30\n"), "{text}");
+    assert!(readback(&text, &program, &Post::linuxcnc()).unwrap().within());
+    // A move into the work is refused, not written.
+    program.park_macro = vec!["G0 Z50".into()];
+    assert!(emit(&program, &Post::linuxcnc()).is_err());
+    program.park_macro = Vec::new();
+    program.tool_change_macro = vec!["G53 G1 Z0 F100".into()];
+    assert!(emit(&program, &Post::linuxcnc()).is_err());
+    // Without macros the program is as before: Z up first at the start.
+    program.tool_change_macro = Vec::new();
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    assert!(text.contains("T3 M6\nG43 H3\nS3000 M3\nM8\nG0 Z10\nG0 X10 Y10"), "{text}");
+    assert!(!text.contains("G53"));
+}
+
+#[test]
+fn a_klartext_machine_moves_out_with_m91_and_parks_ending_the_program() {
+    let mut program = drill_program();
+    program.operations[0].coolant = false;
+    let mut second = program.operations[0].clone();
+    second.tool.number = 2;
+    program.operations = vec![program.operations[0].clone(), second];
+    program.tool_change_macro = vec!["L Z+0 R0 FMAX M91".into()];
+    program.park_macro = vec!["L Z+0 R0 FMAX M91".into(), "L X+500 Y-200 R0 FMAX M91".into()];
+    let post = Post::heidenhain();
+    let text = emit(&program, &post).unwrap();
+    let lines: Vec<&str> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+    let at = |l: &str| lines.iter().position(|x| *x == l).unwrap_or_else(|| panic!("no `{l}` in\n{text}"));
+    // Before the first tool call; across first after it.
+    assert_eq!(
+        &lines[at("TOOL CALL 3 Z S3000") - 1..at("TOOL CALL 3 Z S3000") + 3],
+        ["L Z+0 R0 FMAX M91", "TOOL CALL 3 Z S3000", "L X+10 Y+10 R0 FMAX M3", "L Z+10 R0 FMAX"]
+    );
+    // Before the second: the spindle stops where the tool is, then out.
+    let second = at("TOOL CALL 2 Z S3000");
+    assert_eq!(&lines[second - 2..second + 1], ["L Z+10 R0 FMAX M5", "L Z+0 R0 FMAX M91", "TOOL CALL 2 Z S3000"]);
+    // The park position ends the program.
+    assert_eq!(&lines[lines.len() - 4..], ["L Z+10 R0 FMAX M5", "L Z+0 R0 FMAX M91", "L X+500 Y-200 R0 FMAX M91 M30", "END PGM Bracket_rev_2 MM"]);
+    assert!(readback(&text, &program, &post).unwrap().within());
+    program.park_macro = vec!["L Z+50 R0 FMAX".into()];
+    assert!(emit(&program, &post).is_err());
 }

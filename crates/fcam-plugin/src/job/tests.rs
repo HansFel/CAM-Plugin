@@ -1687,3 +1687,31 @@ fn mm_matches_the_formatter() {
         assert_eq!(mm(v), mm_formatted(v), "{v:?}");
     }
 }
+
+/// FCam 0.49.0: the program of a setup on a machine with macros moves out of the work in machine
+/// coordinates before each tool change, comes back across first, and parks at the end.
+#[test]
+fn a_machines_macros_go_into_its_programs() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    a_machine(&mut folder, "Routron", "linuxcnc", 300.0);
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"})).unwrap();
+    let gcode = |folder: &mut Folder| {
+        let posted = run(folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+        posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n")
+    };
+    let plain = gcode(&mut folder);
+    assert!(!plain.contains("G53"), "{plain}");
+    let mut routron = crate::job::machine_named(&mut folder, "Routron").map(|e| crate::machines::form(&e)).unwrap();
+    routron["tool_change_macro"] = json!("G53 G0 Z0");
+    routron["park_macro"] = json!("G53 G0 Z0 | G53 G0 X500 Y-200");
+    run(&mut folder, "machine", routron).unwrap();
+    let out = gcode(&mut folder);
+    let change = out.find("G53 G0 Z0\nM5\nT1 M6\n").unwrap_or_else(|| panic!("out before the tool change:\n{out}"));
+    assert!(out.ends_with("G0 Z10\nM5\nG53 G0 Z0\nG53 G0 X500 Y-200\nM30"), "parks at the end:\n{out}");
+    // After the tool change: across first, then down.
+    let after = &out[change..];
+    let first_xy = after.lines().position(|l| l.starts_with("G0 X")).unwrap();
+    let first_z = after.lines().position(|l| l.starts_with("G0 Z")).unwrap();
+    assert!(first_xy < first_z, "{after}");
+}

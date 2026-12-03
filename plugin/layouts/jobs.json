@@ -1,0 +1,134 @@
+{
+  "root": 0,
+  "nodes": [
+    {
+      "widget": {
+        "group": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "widget": {
+        "toolbar": [
+          {
+            "label": "Aktualisieren",
+            "icon": null,
+            "entry": "panel"
+          },
+          {
+            "label": "Neuer Job",
+            "icon": null,
+            "entry": "panel-new"
+          },
+          {
+            "label": "Bearbeiten",
+            "icon": null,
+            "entry": "panel-open"
+          },
+          {
+            "label": "Hoch",
+            "icon": null,
+            "entry": "panel-up"
+          },
+          {
+            "label": "Runter",
+            "icon": null,
+            "entry": "panel-down"
+          },
+          {
+            "label": "Aus / Ein",
+            "icon": null,
+            "entry": "panel-skip"
+          },
+          {
+            "label": "Entfernen",
+            "icon": null,
+            "entry": "panel-remove"
+          }
+        ]
+      }
+    },
+    {
+      "widget": {
+        "toolbar": [
+          {
+            "label": "Kontur / Tasche",
+            "icon": null,
+            "entry": "panel-add-sketch"
+          },
+          {
+            "label": "Bohren",
+            "icon": null,
+            "entry": "panel-add-holes"
+          },
+          {
+            "label": "Bohrbild",
+            "icon": null,
+            "entry": "panel-add-pattern"
+          },
+          {
+            "label": "Helix / Gewinde",
+            "icon": null,
+            "entry": "panel-add-bore"
+          },
+          {
+            "label": "Planen",
+            "icon": null,
+            "entry": "panel-add-face"
+          },
+          {
+            "label": "Nut",
+            "icon": null,
+            "entry": "panel-add-slot"
+          },
+          {
+            "label": "Fase / Gravur",
+            "icon": null,
+            "entry": "panel-add-edge"
+          }
+        ]
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/jobs",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "name",
+              "label": "Name",
+              "unit": null
+            },
+            {
+              "key": "kind",
+              "label": "Art",
+              "unit": null
+            },
+            {
+              "key": "tool",
+              "label": "Werkzeug",
+              "unit": null
+            },
+            {
+              "key": "info",
+              "label": "Details",
+              "unit": null
+            },
+            {
+              "key": "state",
+              "label": "Status",
+              "unit": null
+            }
+          ],
+          "select": "single",
+          "on_select": null,
+          "on_edit": "panel-open"
+        }
+      }
+    }
+  ]
+}

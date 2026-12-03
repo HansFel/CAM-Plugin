@@ -59,6 +59,8 @@ pub(crate) const MACHINE_KEYS: &[&str] = &[
     "post",
     "folder",
     "program_ending",
+    "tool_change_macro",
+    "park_macro",
     "kerf",
     "torch_feed",
     "pierce_height",
@@ -126,6 +128,10 @@ pub(crate) struct MachineInput {
     folder: Option<String>,
     /// The ending its programs get; empty: the post's.
     program_ending: Option<String>,
+    /// Lines before each tool change, separated by `|` (`G53 G0 Z0`); empty: none.
+    tool_change_macro: Option<String>,
+    /// Lines at the end of the program, separated by `|`: its park position; empty: none.
+    park_macro: Option<String>,
     /// Plasma only: the kerf width (mm).
     kerf: Option<f64>,
     /// Plasma only: the cutting feed (mm/min).
@@ -322,6 +328,8 @@ pub(crate) fn form(entry: &MachineEntry) -> Value {
         ("post", m.post.as_ref().map(|p| json!(p))),
         ("folder", entry.folder.as_ref().map(|f| json!(f))),
         ("program_ending", entry.program_ending.as_ref().map(|e| json!(e))),
+        ("tool_change_macro", (!m.tool_change_macro.is_empty()).then(|| json!(m.tool_change_macro.join(" | ")))),
+        ("park_macro", (!m.park_macro.is_empty()).then(|| json!(m.park_macro.join(" | ")))),
     ];
     for (key, value) in optional {
         if let Some(v) = value {
@@ -487,8 +495,11 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
             None
         }
     };
+    machine.tool_change_macro = input.tool_change_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
+    machine.park_macro = input.park_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
     check_limits(&machine)?;
     check_torch(&machine)?;
+    check_macros(&machine)?;
     machine.validate().map_err(|e| refuse("name", format!("die Maschine ist so nicht gültig: {e}")))?;
     let folder = match input.folder.as_deref() {
         Some(folder) if is_full_path(folder.trim()) => Some(checked_path(folder)?),
@@ -503,6 +514,25 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
     // The folder a program is written to is checked now, not only when it is written.
     program_folder(&entry)?;
     Ok(entry)
+}
+
+/// A machine's macros, in its post's language: only moves FCam can vouch for (see
+/// `fcam_core::check_macro`). The refusal names the field.
+fn check_macros(machine: &Machine) -> Result<(), EntryError> {
+    let Some(post) = machine.post.as_deref().and_then(Post::builtin) else { return Ok(()) };
+    for (field, title, lines) in
+        [("tool_change_macro", "Vor Werkzeugwechsel", &machine.tool_change_macro), ("park_macro", "Parken am Ende", &machine.park_macro)]
+    {
+        if lines.is_empty() {
+            continue;
+        }
+        if machine.kind == MachineKind::Plasma {
+            return Err(refuse(field, format!("„{title}“ gibt es nur für Fräsen")));
+        }
+        fcam_core::check_macro(title, lines, post.language)
+            .map_err(|e| refuse(field, format!("Maschine `{}`: {}", machine.name, e.to_string().trim_start_matches("invalid value: "))))?;
+    }
+    Ok(())
 }
 
 /// The whole list as it is read and before it is written.
@@ -528,6 +558,7 @@ fn check(list: &MachineList) -> Result<(), EntryError> {
         }
         check_limits(&entry.machine)?;
         check_torch(&entry.machine)?;
+        check_macros(&entry.machine)?;
         entry.machine.validate().map_err(|e| refuse("name", format!("die Maschine `{}` ist so nicht gültig: {e}", entry.machine.name)))?;
         if let Some(expected) = &entry.machine.post {
             let post = checked_post(Some(expected.as_str()), entry.machine.kind)?;

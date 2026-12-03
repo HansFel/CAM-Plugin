@@ -2159,7 +2159,8 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
                 None => canned = Some((c, number)),
             }
         }
-        let alone = Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset };
+        let alone =
+            Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset, ..Default::default() };
         let seconds = estimate(&alone, &TimeModel::default()).map_err(|e| at(e.into()))?.total;
         let tools: Vec<u32> = planned.program.operations.iter().map(|o| o.tool.number).collect();
         let mut lowest: Option<f64> = None;
@@ -2200,13 +2201,31 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     if operations.is_empty() {
         return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
-    let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
+    let mut program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset, ..Default::default() };
     // On the setup's machine: within its travel, spindle and feed, in its ending and folder.
     let machine = match job.runs_on(setup) {
         Some(name) => {
             let whose = if setup.machine.is_some() { format!("`{}`", setup.name) } else { format!("der Job `{}`", job.name) };
             let entry = machine_named(host, name).map_err(|e| EntryError { reason: format!("{whose} läuft auf `{name}`: {}", e.reason), ..e })?;
             crate::machines::check_program(&entry, &program)?;
+            // Its own moves out of the work: before each tool change and the park position at the
+            // end, written in its control's language (FCam 0.49.0).
+            if !(entry.machine.tool_change_macro.is_empty() && entry.machine.park_macro.is_empty()) {
+                let language = |p: Option<&str>| p.and_then(Post::builtin).map(|p| p.language);
+                if language(entry.machine.post.as_deref()) != language(Some(&setup.post)) {
+                    return Err(refuse(
+                        "post",
+                        format!(
+                            "{whose} schreibt für {}, die Makros der Maschine `{}` sind für {}; stelle die Steuerung der Aufspannung auf die der Maschine",
+                            setup.post,
+                            entry.machine.name,
+                            entry.machine.post.as_deref().unwrap_or_default()
+                        ),
+                    ));
+                }
+                program.tool_change_macro = entry.machine.tool_change_macro.clone();
+                program.park_macro = entry.machine.park_macro.clone();
+            }
             Some(entry)
         }
         None => None,

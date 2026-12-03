@@ -370,7 +370,7 @@ pub(crate) fn model_bore_plan(host: &mut dyn Host, input: BoreInput) -> Result<P
         BoreOp::Thread { thread_diameter, pitch } => format!("{} threads M{}x{}", input.body, mm(*thread_diameter), mm(*pitch)),
         BoreOp::Tap { thread_diameter, pitch } => format!("{} taps M{}x{}", input.body, mm(*thread_diameter), mm(*pitch)),
     };
-    let program = Program { name, operations, work_offset: None };
+    let program = Program { name, operations, work_offset: None, ..Default::default() };
     let mut extra = serde_json::Map::new();
     extra.insert(
         "holes".into(),

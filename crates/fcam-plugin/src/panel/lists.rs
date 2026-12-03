@@ -50,8 +50,13 @@ pub(crate) const FILTER: &str = "/filter";
 /// The kind field's choice for every kind.
 pub(crate) const ALL_KINDS: &str = "alle";
 /// The filter's fields: key, label and kind (`choice`, `length` or `text`).
-pub(crate) const FILTER_FIELDS: &[(&str, &str, &str)] =
-    &[("kind", "Art", "choice"), ("d_min", "Ø ab", "length"), ("d_max", "Ø bis", "length"), ("length_min", "Schneide ab", "length"), ("text", "Suche", "text")];
+pub(crate) const FILTER_FIELDS: &[(&str, &str, &str)] = &[
+    ("kind", "Art", "choice"),
+    ("d_min", "Ø ab", "length"),
+    ("d_max", "Ø bis", "length"),
+    ("length_min", "Schneide ab", "length"),
+    ("text", "Suche", "text"),
+];
 /// The per-user settings key of the filter.
 const FILTER_KEY: &str = "werkzeugfilter";
 
@@ -369,10 +374,7 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
         }
         MACHINES_NEW => {
             let list = machines::load(host)?;
-            let name = (1..)
-                .map(|n| format!("Maschine {n}"))
-                .find(|name| machines::find(&list, name).is_none())
-                .unwrap_or_default();
+            let name = (1..).map(|n| format!("Maschine {n}")).find(|name| machines::find(&list, name).is_none()).unwrap_or_default();
             open(host, "machine", json!({"name": name}))?;
             Ok(json!({"machine": name}))
         }

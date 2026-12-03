@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 mod cache;
+pub(crate) mod help;
 pub(crate) mod jobs;
 pub(crate) mod lists;
 mod view;
@@ -38,6 +39,7 @@ pub enum Cell {
 
 /// The manifest's `runtime.ui`: `craft:plugin/ui.declarations`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Declarations {
     pub(crate) ui_version: u32,
@@ -47,6 +49,7 @@ pub(crate) struct Declarations {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DockZone {
     Left,
@@ -55,6 +58,7 @@ pub(crate) enum DockZone {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PanelSpec {
     pub(crate) id: String,
@@ -65,6 +69,7 @@ pub(crate) struct PanelSpec {
 
 /// Nodes refer to their children by index into `nodes`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Layout {
     pub(crate) root: u32,
@@ -72,12 +77,14 @@ pub(crate) struct Layout {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Node {
     pub(crate) widget: Widget,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum Widget {
     Group(Vec<u32>),
@@ -96,6 +103,7 @@ pub(crate) enum Widget {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Tab {
     pub(crate) label: String,
@@ -103,6 +111,7 @@ pub(crate) struct Tab {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SplitSpec {
     pub(crate) vertical: bool,
@@ -111,6 +120,7 @@ pub(crate) struct SplitSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ButtonSpec {
     pub(crate) label: String,
@@ -120,6 +130,7 @@ pub(crate) struct ButtonSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum FieldKind {
     Number,
@@ -132,6 +143,7 @@ pub(crate) enum FieldKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Field {
     pub(crate) key: String,
@@ -143,6 +155,7 @@ pub(crate) struct Field {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FormSpec {
     pub(crate) bind: String,
@@ -151,6 +164,7 @@ pub(crate) struct FormSpec {
 
 /// An item list's or an item tree's spec (the same two fields).
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListSpec {
     pub(crate) bind: String,
@@ -159,6 +173,7 @@ pub(crate) struct ListSpec {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Column {
     pub(crate) key: String,
@@ -168,6 +183,7 @@ pub(crate) struct Column {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum SelectionMode {
     None,
@@ -176,6 +192,7 @@ pub(crate) enum SelectionMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TableSpec {
     pub(crate) bind: String,
@@ -189,6 +206,7 @@ pub(crate) struct TableSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum ColorRole {
     Accent,
@@ -215,6 +233,7 @@ pub(crate) enum ColorRole {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChartSeries {
     pub(crate) label: String,
@@ -224,6 +243,7 @@ pub(crate) struct ChartSeries {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ChartKind {
     Line,
@@ -232,6 +252,7 @@ pub(crate) enum ChartKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChartSpec {
     pub(crate) kind: ChartKind,
@@ -239,6 +260,7 @@ pub(crate) struct ChartSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DesignKind {
     Part,
@@ -248,6 +270,7 @@ pub(crate) enum DesignKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RibbonGroup {
     pub(crate) name: String,
@@ -255,6 +278,7 @@ pub(crate) struct RibbonGroup {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RibbonTab {
     pub(crate) name: String,
@@ -262,6 +286,7 @@ pub(crate) struct RibbonTab {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkspaceSpec {
     pub(crate) id: String,
@@ -384,7 +409,35 @@ pub(crate) fn declarations() -> Declarations {
         on_enter: Some(jobs::REFRESH.into()),
         on_exit: None,
     };
-    Declarations { ui_version: 1, panels: vec![jobs, tools, machines], workspaces: vec![fertigung] }
+    Declarations { ui_version: 1, panels: vec![jobs, tools, machines, help_panel()], workspaces: vec![fertigung] }
+}
+
+/// The help panel (FCam 0.49.1): one tab per topic, each a table of term and explanation.
+fn help_panel() -> PanelSpec {
+    // Each tab: a group of its paragraph and its table (three nodes from 1 + 3i).
+    let tabs = help::TOPICS.iter().enumerate().map(|(i, t)| Tab { label: t.label.into(), child: 1 + 3 * i as u32 }).collect();
+    let mut nodes = vec![Node { widget: Widget::Tabs(tabs) }];
+    for (i, topic) in help::TOPICS.iter().enumerate() {
+        let group = 1 + 3 * i as u32;
+        nodes.push(Node { widget: Widget::Group(vec![group + 1, group + 2]) });
+        nodes.push(Node { widget: Widget::Text(topic.intro.into()) });
+        nodes.push(Node {
+            widget: Widget::Table(TableSpec {
+                bind: topic.bind.into(),
+                row_id: "id".into(),
+                columns: help::COLUMNS.iter().map(|(key, label)| Column { key: (*key).into(), label: (*label).into(), unit: None }).collect(),
+                select: SelectionMode::None,
+                on_select: None,
+                on_edit: None,
+            }),
+        });
+    }
+    PanelSpec {
+        id: help::HELP_PANEL.into(),
+        title: "FCam Hilfe".into(),
+        zones: vec![DockZone::Right, DockZone::Bottom],
+        layout: Layout { root: 0, nodes },
+    }
 }
 
 /// A panel of a toolbar over a table with single selection, whose rows open with `on_edit`.
@@ -409,12 +462,33 @@ fn table_panel(id: &str, title: &str, toolbar: &[(&str, &str)], bind: &str, colu
     }
 }
 
-/// `runtime.ui` of `manifest`, read as the host reads it.
+/// `runtime.ui` of `manifest`, read as the host reads it: a panel's `"layout": {"file": ...}` is
+/// the JSON file of that path in the package (`plugin/`), checked by the host's path rules.
 #[cfg(test)]
 fn parse(manifest: &str) -> Result<Declarations, String> {
     let value: serde_json::Value = serde_json::from_str(manifest).map_err(|e| e.to_string())?;
-    let ui = value.get("runtime").and_then(|r| r.get("ui")).ok_or("plugin.json has no runtime.ui")?;
-    serde_json::from_value(ui.clone()).map_err(|e| e.to_string())
+    let mut ui = value.get("runtime").and_then(|r| r.get("ui")).ok_or("plugin.json has no runtime.ui")?.clone();
+    for panel in ui.get_mut("panels").and_then(Value::as_array_mut).into_iter().flatten() {
+        let Some(file) = panel["layout"].get("file").and_then(Value::as_str).map(str::to_owned) else { continue };
+        let plain = file.len() <= 128
+            && file.ends_with(".json")
+            && file.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && p.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)));
+        if !plain {
+            return Err(format!("layout file `{file}`"));
+        }
+        let text = std::fs::read_to_string(layout_path(&file)).map_err(|e| format!("{file}: {e}"))?;
+        if text.len() > 256 * 1024 {
+            return Err(format!("{file}: larger than 256 KiB"));
+        }
+        panel["layout"] = serde_json::from_str(&text).map_err(|e| format!("{file}: {e}"))?;
+    }
+    serde_json::from_value(ui).map_err(|e| e.to_string())
+}
+
+/// Where the package's layout file `file` is in the source tree.
+#[cfg(test)]
+fn layout_path(file: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugin").join(file)
 }
 
 #[cfg(test)]

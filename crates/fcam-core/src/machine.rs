@@ -116,6 +116,14 @@ pub struct Machine {
     /// A plasma table's cutting data, suggested to new plasma cuts. Plasma tables only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub torch: Option<Torch>,
+    /// Lines written before each tool change, in the post's language (`G53 G0 Z0`): see
+    /// [`crate::check_macro`]. Empty: the post's tool change alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_change_macro: Vec<String>,
+    /// Lines written at the end of the program, before its end code: up and aside to a park
+    /// position (`G53 G0 Z0`, `G53 G0 X500 Y-200`). Empty: the program ends where it is.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub park_macro: Vec<String>,
 }
 
 /// Something a cut asks of a machine that it does not give.
@@ -156,6 +164,8 @@ impl Machine {
             spindle_power: None,
             post: None,
             torch: None,
+            tool_change_macro: Vec::new(),
+            park_macro: Vec::new(),
         }
     }
 

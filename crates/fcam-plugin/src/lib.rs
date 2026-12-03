@@ -855,7 +855,7 @@ fn sketch_route(params: Value) -> (Value, bool) {
 /// Runs an entry on its own, without a job.
 fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, EntryError> {
     Ok(match entry {
-        "about" => about(),
+        "about" => panel::help::show(host, about())?,
         panel::SHOW => panel::show_all(host)?,
         "setup" => {
             let mut params = params;
@@ -1307,7 +1307,7 @@ pub(crate) fn plan_one(job: Job<'_>, path: Toolpath, heights: &Heights) -> Resul
     verify(&path, heights)?;
     let operation = Operation { name: job.name.clone(), tool: job.tool, spindle_rpm: job.spindle_rpm, coolant: job.coolant, path };
     Ok(Planned {
-        program: Program { name: job.name, operations: vec![operation], work_offset: job.work_offset },
+        program: Program { name: job.name, operations: vec![operation], work_offset: job.work_offset, ..Default::default() },
         post: job.post.to_owned(),
         canned_cycles: job.canned_cycles,
         extra: serde_json::Map::new(),
@@ -2469,7 +2469,8 @@ mod tests {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // FCam needs SolidCraft 0.45 (plugin data), which takes a plugin.json of up to 64 KiB
         // (upstream #18682, checked with the 0.45.0-rc.4 CLI; 0.44 refused over 16 KiB). A
-        // quarter stays free for the next entries.
+        // quarter stays free for the next entries (the panels' layouts are files of their own
+        // since FCam 0.49.2).
         let free = 64 * 1024 - MANIFEST.len();
         assert!(free >= 16 * 1024, "plugin.json leaves only {free} bytes free");
     }
@@ -2498,6 +2499,8 @@ mod tests {
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
             assert!(
                 schema.keys().all(|k| [
+                    "title",
+                    "description",
                     "type",
                     "additionalProperties",
                     "properties",
@@ -2509,6 +2512,15 @@ mod tests {
                 .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // SolidCraft 0.54 titles the dialog, grouped menus and workspace buttons with the
+            // schema's title and shows its description above the fields (the plugin's own
+            // description no longer). A command with a menu place has both; the title is its menu
+            // name, so 0.53, which reads the menu name, shows the same.
+            if let Some(menu) = entry["slots"].as_array().into_iter().flatten().find(|s| s["kind"] == "menu") {
+                assert_eq!(schema.get("title"), Some(&menu["name"]), "{name}: title");
+                let text = schema.get("description").and_then(Value::as_str).unwrap_or_default();
+                assert!(!text.is_empty() && text.chars().count() <= 160 && text.ends_with('.'), "{name}: description `{text}`");
+            }
             // Folding sections (SolidCraft 0.50): the only style there is.
             if let Some(style) = schema.get("x-solidcraft-sections") {
                 assert_eq!(style, "collapsible", "{name}");

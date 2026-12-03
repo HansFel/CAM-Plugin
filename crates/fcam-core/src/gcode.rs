@@ -35,6 +35,12 @@ pub struct Program {
     /// Work offset 1 to 6 (`G54` to `G59`); left out, the first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_offset: Option<u8>,
+    /// The machine's lines before each tool change (`G53 G0 Z0`), see [`crate::check_macro`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_change_macro: Vec<String>,
+    /// The machine's lines at the end, before the post's end code: its park position.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub park_macro: Vec<String>,
 }
 
 /// The code of work offset `n` (1 to 6): `G54` to `G59`.
@@ -91,6 +97,9 @@ struct Writer<'a> {
     feed: Option<String>,
     /// Words written in front of the next motion block: cutter compensation on or off.
     prefix: Option<String>,
+    /// Whether a macro took the tool up in machine coordinates: the next rapid goes across in X
+    /// and Y first and comes down last (FCam 0.49.0).
+    raised: bool,
 }
 
 impl Writer<'_> {
@@ -182,9 +191,13 @@ impl Writer<'_> {
     }
 
     fn rapid(&mut self, to: Vec3) {
-        // At program start or after a tool change the machine position is unknown:
-        // establish clearance in Z before any XY positioning.
-        if self.pos.is_none_or(|p| to.z > p.z) {
+        // Above everything after a macro: across first, then down.
+        if self.pos.is_none() && std::mem::take(&mut self.raised) {
+            self.linear(0, to, true, false, None);
+            self.linear(0, to, false, true, None);
+        } else if self.pos.is_none_or(|p| to.z > p.z) {
+            // At program start or after a tool change the machine position is unknown:
+            // establish clearance in Z before any XY positioning.
             self.linear(0, to, false, true, None);
             self.linear(0, to, true, false, None);
         } else {
@@ -356,8 +369,20 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
     if program.operations.len() > MAX_OPERATIONS {
         return Err(CamError::TooLarge(format!("more than {MAX_OPERATIONS} operations")));
     }
-    let mut w =
-        Writer { post, out: String::new(), line: post.line_numbers.map(|n| n.start), x: None, y: None, z: None, pos: None, feed: None, prefix: None };
+    let raises = crate::check_macro("tool change macro", &program.tool_change_macro, post.language)?;
+    crate::check_macro("park macro", &program.park_macro, post.language)?;
+    let mut w = Writer {
+        post,
+        out: String::new(),
+        line: post.line_numbers.map(|n| n.start),
+        x: None,
+        y: None,
+        z: None,
+        pos: None,
+        feed: None,
+        prefix: None,
+        raised: false,
+    };
     let offset = program.work_offset.unwrap_or(1);
     // A post that leaves the offset to the operator can only mean the first one.
     if offset != 1 && !post.writes_work_offset() {
@@ -392,6 +417,16 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
                 if coolant {
                     w.template(&post.coolant_off, &values)?;
                     coolant = false;
+                }
+                if !program.tool_change_macro.is_empty() {
+                    // A running spindle stops before the machine moves out of the work.
+                    if rpm.is_some() {
+                        w.template(&post.spindle_off, &values)?;
+                    }
+                    for line in &program.tool_change_macro {
+                        w.block(line.trim());
+                    }
+                    w.raised = raises;
                 }
                 w.template(&post.tool_change, &values)?;
             }
@@ -495,6 +530,9 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         w.template(&post.coolant_off, &values)?;
     }
     w.template(&post.spindle_off, &values)?;
+    for line in &program.park_macro {
+        w.block(line.trim());
+    }
     w.template(&post.footer, &values)?;
     Ok(w.out)
 }
@@ -584,7 +622,7 @@ fn assignment(line: &str) -> bool {
 }
 
 /// The words of one line: `(letter, value)`.
-fn words(line: &str, n: usize) -> Result<Vec<(char, f64)>> {
+pub(crate) fn words(line: &str, n: usize) -> Result<Vec<(char, f64)>> {
     let mut out = Vec::new();
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
@@ -646,6 +684,15 @@ pub fn parse_lines(text: &str) -> Result<Vec<(usize, Move)>> {
             continue;
         }
         let ws = words(line, n)?;
+        // `G53`: a move in machine coordinates (a machine's macro, FCam 0.49.0). Where it ends in
+        // the work offset is not known: the position is unknown until the next moves say it.
+        if ws.iter().any(|&(c, v)| c == 'G' && (v * 10.0).round() as i64 == 530) {
+            if ws.iter().any(|&(c, v)| c == 'G' && (v * 10.0).round() as i64 == 0) {
+                mode = Some(0);
+            }
+            (x, y, z, pos) = (None, None, None, None);
+            continue;
+        }
         let mut dwell = false;
         let mut tapping: Option<u16> = None;
         for &(c, v) in &ws {
