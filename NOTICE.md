@@ -13,7 +13,7 @@ maintainers.
 - `solidcore-record` is used as a dependency from <https://github.com/tangency-labs/solidcore>
   under Apache-2.0.
 - `crates/fcam-plugin/src/edge.rs` ports the chamfer/engrave geometry from the fork's
-  `chamfer_path` and engrave arm in `C:/dev/solidcraft/crates/engine/src/cmd/cam.rs` (the
+  `chamfer_path` and engrave arm in `crates/engine/src/cmd/cam.rs` of the CAM fork (the
   user's own SolidCraftCam code): the cone's tip runs `tip_offset` below where the chamfer
   meets the wall and `width / tan(half angle)` below the top face, the tool centre runs on a
   contour offset by the cone's radius at the wall in one pass, and engraving is one pass of a

@@ -5,7 +5,7 @@ environment that lives inside SolidCraft as far as SolidCraft's plugin interface
 beside it (FCam-Fenster) where the interface does not reach yet.
 
 This page says where the project wants to go. It is not a promise and not a schedule. What FCam
-does **today** is described in `README.md` and the user guide in `docs/guide/`.
+does **today** is described in `README.md`, in "FCam Hilfe" inside the app and in `docs/HISTORY.md`.
 
 ## What FCam is today
 

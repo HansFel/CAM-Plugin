@@ -4,7 +4,9 @@
 # (plugin\tests); the zip has no tests.
 # -Test runs them afterwards with `solidcraft-cli plugin test --require-cases`
 # (path in $env:SOLIDCRAFT_CLI, or on PATH).
-param([switch]$Test)
+# -Fenster also builds FCam-Fenster as target\package\fcam-fenster-<version>-windows-x64.exe, the
+# second file of a release (an .exe, not a .zip: "Install from URL…" takes the only plugin zip).
+param([switch]$Test, [switch]$Fenster)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
 $wt = if ($env:WASM_TOOLS) { $env:WASM_TOOLS } else { 'wasm-tools' }
@@ -45,6 +47,13 @@ try {
     $archive.Dispose()
 }
 "package: $zip"
+if ($Fenster) {
+    cargo build --release -p fcam-fenster
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $exe = "target\package\fcam-fenster-$version-windows-x64.exe"
+    Copy-Item target\release\fcam-fenster.exe $exe -Force
+    "fenster: $exe"
+}
 if ($Test) {
     $cli = if ($env:SOLIDCRAFT_CLI) { $env:SOLIDCRAFT_CLI } else { 'solidcraft-cli' }
     & $cli plugin check $zip

@@ -9,7 +9,8 @@ alter a toolpath or a program needs a test that pins the motion, not only the te
 ## Work
 
 - Read `README.md` and the task board `docs/ai/TASKS.md` first. Reserve your task there (owner,
-  branch, date) before you start, and update it when you hand over.
+  branch, date) before you start, and update it when you hand over. `docs/ai/` (task board,
+  handoffs, reviews) is the maintainer's local working folder: git ignores it, it is not published.
 - One task per branch. Codex works in its own worktree (see the task's handoff file), never in
   `C:\dev\fcam-simulation` while another agent works there.
 - Do not revert uncommitted changes you did not make. Do not push, tag, publish a release or open
@@ -27,7 +28,7 @@ alter a toolpath or a program needs a test that pins the motion, not only the te
   to its translation. The test `every_catalog_translates_exactly_the_texts_of_the_code...` fails
   for a text without translation, so add the German with every new or changed text.
 - The plugin speaks English (manifest titles, descriptions, messages). See
-  `docs/ai/HANDOFF_CODEX_PLUGIN_ENGLISH.md` for the plan to localise its messages.
+  the local `docs/ai/HANDOFF_CODEX_PLUGIN_ENGLISH.md` for the plan to localise its messages.
 
 ## Verification (before every handoff)
 
@@ -52,4 +53,4 @@ If you cannot run a step, say so in the handoff.
 ## Versions
 
 Every change the maintainer installs bumps the version in `Cargo.toml` (workspace) and
-`plugin/plugin.json` together, with a README paragraph saying what changed.
+`plugin/plugin.json` together, with a paragraph in `docs/HISTORY.md` saying what changed.

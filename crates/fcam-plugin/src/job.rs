@@ -27,6 +27,8 @@ use serde_json::{Map, Value, json};
 pub(crate) const CAM_GRANT: &str = "cam";
 pub(crate) const READ_FILE: &str = "files.read-file";
 const STORAGE_GET: &str = "storage.get";
+/// The setup dialog's "kein Werkstoff": clears the stock's material.
+const NO_MATERIAL: &str = "none";
 const STORAGE_PATCH: &str = "storage.patch";
 /// The key of the jobs in FCam's main document.
 pub(crate) const JOBS: &str = "jobs";
@@ -998,7 +1000,9 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
         stock.body = body.trim().to_owned();
     }
     if let Some(material) = &input.stock_material {
-        stock.material = material.trim().to_owned();
+        // "none" is the dialog's "kein Werkstoff" (FCam 0.49.5): the same as an empty value.
+        let material = material.trim();
+        stock.material = if material == NO_MATERIAL { String::new() } else { material.to_owned() };
     }
     stock
 }
@@ -2663,9 +2667,11 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     form.insert("stock_base".into(), json!(stock.base));
     form.insert("stock_height".into(), json!(stock.height));
     form.insert("stock_body".into(), json!(stock.body.clone()));
-    // The form offers the standard groups only (FCam 0.49.4); a library's own group or none is
-    // left out, so the field stays empty and the stored material stays as it is.
-    if fcam_core::MATERIALS.contains(&stock.material.as_str()) {
+    // The form offers the standard groups and "kein Werkstoff" only (FCam 0.49.4); a library's own
+    // group is left out, so the field stays empty and the stored material stays as it is.
+    if stock.material.is_empty() {
+        form.insert("stock_material".into(), json!(NO_MATERIAL));
+    } else if fcam_core::MATERIALS.contains(&stock.material.as_str()) {
         form.insert("stock_material".into(), json!(stock.material.clone()));
     }
     // An empty field is left out ("leer: wie bisher"): the app's form takes no null for a number.
