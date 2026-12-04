@@ -13,6 +13,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod area;
 mod check;
 mod comp;
 mod cutting;
@@ -21,6 +22,7 @@ mod helix;
 mod klartext;
 mod lead;
 mod machine;
+mod macros;
 mod offset;
 mod open;
 mod ops;
@@ -35,6 +37,7 @@ mod tabs;
 mod time;
 mod tool;
 
+pub use area::{AreaFacing, FaceArea, Keepout, face_area};
 pub use check::verify;
 pub use comp::{ARC_ROOM, CompArc, CompParams, Compensation, ENTRY_DIAMETERS, contour_compensated};
 pub use cutting::{CuttingData, Load, MATERIALS, SPINDLE_EFFICIENCY, Speeds, chip_thinning, cutting_force, load, valid_material};
@@ -42,11 +45,12 @@ pub use gcode::{Operation, Program, emit, parse, parse_lines, work_offset_code};
 pub use helix::{HelixParams, ThreadParams, helical_bore, thread_mill};
 pub use lead::{Lead, Leads};
 pub use machine::{MAX_MACHINE_NAME, Machine, MachineKind, Overload, RotaryAxis, Torch, reach};
+pub use macros::{MAX_MACRO_LINE, MAX_MACRO_LINES, check_macro, macro_lines};
 pub use offset::offset_regions;
 pub use open::{OpenContourParams, OpenPath, OpenSide};
 pub use ops::{
-    ContourParams, Cut, FaceParams, Feeds, Heights, PocketParams, Side, contour, contour_from, contour_open, contour_with, contour_with_tabs, drill,
-    face, pocket, tap,
+    ContourParams, Cut, FACE_RAMP, FaceParams, FaceStrategy, Feeds, Heights, PocketParams, Side, contour, contour_from, contour_open, contour_with,
+    contour_with_tabs, drill, face, pocket, tap,
 };
 pub use path::{CompRun, CompSide, DrillCycle, Move, PathStats, Toolpath, arc_sweep};
 pub use plasma::{PlasmaParams, plasma};

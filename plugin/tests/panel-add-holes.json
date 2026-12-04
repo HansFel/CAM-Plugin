@@ -1,0 +1,7 @@
+{
+  "entry": "panel-add-holes",
+  "description": "„Bohren“ in der zweiten Knopfleiste des FCam-Panels: ohne gewählte Aufspannung öffnet sich nichts, die Meldung sagt was fehlt.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel-add-holes"},
+  "expect": {"error": "invalid_input"}
+}

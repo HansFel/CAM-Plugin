@@ -56,6 +56,10 @@ pub(crate) struct StockSetup {
     pub(crate) kind: StockKind,
     /// How much the box around the model grows on every side (mm); `model_box` only.
     pub(crate) margin: f64,
+    /// A margin per side instead (FCam 0.49.7), in model axes: X−, X+, Y−, Y+, Z−, Z+ (mm);
+    /// none: `margin` on every side.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) sides: Option<[f64; 6]>,
     /// The lowest corner of a fixed box (model mm).
     pub(crate) min: [f64; 3],
     /// The highest corner of a fixed box (model mm).
@@ -81,6 +85,7 @@ impl Default for StockSetup {
         StockSetup {
             kind: StockKind::ModelBox,
             margin: 0.0,
+            sides: None,
             min: [0.0; 3],
             max: [100.0, 100.0, 50.0],
             center: [50.0, 50.0],
@@ -120,6 +125,15 @@ impl StockSetup {
                 finite(self.margin, "margin")?;
                 if !(0.0..=MAX_MARGIN).contains(&self.margin) {
                     return Err(refuse("margin", format!("die Zugabe muss zwischen 0 und {} mm liegen", mm(MAX_MARGIN))));
+                }
+                for (i, side) in self.sides.iter().flatten().enumerate() {
+                    finite(*side, SIDE_FIELDS[i])?;
+                    if !(0.0..=MAX_MARGIN).contains(side) {
+                        return Err(refuse(
+                            SIDE_FIELDS[i],
+                            format!("die Zugabe {} muss zwischen 0 und {} mm liegen", SIDE_LABELS[i], mm(MAX_MARGIN)),
+                        ));
+                    }
                 }
             }
             StockKind::Box => {
@@ -171,6 +185,18 @@ impl StockSetup {
     }
 }
 
+/// The per-side margins' error fields, in the order of [`StockSetup::sides`].
+pub(crate) const SIDE_FIELDS: [&str; 6] = ["margin_x_min", "margin_x_max", "margin_y_min", "margin_y_max", "margin_z_min", "margin_z_max"];
+/// The sides as the dialog and the setup sheet name them.
+pub(crate) const SIDE_LABELS: [&str; 6] = ["X−", "X+", "Y−", "Y+", "Z− (unten)", "Z+ (oben)"];
+
+impl StockSetup {
+    /// The margin on each side, X−, X+, Y−, Y+, Z−, Z+: the per-side ones, else `margin` everywhere.
+    pub(crate) fn margins(&self) -> [f64; 6] {
+        self.sides.unwrap_or([self.margin; 6])
+    }
+}
+
 /// The stock a setup cuts from now: the numbers of [`StockSetup`] resolved against the model, or
 /// the preceding setup's shape for `from_preceding`. Every kind is checked to hold the whole
 /// model, refused with the axis (or round corner) and the millimetres missing.
@@ -179,10 +205,8 @@ pub(crate) fn resolve(host: &mut dyn Host, stock: &StockSetup, previous: Option<
     let shape = match stock.kind {
         StockKind::ModelBox => {
             let (min, max) = zero::model_box(host)?;
-            return Ok(StockShape::Box {
-                min: [min[0] - stock.margin, min[1] - stock.margin, min[2] - stock.margin],
-                max: [max[0] + stock.margin, max[1] + stock.margin, max[2] + stock.margin],
-            });
+            let m = stock.margins();
+            return Ok(StockShape::Box { min: [min[0] - m[0], min[1] - m[2], min[2] - m[4]], max: [max[0] + m[1], max[1] + m[3], max[2] + m[5]] });
         }
         StockKind::Box => StockShape::Box { min: stock.min, max: stock.max },
         StockKind::Round => StockShape::Round { center: stock.center, radius: stock.diameter / 2.0, z0: stock.base, z1: stock.base + stock.height },

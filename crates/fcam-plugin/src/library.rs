@@ -43,10 +43,16 @@ pub(crate) fn load(host: &mut dyn Host) -> Result<ToolLibrary, EntryError> {
         Ok(bytes) => bytes,
         // SolidCraft answers a read of a missing file with "no such file" on `path`; only that
         // answer means "no library yet". Any other read error stays an error.
-        Err(e) if is_missing(&e) => return Ok(empty()),
+        Err(e) if is_missing(&e) => {
+            crate::toolchoice::mirror(host, &empty());
+            return Ok(empty());
+        }
         Err(e) => return Err(e),
     };
-    parse(&bytes)
+    let lib = parse(&bytes)?;
+    // The dialog hook reads no files: it offers the library's tools from this copy.
+    crate::toolchoice::mirror(host, &lib);
+    Ok(lib)
 }
 
 /// Writes the library as pretty JSON with LF; a library that does not pass [`check`] is not written.
@@ -57,7 +63,9 @@ pub(crate) fn save(host: &mut dyn Host, library: &ToolLibrary) -> Result<(), Ent
     if text.len() > MAX_BYTES {
         return Err(refuse("tool", "die Werkzeugliste wäre größer als 1 MiB"));
     }
-    host.write_file(CAM_GRANT, TOOLS_FILE, text.as_bytes())
+    host.write_file(CAM_GRANT, TOOLS_FILE, text.as_bytes())?;
+    crate::toolchoice::mirror(host, library);
+    Ok(())
 }
 
 /// Puts `tool` in, replacing the same number, sorted by number, after `Tool::validate`.

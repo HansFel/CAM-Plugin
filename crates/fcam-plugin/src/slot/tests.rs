@@ -278,3 +278,23 @@ fn a_corner_radius_end_mill_slots_and_only_a_wide_slot_minds_its_flat() {
     let e = run(&mut one_line(), json!({"sketch": "S", "depth": 2, "tool_diameter": 6, "corner_radius": 3, "width": 10})).unwrap_err();
     assert_eq!(e.field, "corner_radius");
 }
+
+/// A top picked on the model (`top_z`) is never dropped: a slot honours it like a typed top or
+/// refuses it on "Oberkante bei".
+#[test]
+fn a_picked_top_is_honoured_or_refused_never_dropped() {
+    let base = json!({"sketch": "S", "depth": 2, "tool_diameter": 6});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let plain = run(&mut one_line(), base.clone()).unwrap()["gcode"].clone();
+    match run(&mut one_line(), with(json!({"top_z": -1}))) {
+        Ok(out) => {
+            assert_ne!(out["gcode"], plain, "the picked top changes the program");
+            assert_eq!(out["gcode"], run(&mut one_line(), with(json!({"top": -1}))).unwrap()["gcode"]);
+        }
+        Err(e) => assert_eq!(e.field, "top_at", "{e:?}"),
+    }
+}

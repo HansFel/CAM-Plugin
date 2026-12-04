@@ -1,0 +1,7 @@
+{
+  "entry": "tools-filter",
+  "description": "Das Feld „Art“ im Filter des Panels „FCam Werkzeuge“ (FCam 0.48.0): die Wahl „Bohrer“ kommt typisiert als Text-Wert, wie SolidCraft sie schickt, und wird zum Filter.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "change", "path": "/filter/kind", "value": {"text": "Bohrer"}},
+  "expect": {"reply": {"result": {"empty": false, "filter": {"kind": "drill"}, "of": 0}}}
+}

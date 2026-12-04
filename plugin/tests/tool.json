@@ -1,0 +1,7 @@
+{
+  "entry": "tool",
+  "description": "Ein Schaftfräser T1 (6 mm) im Job Platte.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"job": "Platte", "number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "flutes": 2},
+  "expect": {"model": {"body_count": 1}}
+}

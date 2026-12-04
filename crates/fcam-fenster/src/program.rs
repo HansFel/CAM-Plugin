@@ -2,7 +2,8 @@
 //! written (`job kind post`, `save: false`) or as it was written, with how it read back against
 //! its toolpaths, and saved into the `cam` folder (through FCam) or anywhere (a file dialog).
 
-use eframe::egui::{self, Color32, RichText, TextStyle};
+use crate::t;
+use eframe::egui::{self, RichText, TextStyle};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,11 @@ pub struct Program {
     /// Whether it read back within its tolerance, and the line saying so.
     pub check: Option<(bool, String)>,
     pub seconds: Option<f64>,
+    /// The setup sheet `(file name, page)`, when the setup's machine has a whole folder path
+    /// (FCam 0.39.3 on): FCam cannot write there, so the window writes it beside the program.
+    pub sheet: Option<(String, String)>,
+    /// That machine's folder: "Programm schreiben" also writes the program and its sheet there.
+    pub machine_folder: Option<PathBuf>,
 }
 
 /// What a click in the program panel asks for.
@@ -26,6 +32,8 @@ pub struct Program {
 pub enum Click {
     Again,
     Write,
+    /// Into the program folder of machine N of the targets [`show`] was given.
+    WriteTo(usize),
     SaveAs,
     Close,
 }
@@ -47,6 +55,11 @@ impl Program {
             lines,
             check: reply.get("readback").and_then(check_line),
             seconds: reply.get("seconds").and_then(Value::as_f64),
+            sheet: match (reply.get("sheet_file").and_then(Value::as_str), reply.get("sheet_html").and_then(Value::as_str)) {
+                (Some(file), Some(page)) if !file.is_empty() && !file.contains(['/', '\\']) => Some((file.to_owned(), page.to_owned())),
+                _ => None,
+            },
+            machine_folder: reply.get("machine_folder").and_then(Value::as_str).map(PathBuf::from).filter(|p| p.is_absolute()),
         })
     }
 
@@ -69,22 +82,23 @@ fn check_line(readback: &Value) -> Option<(bool, String)> {
     let deviation = readback.get("max_deviation").and_then(Value::as_f64);
     let allowed = readback.get("allowed").and_then(Value::as_f64);
     let numbers = match (deviation, allowed) {
-        (Some(d), Some(a)) => format!(": größte Abweichung {} mm (erlaubt {} mm)", mm(d), mm(a)),
+        (Some(d), Some(a)) => t!(": largest deviation {deviation} mm (allowed {allowed} mm)", deviation = mm(d), allowed = mm(a)),
         _ => String::new(),
     };
     Some(if within {
-        (true, format!("zurückgelesen und mit den Bahnen verglichen{numbers}"))
+        (true, t!("read back and compared with the toolpaths{numbers}", numbers = numbers))
     } else {
-        (false, format!("weicht von den Bahnen ab{numbers}: nicht fahren"))
+        (false, t!("differs from the toolpaths{numbers}: do not run it", numbers = numbers))
     })
 }
 
-/// A length in German spelling, at most four decimals, without trailing zeros.
+/// A length with at most four decimals, without trailing zeros, with the window language's
+/// decimal separator (the catalogs translate `"."`, German as `","`).
 pub fn mm(v: f64) -> String {
     let text = format!("{v:.4}");
     let text = text.trim_end_matches('0').trim_end_matches('.');
     let text = if text == "-0" { "0" } else { text };
-    text.replace('.', ",")
+    text.replace('.', t!("."))
 }
 
 /// A duration as minutes and seconds.
@@ -110,55 +124,71 @@ pub fn matching_lines<'a>(program: &'a Program, query: &str) -> Vec<(usize, &'a 
 }
 
 /// Draws the program and returns the button clicked, if any.
-pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String) -> Option<Click> {
+/// `targets`: the machines with a whole program folder, `(name, folder)`, each a button.
+pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String, targets: &[(String, PathBuf)]) -> Option<Click> {
     let mut click = None;
     ui.horizontal_wrapped(|ui| {
-        ui.strong(format!("Programm „{}“ · {}", program.job, program.setup));
-        ui.label(format!("{} · {} Zeilen", program.name, program.lines.len()));
+        ui.strong(t!("Program “{job}” · {setup}", job = program.job, setup = program.setup));
+        ui.label(t!("{name} · {n} lines", name = program.name, n = program.lines.len()));
         if let Some(s) = program.seconds {
-            ui.label(format!("· etwa {}", duration(s)));
+            ui.label(t!("· about {time}", time = duration(s)));
         }
     });
     ui.horizontal_wrapped(|ui| {
         match &program.written {
-            Some(path) => ui.label(RichText::new(format!("geschrieben: {path}")).color(Color32::from_rgb(60, 150, 80))),
-            None => ui.weak("nicht gespeichert"),
+            Some(path) => ui.label(RichText::new(t!("written: {path}", path = path)).color(crate::style::OK)),
+            None => ui.weak(t!("not saved")),
         };
         if let Some((ok, line)) = &program.check {
-            let colour = if *ok { Color32::from_rgb(60, 150, 80) } else { Color32::from_rgb(200, 70, 50) };
+            let colour = if *ok { crate::style::OK } else { crate::style::ERROR };
             ui.label(RichText::new(line).color(colour));
         }
     });
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(!busy, |ui| {
-            if ui.small_button("Neu erzeugen").on_hover_text("das Programm aus dem Job, wie er jetzt ist").clicked() {
+            if ui.small_button(t!("Make again")).on_hover_text(t!("the program from the job as it is now")).clicked() {
                 click = Some(Click::Again);
             }
-            if ui.small_button("In cam-Ordner schreiben").on_hover_text(format!("als cam/{}, mit dem Einrichteblatt daneben", program.name)).clicked()
+            if ui
+                .small_button(t!("Write into the cam folder"))
+                .on_hover_text(t!("as cam/{name}, with the setup sheet beside it", name = program.name))
+                .clicked()
             {
                 click = Some(Click::Write);
             }
         });
-        if ui.small_button("Speichern unter …").on_hover_text("genau diesen Text in eine Datei deiner Wahl").clicked() {
+        for (i, (machine, folder)) in targets.iter().enumerate() {
+            let sheet = if program.sheet.is_some() { t!("with the setup sheet beside it") } else { t!("without a setup sheet") };
+            let hover = t!(
+                "exactly this text as {path} (machine “{machine}”, {sheet})",
+                path = folder.join(&program.name).display(),
+                machine = machine,
+                sheet = sheet
+            );
+            if ui.small_button(t!("Write to {machine}", machine = machine)).on_hover_text(hover).clicked() {
+                click = Some(Click::WriteTo(i));
+            }
+        }
+        if ui.small_button(t!("Save as …")).on_hover_text(t!("exactly this text into a file of your choice")).clicked() {
             click = Some(Click::SaveAs);
         }
-        if ui.small_button("Kopieren").on_hover_text("den ganzen Text in die Zwischenablage").clicked() {
+        if ui.small_button(t!("Copy")).on_hover_text(t!("the whole text to the clipboard")).clicked() {
             ui.ctx().copy_text(program.text());
         }
-        if ui.small_button("Schließen").clicked() {
+        if ui.small_button(t!("Close")).clicked() {
             click = Some(Click::Close);
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.add(egui::TextEdit::singleline(query).hint_text("G-Code suchen, z. B. G83 oder T2 …").desired_width(260.0));
-        if !query.trim().is_empty() && ui.small_button("Leeren").clicked() {
+        ui.add(egui::TextEdit::singleline(query).hint_text(t!("search the G-code, e.g. G83 or T2 …")).desired_width(260.0));
+        if !query.trim().is_empty() && ui.small_button(t!("Clear")).clicked() {
             query.clear();
         }
     });
     ui.separator();
     let matching = matching_lines(program, query);
     if !query.trim().is_empty() {
-        ui.weak(format!("{} von {} Zeilen; die Zeilennummern bleiben die des vollständigen Programms", matching.len(), program.lines.len()));
+        ui.weak(t!("{found} of {n} lines; the line numbers stay those of the whole program", found = matching.len(), n = program.lines.len()));
     }
     let row = ui.text_style_height(&TextStyle::Monospace);
     let digits = program.lines.len().max(1).to_string().len();
@@ -175,15 +205,43 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
     click
 }
 
+/// The machines whose program folder is a whole path, `(name, folder)`, from the overview's
+/// machine list (each machine's form keeps its `folder`); only the job's own machine when it has
+/// one.
+pub fn targets(machines: &[crate::model::MachineRow], job_machine: Option<&str>) -> Vec<(String, PathBuf)> {
+    machines
+        .iter()
+        .filter(|m| job_machine.is_none_or(|j| j.eq_ignore_ascii_case(&m.name)))
+        .filter_map(|m| {
+            let folder = m.form.as_ref()?.get("folder")?.as_str()?;
+            let path = PathBuf::from(folder);
+            path.is_absolute().then(|| (m.name.clone(), path))
+        })
+        .collect()
+}
+
+/// Writes `program`'s text as its name into `folder`, and its setup sheet beside it when it has
+/// one, making the folder when it is not there; says what it wrote.
+pub fn write_to(program: &Program, folder: &Path) -> Result<String, String> {
+    std::fs::create_dir_all(folder).map_err(|e| t!("folder {folder} not made: {e}", folder = folder.display(), e = e))?;
+    let path = folder.join(&program.name);
+    std::fs::write(&path, program.text()).map_err(|e| t!("not saved ({path}): {e}", path = path.display(), e = e))?;
+    let Some((name, page)) = &program.sheet else { return Ok(path.display().to_string()) };
+    let sheet = folder.join(name);
+    std::fs::write(&sheet, page)
+        .map_err(|e| t!("{path} written, the setup sheet not ({sheet}): {e}", path = path.display(), sheet = sheet.display(), e = e))?;
+    Ok(t!("{path} with setup sheet", path = path.display()))
+}
+
 /// Asks where to save `program` and writes its text there; `Ok(None)` when the dialog was
 /// cancelled.
 pub fn save_as(program: &Program) -> Result<Option<PathBuf>, String> {
-    let mut dialog = rfd::FileDialog::new().set_title("Programm speichern unter").set_file_name(&program.name);
+    let mut dialog = rfd::FileDialog::new().set_title(t!("Save program as")).set_file_name(&program.name);
     if let Some(ending) = program.ending() {
-        dialog = dialog.add_filter(format!("Programm (*.{ending})"), &[ending]);
+        dialog = dialog.add_filter(t!("Program (*.{ending})", ending = ending), &[ending]);
     }
-    let Some(path) = dialog.add_filter("Alle Dateien", &["*"]).save_file() else { return Ok(None) };
-    std::fs::write(&path, program.text()).map_err(|e| format!("nicht gespeichert ({}): {e}", path.display()))?;
+    let Some(path) = dialog.add_filter(t!("All files"), &["*"]).save_file() else { return Ok(None) };
+    std::fs::write(&path, program.text()).map_err(|e| t!("not saved ({path}): {e}", path = path.display(), e = e))?;
     Ok(Some(path))
 }
 

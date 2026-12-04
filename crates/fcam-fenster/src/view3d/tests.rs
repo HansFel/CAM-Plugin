@@ -147,7 +147,7 @@ fn a_large_triangle_is_split_into_pieces_that_cover_it() {
 fn the_bounds_hold_the_shown_paths_the_stock_and_the_zero() {
     let p = plate();
     let none = BTreeSet::new();
-    let shown = Shown { hidden: &none, rapids: true, show_model: false, stock_left: None };
+    let shown = Shown { hidden: &none, rapids: true, show_model: false, toolpaths: true, arrows: true, stock_left: None };
     // Straight from above: as the flat top view.
     let b = bounds(&p, Orbit::TOP, &shown);
     assert!((b[0] + 5.0).abs() < 1e-9 && (b[1] + 5.0).abs() < 1e-9 && (b[2] - 120.0).abs() < 1e-9 && (b[3] - 80.0).abs() < 1e-9, "{b:?}");

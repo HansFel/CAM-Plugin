@@ -63,6 +63,8 @@ struct Writer<'a> {
     /// The radius compensation each `L` and `C` block says: `R0`, or `RL`/`RR` along a
     /// compensated contour.
     radius: String,
+    /// Whether a macro took the tool up in machine coordinates: across first, then down.
+    raised: bool,
 }
 
 impl Writer<'_> {
@@ -139,8 +141,12 @@ impl Writer<'_> {
     }
 
     fn rapid(&mut self, to: Vec3) -> Result<()> {
-        // Up first when going up (and when nothing is known yet), down last when going down.
-        if self.pos.is_none_or(|p| to.z > p.z) {
+        // Up first when going up (and when nothing is known yet), down last when going down;
+        // after a macro took the tool up in machine coordinates, across first.
+        if self.pos.is_none() && std::mem::take(&mut self.raised) {
+            self.line_to(to, true, false, None)?;
+            self.line_to(to, false, true, None)?;
+        } else if self.pos.is_none_or(|p| to.z > p.z) {
             self.line_to(to, false, true, None)?;
             self.line_to(to, true, false, None)?;
         } else {
@@ -220,7 +226,10 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         after_rapid: true,
         pending: Vec::new(),
         radius: "R0".into(),
+        raised: false,
     };
+    let raises = crate::check_macro("tool change macro", &program.tool_change_macro, post.language)?;
+    crate::check_macro("park macro", &program.park_macro, post.language)?;
     w.block(&format!("BEGIN PGM {name} {units}"));
     w.comment(&program.name);
     let mut tool: Option<u32> = None;
@@ -244,12 +253,23 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
                 w.pending.push("M9");
                 coolant = false;
             }
+            let changes = tool != Some(op.tool.number);
+            // The machine's macro moves out of the work with the spindle stopped.
+            if changes && !program.tool_change_macro.is_empty() && tool.is_some() {
+                w.pending.push("M5");
+            }
             // A tool call stops nothing by itself: the spindle starts with the next move.
             if !w.pending.is_empty()
                 && let Some(p) = w.pos
             {
                 let m = w.take_m();
                 w.block(&format!("L Z{} R0 FMAX{m}", w.coord(p.z)));
+            }
+            if changes && !program.tool_change_macro.is_empty() {
+                for line in &program.tool_change_macro {
+                    w.block(line.trim());
+                }
+                w.raised = raises;
             }
             let number = if tool == Some(op.tool.number) { String::new() } else { format!(" {}", op.tool.number) };
             w.block(&format!("TOOL CALL{number} Z S{speed}"));
@@ -319,10 +339,21 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
     if coolant {
         w.pending.push("M9");
     }
-    w.pending.push("M30");
     let z = w.pos.map_or_else(|| "+0".to_string(), |p| w.coord(p.z));
-    let m = w.take_m();
-    w.block(&format!("L Z{z} R0 FMAX{m}"));
+    if program.park_macro.is_empty() {
+        w.pending.push("M30");
+        let m = w.take_m();
+        w.block(&format!("L Z{z} R0 FMAX{m}"));
+    } else {
+        // Stopped where the tool is, then the park position, which ends the program.
+        let m = w.take_m();
+        w.block(&format!("L Z{z} R0 FMAX{m}"));
+        let last = program.park_macro.len() - 1;
+        for (i, line) in program.park_macro.iter().enumerate() {
+            let end = if i == last { " M30" } else { "" };
+            w.block(&format!("{}{end}", line.trim()));
+        }
+    }
     w.block(&format!("END PGM {name} {units}"));
     Ok(w.out)
 }
@@ -373,6 +404,12 @@ pub fn parse_lines(text: &str) -> Result<Vec<(usize, Move)>> {
             "L" | "C" => {
                 if rest.iter().any(|w| w.starts_with("IX") || w.starts_with("IY") || w.starts_with("IZ")) {
                     return Err(CamError::Parse(n, "not supported yet: incremental coordinates".into()));
+                }
+                // `M91`/`M92`: machine coordinates (a machine's macro, FCam 0.49.0); where the
+                // move ends in the preset is not known until the next moves say it.
+                if rest.contains(&"M91") || rest.contains(&"M92") {
+                    (x, y, z) = (None, None, None);
+                    continue;
                 }
                 let rapid = rest.contains(&"FMAX");
                 if let Some(f) = rest.iter().find_map(|w| value(w, "F")) {

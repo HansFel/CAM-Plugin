@@ -130,13 +130,15 @@ pub(crate) fn sketch_slot_plan(host: &mut dyn Host, mut input: SlotInput) -> Res
     // The sketch, solved and lying flat (parallel to XY), as in `sketch_regions`.
     let (reply, frame, plane_z) = inspect_sketch(host, &input.sketch, zero)?;
     let (paths, used) = sketch_paths(&reply, &frame, &input.sketch, input.curves.as_deref())?;
-    input.flat.resolve_bottom(plane_z, input.zero_z)?;
+    let highest = highest_point(host)? - input.zero_z;
+    // "Tiefe bis" on the sketch plane itself: the plane is the floor, cut from the part's top.
+    let default_top = input.flat.top_over(plane_z, highest, input.zero_z)?;
+    input.flat.resolve_bottom(default_top, input.zero_z)?;
     let stepdown = stepdown.unwrap_or(input.flat.depth);
 
     // Heights: the cut runs from `top` down to `top - depth`; the tool travels above every body.
-    let top = input.flat.top.unwrap_or(plane_z);
+    let top = input.flat.top.unwrap_or(default_top);
     let bottom = top - input.flat.depth;
-    let highest = highest_point(host)? - input.zero_z;
     let clearance = highest.max(top) + CLEARANCE_GAP;
     let retract = top + RETRACT_GAP;
     let heights = Heights { clearance, retract, top, bottom };

@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "Der Listener nach einer Änderung durch FCam 0.42.1: die Zeilen, die FCam dabei behalten hat.",
+  "design": "fixtures/platte-panel.sc",
+  "params": {"design": {"document_id": "d", "revision": "r:1"}},
+  "expect": {"reply": {"result": {"rows": 4, "cached": true}}}
+}

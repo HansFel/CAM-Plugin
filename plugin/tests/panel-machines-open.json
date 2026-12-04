@@ -1,0 +1,7 @@
+{
+  "entry": "panel-open",
+  "description": "Doppelklick auf die Maschine „Fräse“ liest die Maschinenliste und öffnet ihr Formular nur in der App.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "maschinen", "event": "edit", "path": "/rows", "row": "[\"machine\",\"Fräse\"]", "value": null},
+  "expect": {"error": "interactive_required"}
+}

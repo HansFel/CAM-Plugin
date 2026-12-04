@@ -61,6 +61,40 @@ impl Orientation {
         }
     }
 
+    /// The box corner in model axes that is `sides` (X, Y, Z) in this setup's frame: a setup axis
+    /// that runs against its model axis takes the other side.
+    pub(crate) fn model_corner(self, sides: [crate::zero::BoxSide; 3]) -> crate::zero::BoxCorner {
+        use crate::zero::BoxSide;
+        let mut model = [BoxSide::Min; 3];
+        for ((axis, sign), side) in self.axes().into_iter().zip(sides) {
+            model[axis] = match (sign < 0.0, side) {
+                (true, BoxSide::Min) => BoxSide::Max,
+                (true, BoxSide::Max) => BoxSide::Min,
+                (_, side) => side,
+            };
+        }
+        crate::zero::BoxCorner { x: model[0], y: model[1], z: model[2] }
+    }
+
+    /// The orientation whose tool comes from `normal` (a model direction along an axis): the
+    /// outward normal of the face the tool machines. None for a slanted direction.
+    pub(crate) fn from_normal(normal: [f64; 3]) -> Option<Orientation> {
+        let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+        if !(len > 0.0 && len.is_finite()) {
+            return None;
+        }
+        let axis = normal.iter().position(|c| (c / len).abs() > 0.999_999)?;
+        let plus = normal[axis] > 0.0;
+        Some(match (axis, plus) {
+            (0, true) => Orientation::PlusX,
+            (0, false) => Orientation::MinusX,
+            (1, true) => Orientation::PlusY,
+            (1, false) => Orientation::MinusY,
+            (_, true) => Orientation::PlusZ,
+            (_, false) => Orientation::MinusZ,
+        })
+    }
+
     /// The exact signed row-major matrix of `to_setup`, for a display mesh to use the same frame.
     pub(crate) fn matrix(self) -> [[f64; 3]; 3] {
         self.axes().map(|(axis, sign)| std::array::from_fn(|column| if column == axis { sign } else { 0.0 }))

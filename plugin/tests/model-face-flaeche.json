@@ -1,0 +1,7 @@
+{
+  "entry": "model-face",
+  "description": "Planfräsen nur der unteren Fläche einer Stufe (Z 10; Nullpunkt oben auf dem Spanner, Z 25): Wand links, der Spanner rechts kürzt den Überlauf.",
+  "design": "fixtures/stufe-job.sc",
+  "params": {"job": "Stufe", "body": "Stufe", "faces": ["F1:+z"], "tool_number": 1, "stepover": 7, "keep_clear": 1, "add": false},
+  "expect": {"reply": {"result": {"faces": ["F1:+z"], "keep_clear_of": ["Spanner"], "top": -14.0, "bottom": -15.0, "clearance": 10.0}}}
+}

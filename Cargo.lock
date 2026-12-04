@@ -616,7 +616,7 @@ checksum = "caf1079563223d5d59d83c85886a56e586cfd5c1a26292e971a0fa266531ac5a"
 
 [[package]]
 name = "fcam-core"
-version = "0.36.0"
+version = "0.50.4"
 dependencies = [
  "fcam-geom",
  "serde",
@@ -627,17 +627,19 @@ dependencies = [
 
 [[package]]
 name = "fcam-fenster"
-version = "0.36.0"
+version = "0.50.4"
 dependencies = [
  "eframe",
+ "egui",
  "rfd",
  "serde",
  "serde_json",
+ "sys-locale",
 ]
 
 [[package]]
 name = "fcam-geom"
-version = "0.36.0"
+version = "0.50.4"
 dependencies = [
  "serde",
  "solidcore-record",
@@ -645,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "fcam-plugin"
-version = "0.36.0"
+version = "0.50.4"
 dependencies = [
  "fcam-core",
  "serde",
@@ -2234,6 +2236,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

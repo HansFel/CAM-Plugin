@@ -1,278 +1,182 @@
 # FCam
 
-2.5D CAM for SolidCraft, written from scratch: contour, pocket, facing, slot, drilling and
-tapping, helix and thread milling, plasma cutting, holding tabs and lead-ins. Programs are posted
-for LinuxCNC (and other controls as data) and read back against the toolpaths they were written
-from.
+2.5D CAM for [SolidCraft](https://github.com/tangency-labs/solidcraft): contours, pockets,
+facing, slots, drilling and tapping, helix and thread milling, chamfers and engraving, plasma
+cutting, holding tabs and lead-ins. You pick the geometry in the open design; FCam writes the NC
+program for your control and reads it back against the toolpaths it was written from.
 
-FCam is meant to run as a SolidCraft plugin (`craft:plugin`, RFC 0002/0015). It is an independent
-project, **not affiliated with or endorsed by the SolidCraft maintainers**; see
-<https://github.com/tangency-labs/solidcraft> for SolidCraft itself.
+FCam is an independent project, **not part of SolidCraft and not affiliated with or endorsed by
+its maintainers**. Please report FCam problems here, not to SolidCraft.
+
+> [!WARNING]
+> **FCam is a preview (version 0.x), not a finished product.** It is published so that people
+> can try it and give feedback. Expect the following:
+>
+> - **Generated G-code moves a real machine.** FCam checks a lot, but it does not know your
+>   clamps, vices or tool holders: it checks no collision with them. Not every post has been run
+>   on a real control. Treat every program as untested until you have checked it as
+>   [`SAFETY.md`](SAFETY.md) says.
+> - **Things change between versions:** dialogs, fields, results and the way jobs are stored in
+>   the design. A design whose jobs a newer FCam changed may not open with an older one. Keep
+>   backups of your designs and your machine and tool lists.
+> - **SolidCraft changes fast**, and FCam follows its plugin interface. A new SolidCraft release
+>   may need a new FCam.
+> - **The user interface is German for now.** FCam-Fenster speaks German and English; English
+>   for the plugin's dialogs and panels is planned.
+> - **Windows is the tested platform.** The release files are built for Windows x64.
+> - **No support promise.** Issues and feedback are welcome; answers come when there is time.
+>
+> FCam is provided "as is", without warranty: see [`DISCLAIMER.md`](DISCLAIMER.md).
+
+## What you get
+
+FCam comes in two parts:
+
+| Part | What it is | Needed? |
+|---|---|---|
+| **FCam plugin** (`fcam-<version>.zip`) | Runs inside SolidCraft. Adds the commands (Aufspannung, Werkzeug, Maschine, Bohren aus Modell, Aus Skizze, Planfräsen, …), the workspace **Fertigung** with its own ribbon, and the docked panels *FCam* (jobs), *FCam Werkzeuge*, *FCam Maschinen* and *FCam Hilfe*. Stores the jobs in the design. | yes |
+| **FCam-Fenster** (`fcam-fenster-<version>-windows-x64.exe`) | A separate window beside SolidCraft, see below. | optional, recommended |
+
+### What FCam-Fenster is
+
+FCam-Fenster ("FCam window") is a small desktop program that runs **next to** SolidCraft and
+works on the same jobs. It exists because SolidCraft's plugin interface cannot (yet) draw 3D
+views or open file dialogs for a plugin. FCam-Fenster adds what the plugin alone cannot show:
+
+- **Toolpaths and simulation:** the toolpaths of a setup in 2D and 3D, with direction arrows and
+  rapids, and a material-removal simulation (a height field) of what is left of the stock.
+- **The program:** the G-code of a setup to read, and **"Programm schreiben"** with a save
+  dialog or straight into a machine's program folder anywhere on your computer or network
+  (the plugin itself may only write into the folder you granted it).
+- **The jobs as a tree** with buttons for the usual changes (change, skip, move, remove, make a
+  setup current), the tool library in its own window, machines and tool sets. Each button opens
+  SolidCraft's own form or runs an ordinary FCam command, so every change is one undo step in
+  SolidCraft.
+
+It has no own data: it reads everything from the running SolidCraft and refreshes after every
+change, wherever it was made. It talks only to the SolidCraft on the same computer, over
+SolidCraft's local control channel (the same one AI agents use), and sends nothing over the
+network. Each FCam-Fenster belongs to the plugin of the same version (major and minor number);
+its window says when the installed plugin does not fit.
+
+## Requirements
+
+- SolidCraft **0.53.0 or later** (tested with 0.54.1), desktop version.
+- Windows 10 or 11, x64, for the release files. Building from source works where SolidCraft and
+  Rust do, but only Windows is tested.
+
+## Installation
+
+### 1. Install the plugin
+
+**From GitHub (recommended, gets updates):**
+
+1. In SolidCraft open **Preferences › Plugins** and choose **Install from URL…**.
+2. Paste `https://github.com/HansFel/CAM-Plugin` and choose `fcam-<version>.zip` from the latest
+   release.
+3. SolidCraft shows what FCam asks for: its command groups and **one folder, `cam`, with read
+   and write access**. Choose the folder where FCam may keep your tool library, machine list and
+   the programs it writes (for example `Documents\FCam`). FCam cannot read or write anywhere
+   else.
+4. Click **Install**.
+
+**From a downloaded file:** download `fcam-<version>.zip` from the
+[releases](https://github.com/HansFel/CAM-Plugin/releases), then **Preferences › Plugins ›
+Install plugin…**, pick the zip and continue with step 3. Do not unpack the zip.
+
+To update, install the newer zip the same way (or let SolidCraft's plugin updates do it when you
+installed from GitHub). Your `cam` folder is kept.
+
+### 2. Install FCam-Fenster (optional)
+
+1. Download `fcam-fenster-<version>-windows-x64.exe` from the same release as the plugin and put
+   it in a folder of its own, for example `C:\Programme\FCam` or `Documents\FCam\Fenster`.
+   Windows SmartScreen may warn because the file is not signed: choose *More info › Run anyway*
+   only if you downloaded it from this repository's releases.
+2. In SolidCraft, turn on **Preferences › Assistant › "Let AI agents connect"** (on by default).
+   FCam-Fenster uses this local connection.
+3. Start SolidCraft, open a part, then start FCam-Fenster. Its status line says
+   "connected to SolidCraft".
+
+You can pin the exe to the taskbar or the Start menu. The window's language follows SolidCraft
+(German or English) and can be changed in the window.
+
+### 3. First steps
+
+1. Switch to the workspace **Fertigung** (it opens the FCam panels on the right).
+2. **Maschine** (optional): describe your machine, its travel, control and program folder.
+3. **Aufspannung**: makes the job, with the part's position, the work zero, the stock and the
+   control.
+4. **Werkzeug**: add the tools, or take them from your library or the machine's tool set.
+5. Add operations from the ribbon tabs **Bohren** and **Fräsen**, picking geometry in the model.
+6. **Bahnen zeigen** or FCam-Fenster: look at the toolpaths and the simulation.
+7. **Job › Programm schreiben**: writes the program and a setup sheet. Then check it as
+   [`SAFETY.md`](SAFETY.md) says before it runs on the machine.
+
+**FCam Hilfe** (ribbon tab *Ausgabe*, or the plugin menu) explains every command, field and
+action in the app.
+
+## Auf Deutsch: Kurzfassung
+
+> **FCam ist eine Vorstufe (Version 0.x), kein fertiges Produkt.** Es ist veröffentlicht, damit
+> man es ausprobieren und Rückmeldung geben kann. Der erzeugte G-Code bewegt eine echte
+> Maschine; FCam prüft keine Kollision mit Spannmitteln und Werkzeughaltern, und nicht jede
+> Steuerung wurde an einer echten Maschine erprobt. Jedes Programm gilt als ungeprüft, bis du es
+> nach [`SAFETY.md`](SAFETY.md) geprüft hast. Dialoge, Felder und die Art, wie Jobs im Design
+> gespeichert sind, können sich von Version zu Version ändern: Sichere deine Designs. Keine
+> Gewährleistung, kein Support-Versprechen. FCam gehört nicht zu SolidCraft.
+
+**Plugin installieren:** In SolidCraft *Einstellungen › Plugins › Install from URL…*,
+`https://github.com/HansFel/CAM-Plugin` einfügen, `fcam-<version>.zip` wählen. Beim Installieren
+einen Ordner für `cam` wählen (Lesen und Schreiben): Dort liegen Werkzeugbibliothek,
+Maschinenliste und geschriebene Programme. Oder die Zip von den Releases laden und mit *Install
+plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.53.
+
+**FCam-Fenster** ist ein eigenes Fenster neben SolidCraft. Es zeigt Werkzeugbahnen in 2D und 3D,
+die Abtragssimulation und den G-Code, schreibt Programme auch direkt in den Programmordner einer
+Maschine (überall auf dem PC oder im Netz) und zeigt die Jobs als Baum mit Knöpfen für die
+üblichen Änderungen. Es hat keine eigenen Daten, sondern arbeitet über die lokale
+Steuerverbindung von SolidCraft mit der laufenden App und sendet nichts ins Netz.
+**Installieren:** `fcam-fenster-<version>-windows-x64.exe` aus demselben Release in einen eigenen
+Ordner legen; SmartScreen warnt, weil die Datei nicht signiert ist. In SolidCraft
+*Einstellungen › Assistent › „Let AI agents connect“* einschalten (Standard), SolidCraft mit
+einem Teil öffnen, dann FCam-Fenster starten. Fenster und Plugin müssen dieselbe Version (erste
+zwei Zahlen) haben.
+
+**Erste Schritte:** Arbeitsumgebung *Fertigung* → *Maschine* (optional) → *Aufspannung* →
+*Werkzeug* → Bearbeitungen aus *Bohren* und *Fräsen* → *Bahnen zeigen* → *Job › Programm
+schreiben* → Programm nach `SAFETY.md` prüfen. *FCam Hilfe* erklärt alle Befehle.
+
+## Building from source
+
+Needs Rust (see `rust-toolchain.toml`), the `wasm32-unknown-unknown` target and
+[`wasm-tools`](https://github.com/bytecodealliance/wasm-tools).
+
+```powershell
+.\scripts\package.ps1            # target\package\fcam-<version>.zip
+.\scripts\package.ps1 -Fenster   # also target\package\fcam-fenster-<version>-windows-x64.exe
+$env:SOLIDCRAFT_CLI = 'C:\path\to\solidcraft-cli.exe'
+.\scripts\package.ps1 -Test      # plugin check and the host test cases with SolidCraft's CLI
+cargo test --workspace
+```
+
+`scripts\fenster-verknuepfung.ps1` puts a shortcut to a self-built FCam-Fenster on the desktop
+and in the Start menu.
 
 | Crate | What it is |
 |---|---|
 | `fcam-geom` | 2D profile, arc-fitting and vector helpers on solidcore's record types, no kernel |
 | `fcam-core` | tools, toolpaths, posts, G-code read-back, height-field simulation |
-| `fcam-fenster` | FCam-Fenster: the jobs as a tree in a window beside SolidCraft, over the app's control channel |
-| `fcam-plugin` | the `craft:plugin@0.2.0` command plugin: the dialog's entries `about`, `rect` (a contour or a pocket by `kind`), `hole-pattern`, and from the open design `model-holes`, `model-face` and `sketch` (a contour or a pocket by `kind`); scripts may also call `contour`, `pocket`, `drill` and the old names `rect-contour`, `rect-pocket`, `sketch-pocket` and `sketch-contour` |
+| `fcam-plugin` | the `craft:plugin@0.2.0` command plugin (entries, dialogs, panels, storage in the design) |
+| `fcam-fenster` | FCam-Fenster, over SolidCraft's control channel |
 
-Every entry takes its shape in work coordinates (mm) and returns the posted G-code, how far the
-program reads back from its toolpath, and its estimated time. Each entry that makes a program also takes
-`file`, a plain name such as `part.ngc`: FCam then writes the program to the folder the user grants
-as `cam` when installing it (`runtime.permissions.files`), and the app publishes the file only
-when the entry succeeds.
+What changed in each version, and how FCam uses SolidCraft's plugin interface:
+[`docs/HISTORY.md`](docs/HISTORY.md). Where the project is going: [`GOALS.md`](GOALS.md).
+Contributing: [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
-Jobs (setups, tools, operations) are kept in the design itself as FCam's plugin data
-(`storage@0.1`), so they travel with the file and each change is one undo step. This needs
-SolidCraft 0.46.1 or later: FCam reads its data through the storage interface of
-`craft:plugin@0.2.0`, in parts of 1 MiB, so all jobs in a design together may be up to the
-app's 16 MiB. A job file `<job>.fcam.json` that FCam up to 0.13 wrote into the `cam`
-folder is read once and moved into the design by its next change.
+## Licence
 
-FCam 0.30 declares the `job` entry a long job (`"job": true`). From SolidCraft 0.48.0 on, writing
-a program may then take up to ten minutes and a million host calls instead of 30 seconds and 256; the app shows it
-in its operations panel as "FCam: job" with "Bearbeitung 3 von 7: …" and a bar, and its red X
-cancels it before the next operation, writing nothing. A job has no preview in its dialog.
-SolidCraft 0.47 installs and runs FCam 0.30 as before, with the ordinary limits (tried with its
-`plugin check` and a headless run).
-
-FCam 0.34 gives every dialog its fields in the order `plugin.json` declares them
-(`"x-solidcraft-field-order": "declared"`, SolidCraft 0.49.1): the geometry and the kind first,
-then the sizes and depths, the tool, and the job last; and the first selection field in that
-order, "Geometrie" before "Tiefe bis", takes what is selected when the dialog opens. SolidCraft
-0.47 and 0.48.1 accept the package (their `plugin check` says so) and keep their own order:
-required fields first, then alphabetical.
-
-FCam 0.36 needs SolidCraft 0.50.0: "Aufspannung" (`setup`) folds its fields into the sections
-Job, Lage, Nullpunkt, Rohteil, Steuerung and Entfernen (`x-solidcraft-section`,
-`"x-solidcraft-sections": "collapsible"`), and its choices show German titles (`oneOf`) instead
-of the stored values (`model_box`, `+z`, `min`, …), which stay what scripts send. An older app
-cannot draw a field with a section and offers the entry only to the CLI. While a dialog is open
-its hook marks what Run would refuse with "⚠" at the field at fault: the setup entry runs on a
-host that reads the design and keeps every change to itself (a job the design lacks, a stock
-that does not hold the model, an axis of the zero picked twice, removing the only setup, …);
-an operation's "Tiefe bis" pick is read in the job's current setup and, when it lies along the
-tool, named with that setup's tool direction; a tool number the job lacks is marked too. A
-refusal after Run names the field by its title (`Feld „Tiefe bis“: …`), and the dialog stays
-open with what was entered.
-
-"Übersicht" (`overview`) shows everything FCam knows as one tree: every job of the design with
-its setups (control, work offset, zero, orientation, stock), their operations in order with the
-number to edit them by, tool, depth, stepdown, the stock they leave and whether they are the
-finishing pass, and the job's tools; then the personal tool library and the machines from the
-`cam` folder. It only reads. SolidCraft has no docked plugin panels yet (RFC 0015, PR #19516),
-so the tree is the entry's result and is not kept open; FCam moves it into a panel once a
-release has them.
-
-Until then **FCam-Fenster** (`crates/fcam-fenster`, `cargo build --release -p fcam-fenster`)
-keeps the tree open beside SolidCraft, in its own window. It talks to the running app over its
-control channel (`docs/control-protocol.md` in SolidCraft), as an agent's MCP bridge does: it finds
-the most recently started app through `control/current.port` and its launch token (`--port N`
-picks another; `--bahnen JOB/AUFSPANNUNG` opens that setup's toolpath view at start), asks `overview` with `data: true` (FCam 0.26 on: the tree as data, with each
-operation's form fields and the design's revision through `design@0.1`), and follows
-`control.subscribe`, so the tree is reloaded after every change, wherever it was made. Its buttons
-are ordinary FCam calls: "Ändern" opens the operation's form in SolidCraft (`ui.start`
-`plugin.edit`, the same form as the app's own edit), "Überspringen"/"Einschließen", "früher",
-"später" and "Entfernen" (asked twice) are `job` actions, "Aktuell machen" chooses the setup new
-operations go into, and "Programm schreiben" posts the setup into the `cam` folder. Each change
-is sent with the revision the tree showed (`expected_design`): when the design changed in
-between, the app refuses it and the window reloads instead of acting on the wrong operation.
-Every change of a job is one undo step in SolidCraft.
-The tools and machines can be changed there as well (FCam 0.27 on): each tool of a job or of
-the library and each machine has "Ändern", which opens the `tool` or `machine` form filled with
-it, and "Entfernen" (asked twice; a job's tool an operation still uses is refused); "Neues
-Werkzeug" and "Neue Maschine" open an empty form, and a library tool goes into a job with "In den
-Job …". The library and the machine list are files in the `cam` folder and send no design event,
-so after such a click the window looks at them again every two seconds for three minutes, until a
-form applied in the app shows. A tool whose kind the form does not offer (T-slot cutter, plasma
-torch) and a lathe have no "Ändern". Changing a job's tool is one undo step in SolidCraft.
-The window also starts a new job with an unused name, adds a setup with an unused name and opens
-any operation family into the current setup. "Aufspannung ändern" opens that setup's complete form,
-with its actual control, work offset, zero, orientation and stock, not the manifest's defaults.
-"Bahnen zeigen" on a setup (FCam 0.28 on) opens the toolpath view below the tree: the setup's
-operations as FCam plans them for the program, in work coordinates with the setup's zero at 0,
-from above (X/Y), from the front (X/Z) or from the side (Y/Z), with the stock, the zero's axes,
-the rapids dashed, and on request each cut as wide as its cutter, which roughly shows what it takes
-away. The wheel zooms about the cursor, dragging moves the picture, a double click fits it again;
-each operation can be hidden in the legend, and pointing at it fades the others. The window asks
-`overview` with `paths: {job, setup}` for this, on every reload, so the view follows each change.
-The paths are planned again from the model, the same way the program is; they are not read back
-from a written program, which FCam checks when it writes one. With "Modell" enabled (0.32 on), the body
-selected in SolidCraft also appears as shaded display triangles behind the paths, transformed from
-`model.mesh` into the setup's exact work frame and polled in the background. Assembly occurrences
-are currently refused rather than drawn at a guessed placement. The body is display geometry, not a
-collision check.
-
-With "Simulation" enabled (0.33 on; off by default, since it runs every planned operation again)
-the window adds `simulate: true` to `paths`, and FCam also cuts the planned operations from the
-setup's stock in job order as a height field (`fcam-core`'s stock map, about 250 000 cells, or
-`cell` in mm, at least 0.05). The reply's `simulation` gives the volume removed in all and per
-operation, the moves where a rapid runs through stock or material reaches above the flutes, a
-warning for each, and the stock left as at most 1200 display triangles in work millimetres, which
-the window draws in a warm tint behind the paths and checks before it draws (bounds, finite points,
-indices). An operation that does not plan makes the simulation "unvollständig". It checks no
-fixtures, holders, undercuts or the finished part, and a bar or tube across the tool axis is
-refused. An FCam before 0.33 refuses the field: the window then turns the box off and keeps the
-paths. Arcs come as points within 0.02 mm,
-to 0.01 mm, at most 25 000 points per setup; past that an operation says so instead of its path.
-An operation that does not plan says why in the legend, and the others still show.
-"3D" (window of FCam 0.35) shows the same data in space, to see how the part lies in its stock:
-the selected body shaded and lit, the stock as light glass with its edges (the hidden ones
-dashed; a bar or tube as its circles and outline), the work zero's three axes, an arrow where the
-tool comes from (work +Z: a turned setup turns the part, not the tool) and the paths. With
-"Simulation" on, the stock left replaces the glass. Dragging turns the view, Shift+drag or the
-right mouse button moves it, the wheel zooms, a double click fits it again; "Iso", "Oben",
-"Vorne" and "Rechts" are the usual views ("Oben" and "Vorne" match the flat views). It is an
-orthographic picture painted back to front with egui (`crates/fcam-fenster/src/view3d.rs`),
-large triangles split first so they sort right; display only, no collision check.
-"Programm anzeigen" on a setup (window of FCam 0.30) makes the setup's program as "Programm
-schreiben" would (`job kind post`, `save: false`) and shows it below the tree, line by line with
-its numbers, its length, the estimated time and how it read back against its toolpaths;
-"Programm schreiben" shows the program it wrote the same way. Below it, "Neu erzeugen" makes it
-again from the job as it is now (the shown program does not follow later changes by itself),
-"In cam-Ordner schreiben" writes it through FCam with its setup sheet, "Speichern unter …" saves
-exactly the shown text anywhere through the system's file dialog (no setup sheet, and FCam does
-not know about it), and "Kopieren" puts it on the clipboard. `--programm JOB/AUFSPANNUNG` shows
-a setup's program at start. A case-insensitive search filters the shown lines and keeps their
-original line numbers. The
-app's channel must be on (Preferences ›
-Assistant › "Let AI agents connect", the default, or `--control PORT`).
-
-A setup can have the part turned (`orientation`, "Werkzeug von"): the tool then comes from model
-−Z, ±X or ±Y instead of from above, so cross bores and side faces are cut on a 3-axis machine in a
-second setup. FCam turns every model coordinate it reads into the setup's frame (an exact axis
-swap, `crates/fcam-plugin/src/turn.rs`), and the program name says how the part lies.
-
-A setup's work zero (`zero`, "Nullpunkt aus") is the model origin, a picked point, one pick or
-number per axis, or a corner, edge middle or centre of the box around every body
-(`model_box` with `box_x`, `box_y`, `box_z`). A box zero that follows the model (`follows`) is
-found again from the design before each program is written, so a part that grows keeps its zero
-on the same corner; without `follows` it stays where the setup was last written. Job version 3
-stores the zero as this object; a version 2 zero (three numbers) is read as one per axis, so no
-program changes.
-
-The `machine` entry ("Maschine") keeps a personal machine list in the `cam` folder
-(`maschinen.fcam-machines.json`): travel, spindle range, fastest feed, power, post, program folder
-and ending, and the torch data of a plasma table. A setup does not use it yet; checking a program
-against its machine comes with program folders.
-
-The `sketch` entry also takes climb or conventional milling, a wall allowance, a ramp angle, an
-arc lead radius and holding tabs (count, width, height) for an outside contour. A ramp follows its
-lead; ramping with holding tabs is explicitly unsupported and refused rather than becoming a plunge.
-
-A setup has a stock (`stock_kind`, "Rohteil"): the box round the model plus a margin (the default),
-a fixed box, a round bar, a tube, the box of a body, or the stock of the preceding setup. A stock
-other than the box round the model is checked to hold the whole part when the setup is written
-and again before each program, naming the axis and the millimetres missing. A work zero can sit
-on the stock's box (`stock_box`) and follow it. Job version 4 stores the stock; a job without one
-reads as the box round the model.
-
-A new job or a setup whose orientation is set turns the view to look from where the tool comes
-(`+z`: from above, `-z`: from below, `+x`: from the right, and so on); `turn_view: false` leaves
-the view as it is. The view is display only and never an undo step.
-
-The `tool` entry also keeps a personal tool library in the `cam` folder
-(`werkzeuge.fcam-tools.json`, `ziel: library`), and copies a tool from it into a job (`take`).
-An operation that names a tool the job lacks takes it from the library. `model-holes` and
-`model-bore` without a tool number choose one: the job's tools first, then the library's, each
-tried by planning the operation; the first that plans is taken (drills by number, milling cutters
-from the largest down). `action: list` shows the library with what each tool suits: holes of its
-size in the model, holes it can mill on a helix, and the job's operations that plan with it.
-`action: take_suitable` takes every suitable tool into the job, except one whose number the job
-already uses for another tool.
-A tool changed through the entry keeps what its fields do not set (description, shank, lengths,
-holder; while its kind and diameter stay, also the plunge feed, stepdown, stepover and the cutting
-data by material), so a form opened on it loses nothing; a machine keeps its rotary axis.
-
-A corner-radius end mill (`kind: bull_nose`, "Eckradius" `corner_radius`, above 0 and at most half
-the diameter) cuts contours, pockets, slots and facing like a flat end mill; the contour leaves a
-fillet of its radius at the foot of the wall. Its face is flat only over D − 2r, so the stepover
-of a pocket, a facing pass and a slot wider than the tool is at most that: the default is held
-to it and a larger one is refused, because it would leave ridges standing on the floor. A cutter
-without a flat face (r = D/2) may contour and cut slots as wide as itself, but not pocket or
-face. The helix of `model-bore` still wants a flat end mill. Without a job the flat entries take
-the same `corner_radius` beside `tool_diameter`.
-
-Roughing and finishing are two operations of the job, each with its own tool. The roughing
-contour or pocket (`rect`, `sketch`, model edges and faces) leaves `stock_to_leave` ("Aufmaß
-Wand") on the walls and `floor_stock` ("Aufmaß Boden") on the floor: it stops that far above the
-bottom. The finishing pass (`finish: true`, "Schlichtgang") goes to size: a contour as before, a
-pocket first its floor at the bottom in one level, then every wall, islands too, along the
-boundary in the given stepdowns (by default the whole depth in one). Both go straight down
-into what the roughing cleared, so the stock left should be small. A finishing pass takes no
-floor stock.
-The program names it (`Rectangle pocket finish`).
-
-`job` with `kind: post` writes the program into the `cam` folder: under `file` when it is given,
-otherwise under the job's name (with the setup's when the job has several) and the ending of the
-setup's control, such as `Platte.ngc` or `Platte Rückseite.h`. `save: false` only shows the program
-and writes nothing, also when `file` is given (from 0.31; before, a given name was still written).
-Without the folder (the dialog's preview has none) the program is still shown, and `file_note`
-says why it was not written.
-
-Beside a written program FCam (0.29 on) writes its setup sheet, `<program>.einrichteblatt.html`
-(`Platte.einrichteblatt.html`), and names it in `sheet` (or says in `sheet_note` why it could not).
-It is one printable HTML page, with no scripts, links or pictures, for the person at the machine:
-the control, work offset and how the part lies; the zero in the model and, when the stock resolves,
-on the stock (how far from each edge and below the top), the stock's size and its range in work
-coordinates; the tools in the order the program changes to them with kind, diameter, flute length,
-stick-out, holder, speed, feed and the deepest point each cuts; the operations in order, the skipped
-ones crossed out, with their depth, stepdown, stock left, deepest point and estimated time, and the
-whole program's time; how far the program moves on each axis; and how it read back against its
-paths. A tool whose stick-out is shorter than its deepest cut below the stock's top is named under
-"Hinweise". The sheet comes from the same planning as the program. It does not show clamps,
-holders or collisions beyond FCam's own checks, and says so. `save: false` writes neither file.
-
-Speed and feed in a job (0.29.1 on): an operation runs its tool at the tool's own spindle speed and
-feed; where the tool has none, at what its cutting data for the setup's stock material give (the
-library's own data for that material, else the starting tables), the spindle held to the slowest
-top speed of the milling machines in `maschinen.fcam-machines.json` (a setup names no machine; the
-feed follows the speed reached; without a list there is no limit). Only a tool without either, or a setup without a material, falls back to
-the entry's default (F600, S12000 for milling). Up to 0.29.0 the material was not looked at, so a
-library tool with cutting data by material only ran at that default. A tool with its own spindle
-speed but no feed (0.31 on) gets the feed for that speed: n · flutes · fz for a milling tool, n · fz
-for a drill, n · pitch for a tap; an impossible feed is refused on `feed`.
-
-Changing a setup (0.31 on) keeps its control and work offset when the call leaves them out, and the
-setup dialog starts with the setup's own values; `work_offset: 0` still removes the offset. An
-operation's edit form carries its setup, and FCam refuses to apply it when another setup is current.
-
-`sketch` (contour or pocket), `sketch-slot` and the engraving of `sketch-edge` also have
-`depth_at` ("Tiefe bis"): one horizontal face, straight horizontal edge or sketch point picked on
-the model is the cut's bottom, instead of a typed depth. The job records it as `bottom_z` (the
-model Z), so the operation is planned again without the pick. A chamfer's depth comes from its
-width, so a chamfer refuses a picked bottom.
-
-Model edges picked for `sketch` are recorded with their numbers and their names from
-`model.edges` (`edge_names`). When the job plans the operation again, the name decides: an edge
-the changed model numbers differently is still found, and one the model no longer has is refused
-by name, so another edge is never cut in its place. Jobs of FCam up to 0.20 have numbers only, and
-the numbers still decide there; pick their edges again to record the names. A picked face is kept
-by its name already.
-
-An operation keeps the picks its fields came from (`picked`, job version 5). `job` with
-`kind: edit` and `number` opens that operation's form in the app (`forms@0.1`) with its fields and
-its picks; SolidCraft checks the picks against the model as it is now and marks the ones that no
-longer fit. Apply replaces the operation in place, keeping its name, as one undo step; its setup
-becomes the current one. A script changes an operation the same way by calling its entry with
-`job` and `replace: N`; outside the app `edit` says so instead of opening a form.
-
-The dialogs show only the fields that fit the choices made (`x-solidcraft-visible-when`,
-SolidCraft 0.46): a contour's side, leads and tabs, a pocket's stepover, a chamfer's or an
-engraving's sizes, a helix's or a thread's fields, the cone, thread and corner-radius sizes of
-the tools that have them, the stock and zero fields of the chosen stock and zero, a plasma table's torch data,
-and each job action's own fields. The conditions keep a field whenever the controlling choice is
-left out, so a script that leaves out `kind`, or a setup that keeps its stock "as before", loses
-none of its fields.
-
-A dialog hook (`dialog@0.1`) adds what a condition cannot work out: in "Werkzeug" the starting feed
-and spindle speed for the chosen material and tool, as defaults (exactly what the entry fills in
-when they are left empty), and in each operation which tool its number is in the job, or that the
-job lacks it. The hook only reads.
-
-The commands have their own icons (`plugin/icons/`, packed as `fcam/icons/`), shown on SolidCraft's
-ribbon, in the menus and in the dialog's header.
-
-`scripts/package.ps1` builds the plugin package (`target/package/fcam-<version>.zip`, with `plugin.json`, `fcam.wasm` and the icons).
-
-Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.
+MIT OR Apache-2.0, at your choice ([`LICENSE-MIT`](LICENSE-MIT),
+[`LICENSE-APACHE`](LICENSE-APACHE)). Third-party code and fonts: [`NOTICE.md`](NOTICE.md).
+Safety: [`SAFETY.md`](SAFETY.md). Disclaimer and privacy: [`DISCLAIMER.md`](DISCLAIMER.md).
+Imprint: [`IMPRINT.md`](IMPRINT.md).

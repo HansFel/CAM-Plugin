@@ -1,0 +1,8 @@
+{
+  "entry": "panels",
+  "description": "„Übersicht“ (FCam 0.45.2 „FCam-Panels zeigen“, ab 0.47.0 „Übersicht“) öffnet die drei FCam-Panels wieder und füllt sie: die Jobs aus der Konstruktion, die Maschinenliste aus dem cam-Ordner.",
+  "design": "fixtures/platte-panel.sc",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {},
+  "expect": {"reply": {"result": {"shown": ["jobs", "werkzeuge", "maschinen"], "jobs": 4, "tools": 0, "machines": 1}}}
+}

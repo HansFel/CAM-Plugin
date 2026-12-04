@@ -9,11 +9,12 @@
 //! (`sketch.inspect`). Work coordinates are model coordinates less the work zero
 //! (`zero_x`, `zero_y`, `zero_z`); the tool axis is Z.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::TAU;
 
 use fcam_core::{
-    CamError, ContourParams, Cut, Feeds, Heights, Lead, Leads, Operation, Program, Side, Tabs, Tool, ToolKind, contour_with_tabs, drill, verify,
+    CamError, ContourParams, Cut, Feeds, Heights, Lead, Leads, OpenPath, OpenSide, Operation, Program, Side, Tabs, Tool, ToolKind, contour_with_tabs,
+    drill, verify,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use super::{
     ContourInput, EntryError, Flat, Host, Job, Kind, Planned, TOLERANCE, contour_plan, heights, input, linuxcnc, one, plan_one, pocket_plan,
     post_planned, refuse, regions,
 };
+use crate::open_start::SideChoice;
 
 /// Points closer than this are the same point (mm).
 const SAME: f64 = 1e-5;
@@ -39,6 +41,12 @@ pub(crate) const SIZE_TOL: f64 = 0.01;
 pub(crate) const SKETCH_KEYS: &[&str] = &[
     "sketch",
     "profiles",
+    "curves",
+    "complete",
+    "close_open",
+    "open_side",
+    "start_x",
+    "start_y",
     "stepdown",
     "stepover",
     "side",
@@ -52,6 +60,8 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "tab_height",
     "floor_stock",
     "finish",
+    "overmill_bores",
+    "dogbone",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -158,7 +168,7 @@ impl MillingOptions {
 
     /// The lead arcs: a quarter turn of `lead_radius` onto and off the contour, or the plain
     /// plunge when no radius is given.
-    fn leads(&self) -> Leads {
+    pub(crate) fn leads(&self) -> Leads {
         if self.lead_radius > 0.0 {
             let arc = Lead::Arc { radius: self.lead_radius, sweep: std::f64::consts::FRAC_PI_2 };
             Leads { lead_in: arc, lead_out: arc, overlap: 0.0 }
@@ -195,6 +205,7 @@ pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> R
         stock_to_leave: opts.stock_to_leave,
         tolerance: TOLERANCE,
         ramp_angle: opts.ramp_angle.to_radians(),
+        dogbone: input.dogbone,
     };
     let path = contour_with_tabs(&regions, &tool, &params, &opts.leads(), &opts.tabs, &cut, None).map_err(|e: CamError| remap_fit(e.into(), opts))?;
     let name = crate::finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
@@ -520,6 +531,70 @@ pub(crate) fn highest_point(host: &mut dyn Host) -> Result<f64, EntryError> {
     Ok(top.unwrap_or(f64::NEG_INFINITY))
 }
 
+/// How far a pocket's inner circle may lie from a bore of the model, and differ from its
+/// diameter, to be taken for that bore (mm).
+const BORE_MATCH: f64 = 0.05;
+
+/// The centre and radius of `lp` when it is one circle: arcs about one centre with one radius,
+/// all the way round.
+fn circle(lp: &Loop2) -> Option<(Vec2, f64)> {
+    let mut found: Option<(Vec2, f64)> = None;
+    let mut turned = 0.0;
+    for seg in &lp.segs {
+        let Seg2::Arc { center, radius, sweep, .. } = *seg else { return None };
+        match found {
+            Some((c, r)) if (c.x - center.x).hypot(c.y - center.y) > 1e-6 || (r - radius).abs() > 1e-6 => return None,
+            _ => found = Some((center, radius)),
+        }
+        turned += sweep.abs();
+    }
+    found.filter(|_| (turned - TAU).abs() < 1e-6)
+}
+
+/// "Bohrungen überfräsen": drops from the pocket's `regions` (work XY in `map`) every inner loop
+/// that is a round hole of the model, so the pocket clears over it instead of leaving it as an
+/// island. A loop is dropped only when it is a circle and a bore of some body ([`bores`]: round,
+/// along the tool axis, open at its top) has the same centre and diameter within
+/// [`BORE_MATCH`], opens no lower than the pocket's bottom and reaches down to it (or through):
+/// then there is no material in it between the pocket's top and bottom to keep. Every other inner loop (a boss, a square, a
+/// circle with no bore under it) stays an island. Returns how many were dropped and kept.
+pub(crate) fn overmill_bores(host: &mut dyn Host, map: &mut serde_json::Map<String, Value>, zero: [f64; 3]) -> Result<(usize, usize), EntryError> {
+    let Some(value) = map.get("regions") else { return Ok((0, 0)) };
+    let mut regions: Vec<Region2> = serde_json::from_value(value.clone()).map_err(|e| refuse("overmill_bores", e.to_string()))?;
+    let bottom = map.get("bottom").and_then(Value::as_f64).ok_or_else(|| refuse("overmill_bores", "the pocket has no bottom"))?;
+    if !regions.iter().any(|r| r.holes.iter().any(|h| circle(h).is_some())) {
+        return Ok((0, regions.iter().map(|r| r.holes.len()).sum()));
+    }
+    let inspected: Inspected =
+        host_reply("document.inspect", host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false}))?)?;
+    let mut all = Vec::new();
+    for body in &inspected.bodies {
+        let which = json!({"body": body.name});
+        let faces: FaceList = host_reply("model.faces", host.run("model.faces", which.clone())?)?;
+        let edges: EdgeList = host_reply("model.edges", host.run("model.edges", which)?)?;
+        all.extend(bores(&faces.faces, &edges.edges).0);
+    }
+    let is_bore = |lp: &Loop2| {
+        circle(lp).is_some_and(|(c, r)| {
+            all.iter().any(|b| {
+                (b.x - zero[0] - c.x).hypot(b.y - zero[1] - c.y) <= BORE_MATCH
+                    && (b.diameter - 2.0 * r).abs() <= BORE_MATCH
+                    && b.top - zero[2] >= bottom - 1e-6
+                    && (b.through || b.bottom - zero[2] <= bottom + 1e-6)
+            })
+        })
+    };
+    let (mut dropped, mut kept) = (0, 0);
+    for region in &mut regions {
+        let before = region.holes.len();
+        region.holes.retain(|h| !is_bore(h));
+        dropped += before - region.holes.len();
+        kept += region.holes.len();
+    }
+    map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("overmill_bores", e.to_string()))?);
+    Ok((dropped, kept))
+}
+
 fn mm(v: f64) -> String {
     let r = (v * 1000.0).round() / 1000.0;
     format!("{r}")
@@ -586,14 +661,25 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             }
         }
     };
-    if let Some(t) = tool
-        && (t - diameter).abs() > SIZE_TOL
-    {
-        return Err(refuse(
-            "tool_diameter",
-            format!("tool T{} is a Ø{} drill, the holes are Ø{}: pick a Ø{} drill", input.tool_number, mm(t), mm(diameter), mm(diameter)),
-        ));
-    }
+    // The drill: the holes' size, or a smaller one to pre-drill them (a warning: the holes are
+    // not finished then); a larger one would cut them oversize and is refused.
+    let drill_d = match tool {
+        Some(t) if t > diameter + SIZE_TOL => {
+            return Err(refuse(
+                "tool_diameter",
+                format!(
+                    "tool T{} is a Ø{} drill, larger than the Ø{} holes: it would cut them oversize; pick a Ø{} drill, or a smaller one to pre-drill",
+                    input.tool_number,
+                    mm(t),
+                    mm(diameter),
+                    mm(diameter)
+                ),
+            ));
+        }
+        Some(t) => t,
+        None => diameter,
+    };
+    let predrill = drill_d < diameter - SIZE_TOL;
     let chosen: Vec<&Bore> = candidates.iter().filter(|b| (b.diameter - diameter).abs() <= SIZE_TOL).collect();
     if chosen.is_empty() {
         let list: Vec<String> = sizes(&candidates).iter().map(|(d, n)| format!("Ø{} ({n})", mm(*d))).collect();
@@ -605,7 +691,8 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
     // The drill's point: a through hole is drilled until its full diameter is `breakthrough`
     // below the wall's bottom, so the point goes one point length further. A blind hole keeps the
     // point depth the user asked for, and the reply's `bottom` is the point depth either way.
-    let point = Tool::new(input.tool_number, ToolKind::Drill, diameter, 1.0).point_length();
+    // The point of the drill that cuts, so a smaller pre-drill goes only as far as its own point.
+    let point = Tool::new(input.tool_number, ToolKind::Drill, drill_d, 1.0).point_length();
     let work_bottom = |b: &Bore| b.bottom - zero[2] - if b.through { input.breakthrough + point } else { 0.0 };
     let deepest = chosen.iter().map(|b| (b.top - zero[2]) - work_bottom(b)).fold(0.0, f64::max);
     let flute_length = input.flute_length.unwrap_or((deepest + 5.0).ceil());
@@ -620,7 +707,7 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
             ),
         ));
     }
-    let tool = Tool::new(input.tool_number, ToolKind::Drill, diameter, flute_length);
+    let tool = Tool::new(input.tool_number, ToolKind::Drill, drill_d, flute_length);
     let feed = input.feed.unwrap_or(150.0);
     let clearance = chosen.iter().map(|b| b.top).fold(part_top, f64::max) - zero[2] + CLEARANCE_GAP;
     let peck = input.peck.filter(|p| *p != 0.0);
@@ -643,11 +730,30 @@ pub(crate) fn holes_plan(host: &mut dyn Host, input: HolesInput) -> Result<Plann
         let path = drill(points, &tool, &cut, input.dwell)?;
         verify(&path, &heights)?;
         // G-code comments take neither `Ø` nor brackets.
-        let name = if groups.len() == 1 { format!("Holes D{}", mm(diameter)) } else { format!("Holes D{} from Z{}", mm(diameter), mm(*top)) };
+        let what = if predrill { format!("Predrill D{} for holes D{}", mm(drill_d), mm(diameter)) } else { format!("Holes D{}", mm(diameter)) };
+        let name = if groups.len() == 1 { what } else { format!("{what} from Z{}", mm(*top)) };
         operations.push(Operation { name, tool: tool.clone(), spindle_rpm: rpm, coolant: input.coolant, path });
     }
-    let program = Program { name: format!("{} holes D{}", input.body, mm(diameter)), operations, work_offset: None };
+    let name = if predrill {
+        format!("{} predrill D{} for holes D{}", input.body, mm(drill_d), mm(diameter))
+    } else {
+        format!("{} holes D{}", input.body, mm(diameter))
+    };
+    let program = Program { name, operations, work_offset: None, ..Default::default() };
     let mut extra = serde_json::Map::new();
+    if predrill {
+        extra.insert("predrill".into(), json!(true));
+        extra.insert(
+            "warnings".into(),
+            json!([format!(
+                "Vorbohren: T{} Ø{} ist kleiner als die Bohrungen Ø{}; sie sind danach nicht fertig, es braucht noch einen Ø{}-Bohrer oder eine Fräsbearbeitung",
+                input.tool_number,
+                mm(drill_d),
+                mm(diameter),
+                mm(diameter)
+            )]),
+        );
+    }
     extra.insert(
         "holes".into(),
         chosen
@@ -689,6 +795,23 @@ pub(crate) struct SketchInput {
     sketch: String,
     /// Which profiles, by index (`"0, 2"`); by default every one.
     profiles: Option<String>,
+    /// Which curves, by id (`"c1, c4"`), instead of profiles: chained end to end, each chain that
+    /// closes is a profile, one that does not an open contour (see [`curve_shape`]).
+    curves: Option<String>,
+    /// With `curves`: each chosen curve takes the curves that join it end to end, up to where
+    /// three meet or the chain ends, so one picked curve stands for its whole contour. By default yes.
+    complete: Option<bool>,
+    /// With `curves`: an open chain is closed by a line from its end back to its start, and so
+    /// can be cut as a closed contour or cleared as a pocket.
+    #[serde(default)]
+    close_open: bool,
+    /// The side of an open chain the tool runs on (see [`crate::open_start`]): seen from the
+    /// start point when one is given, else in the direction its first curve is drawn; by default,
+    /// and with `auto` (a sketch has no material to keep clear of), left.
+    open_side: Option<SideChoice>,
+    /// Where an open chain's cut begins (model mm; `start_at` picked on the model).
+    start_x: Option<f64>,
+    start_y: Option<f64>,
     stepdown: Option<f64>,
     /// The profiles as a contour or the area as a pocket; by default a contour.
     #[serde(default)]
@@ -716,6 +839,13 @@ pub(crate) struct SketchInput {
     /// The finishing pass (see [`crate::PocketInput`]).
     #[serde(default)]
     finish: bool,
+    /// Pocket only: inner circles that are bores of the model are cleared over, not left as
+    /// islands ([`crate::model::overmill_bores`]).
+    #[serde(default)]
+    overmill_bores: bool,
+    /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
+    #[serde(default)]
+    dogbone: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -951,17 +1081,185 @@ pub(crate) fn sketch_regions(host: &mut dyn Host, input: &SketchInput) -> Result
     Ok((regions, used, p.origin[2] - input.zero_z))
 }
 
-fn sketch_input(host: &mut dyn Host, input: &mut SketchInput) -> Result<(serde_json::Map<String, Value>, Vec<usize>), EntryError> {
-    let (regions, used, plane_z) = sketch_regions(host, input)?;
-    input.flat.resolve_bottom(plane_z, input.zero_z)?;
+/// What the `sketch` entry cuts: closed regions, or open chains of curves.
+pub(crate) enum Shape {
+    Closed(Vec<Region2>),
+    Open(Vec<OpenPath>),
+}
+
+/// Most curves one completed chain takes from a sketch.
+const MAX_CHAIN: usize = 1_000;
+
+/// The chosen curves or profiles of the sketch as the shape to cut, what was used (`profiles`
+/// or `curves`, for the reply), and the height of the sketch's plane.
+fn sketch_shape(host: &mut dyn Host, input: &SketchInput) -> Result<(Shape, (&'static str, Value), f64), EntryError> {
+    let list = input.curves.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let Some(list) = list else {
+        if input.close_open {
+            return Err(refuse("close_open", "„Offene Kontur schließen“ gilt nur für gewählte Skizzenkurven, nicht für ganze Profile"));
+        }
+        let (regions, used, plane_z) = sketch_regions(host, input)?;
+        return Ok((Shape::Closed(regions), ("profiles", json!(used)), plane_z));
+    };
+    if input.profiles.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+        return Err(refuse("curves", "Kurven und Profile gewählt; wähle nur Kurven oder nur Profile"));
+    }
+    let (reply, frame, plane_z) = crate::slot::inspect_sketch(host, &input.sketch, [input.zero_x, input.zero_y, input.zero_z])?;
+    let (shape, used) = curve_shape(&reply, &frame, input, list)?;
+    Ok((shape, ("curves", json!(used)), plane_z))
+}
+
+/// The curves `list` of a sketch, completed (see [`complete`]) and chained end to end. A chain
+/// that closes is the sketch's profile of the same curves, with its islands (a chosen chain that
+/// is an island of another chosen one stays an island), or else a profile of its own. A chain
+/// that stays open is closed by a line with `close_open`, else it is an open contour. Closed and
+/// open chains in one operation are refused: they are cut differently.
+pub(crate) fn curve_shape(reply: &SketchReply, frame: &Frame, input: &SketchInput, list: &str) -> Result<(Shape, Vec<String>), EntryError> {
+    let sketch = &input.sketch;
+    let by_id: BTreeMap<&str, &Value> = reply.curves.iter().filter_map(|c| Some((c.get("id")?.as_str()?, c))).collect();
+    let mut ids: Vec<String> = Vec::new();
+    for part in list.split([',', ' ', ';']).filter(|s| !s.is_empty()) {
+        if !by_id.contains_key(part) {
+            return Err(refuse("curves", format!("`{sketch}` hat keine Kurve `{part}`; neu auswählen")));
+        }
+        if !ids.iter().any(|id| id == part) {
+            ids.push(part.to_owned());
+        }
+    }
+    if ids.is_empty() {
+        return Err(refuse("curves", "keine Kurve gewählt"));
+    }
+    if input.complete.unwrap_or(true) {
+        ids = complete(reply, ids)?;
+    }
+    if ids.len() > MAX_CHAIN {
+        return Err(refuse("curves", format!("höchstens {MAX_CHAIN} Kurven, es sind {}", ids.len())));
+    }
+    let mut rest = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let curve = by_id.get(id.as_str()).ok_or_else(|| refuse("curves", format!("`{sketch}` hat keine Kurve `{id}`")))?;
+        rest.push((id.clone(), frame.seg(segment(curve, id)?)));
+    }
+    let (paths, used) = crate::slot::chain(rest)?;
+    let set = |v: &[String]| v.iter().cloned().collect::<BTreeSet<String>>();
+    let mut groups = Vec::with_capacity(paths.len());
+    let mut k = 0;
+    for path in &paths {
+        groups.push(used[k..k + path.segs.len()].to_vec());
+        k += path.segs.len();
+    }
+    let mut profiles: Vec<&Profile> = Vec::new();
+    let mut loose: Vec<(Vec<Seg2>, BTreeSet<String>)> = Vec::new();
+    let mut open: Vec<OpenPath> = Vec::new();
+    for (path, group) in paths.into_iter().zip(&groups) {
+        let (Some(first), Some(last)) = (path.segs.first(), path.segs.last()) else { continue };
+        let (start, end) = (ends(first).0, ends(last).1);
+        if near(start, end) {
+            match reply.profiles.iter().find(|p| set(&p.curves) == set(group)) {
+                Some(p) => profiles.push(p),
+                None => loose.push((path.segs, set(group))),
+            }
+        } else if input.close_open {
+            let mut segs = path.segs;
+            segs.push(Seg2::Line { a: end, b: start });
+            loose.push((segs, set(group)));
+        } else {
+            open.push(path);
+        }
+    }
+    // A chosen chain that is the island of another chosen profile is left standing as its island.
+    let islands: Vec<BTreeSet<String>> = profiles.iter().flat_map(|p| p.holes.iter().map(|h| set(h))).collect();
+    profiles.retain(|p| !islands.contains(&set(&p.curves)));
+    loose.retain(|(_, ids)| !islands.contains(ids));
+    let mut regions = Vec::new();
+    for p in profiles {
+        let outer = closed_loop(&p.curves, &by_id, frame, true)?;
+        let holes = p.holes.iter().map(|h| closed_loop(h, &by_id, frame, false)).collect::<Result<_, _>>()?;
+        regions.push(Region2 { outer, holes });
+    }
+    for (segs, _) in loose {
+        regions.push(Region2 { outer: oriented(segs, true), holes: Vec::new() });
+    }
+    match (regions.is_empty(), open.is_empty()) {
+        (false, false) => Err(refuse(
+            "curves",
+            "gewählt sind geschlossene und offene Konturen; lege sie als zwei Bearbeitungen an oder hake „Offene Kontur schließen“ an",
+        )),
+        (_, true) => Ok((Shape::Closed(regions), used)),
+        (true, false) => Ok((Shape::Open(open), used)),
+    }
+}
+
+/// `ids` and every line and arc of the sketch (not construction) that joins them end to end,
+/// where exactly two curves meet: from a chosen curve on to the next, until the chain closes,
+/// ends, or meets a point where three or more curves meet. The chosen curves come first, in
+/// their order, so the first one still sets the chain's direction.
+pub(crate) fn complete(reply: &SketchReply, mut ids: Vec<String>) -> Result<Vec<String>, EntryError> {
+    let mut free: Vec<(String, (Vec2, Vec2))> = Vec::new();
+    for c in &reply.curves {
+        let construction = c.get("construction").and_then(Value::as_bool).unwrap_or(false);
+        let kind = c.get("type").and_then(Value::as_str);
+        let Some(id) = c.get("id").and_then(Value::as_str) else { continue };
+        if construction || !matches!(kind, Some("line") | Some("arc")) {
+            continue;
+        }
+        free.push((id.to_owned(), ends(&segment(c, id)?)));
+    }
+    while ids.len() < MAX_CHAIN {
+        let mut next = None;
+        'find: for id in &ids {
+            let Some((_, (a, b))) = free.iter().find(|(f, _)| f == id) else { continue };
+            for p in [*a, *b] {
+                let touching: Vec<&String> = free.iter().filter(|(_, (x, y))| near(*x, p) || near(*y, p)).map(|(f, _)| f).collect();
+                if touching.len() != 2 {
+                    continue;
+                }
+                if let Some(other) = touching.into_iter().find(|f| *f != id)
+                    && !ids.contains(other)
+                {
+                    next = Some(other.clone());
+                    break 'find;
+                }
+            }
+        }
+        match next {
+            Some(id) => ids.push(id),
+            None => break,
+        }
+    }
+    Ok(ids)
+}
+
+/// A closed chain as a loop, counter-clockwise when `outer`, else clockwise.
+fn oriented(segs: Vec<Seg2>, outer: bool) -> Loop2 {
+    let area: f64 = segs.iter().map(area2).sum();
+    if (area > 0.0) == outer { Loop2 { segs } } else { Loop2 { segs: segs.into_iter().rev().map(reversed).collect() } }
+}
+
+/// The fields the flat `contour` and `pocket` plans take, for the chosen shape; the regions go in
+/// for a closed shape, an open one comes back on its own.
+fn sketch_input(
+    host: &mut dyn Host,
+    input: &mut SketchInput,
+) -> Result<(serde_json::Map<String, Value>, Option<Vec<OpenPath>>, (&'static str, Value)), EntryError> {
+    let (shape, used, plane_z) = sketch_shape(host, input)?;
     let part_top = highest_point(host)? - input.zero_z;
-    let mut map = input.flat.common_at(plane_z, 600.0, 12000.0)?;
-    let top = map.get("top").and_then(Value::as_f64).unwrap_or(plane_z);
+    // "Tiefe bis" on the sketch plane itself: the plane is the floor, cut from the part's top.
+    let default_top = input.flat.top_over(plane_z, part_top, input.zero_z)?;
+    input.flat.resolve_bottom(default_top, input.zero_z)?;
+    let mut map = input.flat.common_at(default_top, 600.0, 12000.0)?;
+    let top = map.get("top").and_then(Value::as_f64).unwrap_or(default_top);
     map.insert("clearance".into(), json!(part_top.max(top) + CLEARANCE_GAP));
-    map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("sketch", e.to_string()))?);
+    let open = match shape {
+        Shape::Closed(regions) => {
+            map.insert("regions".into(), serde_json::to_value(&regions).map_err(|e| refuse("sketch", e.to_string()))?);
+            None
+        }
+        Shape::Open(paths) => Some(paths),
+    };
     map.insert("stepdown".into(), json!(input.stepdown.unwrap_or(input.flat.depth)));
     crate::finishing(&mut map, input.finish, input.floor_stock);
-    Ok((map, used))
+    Ok((map, open, used))
 }
 
 /// `sketch`: a sketch's profiles cut as a contour or cleared as a pocket, by `kind` (by default a
@@ -984,7 +1282,10 @@ fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool)
     if strict && input.side.is_some() {
         return Err(refuse("side", "a pocket has no side; it is a contour's"));
     }
-    let (mut map, used) = sketch_input(host, &mut input)?;
+    let (mut map, open, used) = sketch_input(host, &mut input)?;
+    if open.is_some() {
+        return Err(refuse("close_open", "eine offene Kontur ist keine Tasche; „Offene Kontur schließen“ anhaken oder als Kontur fräsen"));
+    }
     if let Some(stepover) = input.stepover {
         map.insert("stepover".into(), json!(stepover));
     }
@@ -1003,10 +1304,15 @@ fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool)
         input.flat.tool_diameter,
     )?;
     opts.apply_common(&mut map);
+    map.insert("dogbone".into(), json!(input.dogbone));
     // `PocketInput` takes the ramp angle in degrees and converts it itself.
     map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+    let overmilled = if input.overmill_bores { Some(overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?) } else { None };
     let mut planned = pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?;
-    planned.extra.insert("profiles".into(), json!(used));
+    planned.extra.insert(used.0.into(), used.1);
+    if let Some((dropped, kept)) = overmilled {
+        planned.extra.insert("overmilled_bores".into(), json!({"cleared": dropped, "islands": kept}));
+    }
     Ok(planned)
 }
 
@@ -1014,9 +1320,16 @@ fn sketch_contour_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool
     if strict && input.stepover.is_some() {
         return Err(refuse("stepover", "a contour has no stepover; it is a pocket's"));
     }
-    let (mut map, used) = sketch_input(host, &mut input)?;
+    let (mut map, open, used) = sketch_input(host, &mut input)?;
+    if let Some(paths) = open {
+        return sketch_open_plan(map, &input, &paths, used);
+    }
     let side = input.side.unwrap_or(Side::Outside);
+    if input.dogbone && side == Side::On {
+        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Hundeknochen braucht „Außen“ oder „Innen“"));
+    }
     map.insert("side".into(), json!(side));
+    map.insert("dogbone".into(), json!(input.dogbone));
     map.insert("name".into(), json!(format!("{} contour", input.sketch)));
     let opts = MillingOptions::new(
         input.climb,
@@ -1040,7 +1353,55 @@ fn sketch_contour_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool
     } else {
         contour_plan(contour).map_err(|e| remap_fit(e, &opts))?
     };
-    planned.extra.insert("profiles".into(), json!(used));
+    planned.extra.insert(used.0.into(), used.1);
+    Ok(planned)
+}
+
+/// Open chains of a sketch cut as open contours, the tool on `open_side`. Tabs and a ramp are a
+/// closed contour's; a lead arc brings the tool on and off at the chain's ends.
+fn sketch_open_plan(
+    mut map: serde_json::Map<String, Value>,
+    input: &SketchInput,
+    paths: &[OpenPath],
+    used: (&'static str, Value),
+) -> Result<Planned, EntryError> {
+    if input.tabs.is_some_and(|t| t > 0) {
+        return Err(refuse("tabs", "Stege gehen nur an einer geschlossenen Kontur"));
+    }
+    if input.ramp_angle.is_some_and(|r| r > 0.0) {
+        return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
+    }
+    if input.dogbone {
+        return Err(refuse("dogbone", "ein Hundeknochen geht nur an einer geschlossenen Kontur oder Tasche"));
+    }
+    let opts = MillingOptions::new(
+        input.climb,
+        input.stock_to_leave,
+        input.ramp_angle,
+        input.lead_radius,
+        None,
+        None,
+        None,
+        Kind::Contour,
+        Side::Outside,
+        input.flat.depth,
+        input.flat.tool_diameter,
+    )?;
+    opts.apply_common(&mut map);
+    map.insert("name".into(), json!(format!("{} open contour", input.sketch)));
+    let contour: ContourInput = self::input(Value::Object(map))?;
+    let side = input.open_side.and_then(SideChoice::fixed).unwrap_or(OpenSide::Left);
+    // The sketch's chains are in work coordinates, so the start point is too.
+    let start = crate::open_start::start_point(input.start_x, input.start_y, [input.zero_x, input.zero_y])?;
+    let mut paths = paths.to_vec();
+    if let Some(at) = start {
+        for path in &mut paths {
+            crate::open_start::orient(path, at)?;
+        }
+    }
+    let mut planned = crate::contour_open_plan(contour, &paths, side, &opts.leads(), start.is_some()).map_err(|e| remap_fit(e, &opts))?;
+    planned.extra.insert(used.0.into(), used.1);
+    planned.extra.insert("open".into(), json!(paths.len()));
     Ok(planned)
 }
 

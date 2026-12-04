@@ -24,6 +24,10 @@ pub(crate) const PICKS: &str = "geometry";
 /// The second selection field of the entries that cut to a depth: the one face, edge or point
 /// whose height is the cut's bottom ([`depth_pick`]).
 pub(crate) const DEPTH_AT: &str = "depth_at";
+/// The selection field where the cut's top is picked on the model (the `sketch` entry).
+pub(crate) const TOP_AT: &str = "top_at";
+/// The selection field where an open contour's cut begins ([`start_pick`], [`crate::open_start`]).
+pub(crate) const START_AT: &str = "start_at";
 /// Most picks one operation takes.
 const MAX_PICKS: usize = 2_000;
 
@@ -315,22 +319,23 @@ pub(crate) fn edge_indices(items: &[Item]) -> Vec<u64> {
     found
 }
 
-/// The name of the one selected planar face, or `None` when no planar face is selected. Two
-/// planar faces, or one the app gives no name, are refused: pick its edges instead.
-pub(crate) fn plane_face(items: &[Item]) -> Result<Option<String>, EntryError> {
-    let faces: Vec<&Option<String>> = items
-        .iter()
-        .filter_map(|it| match it {
-            Item::Face { name, surface: Surface::Plane { .. }, .. } => Some(name),
-            _ => None,
-        })
-        .collect();
-    match faces.as_slice() {
-        [] => Ok(None),
-        [Some(name)] if !name.is_empty() => Ok(Some(name.clone())),
-        [_] => Err(refuse("face", "die ausgewählte Fläche hat keinen Namen; wähle ihre Kanten")),
-        _ => Err(refuse("face", format!("{} Flächen ausgewählt; wähle eine Fläche oder ihre Kanten", faces.len()))),
+/// The names of the selected planar faces, in pick order without repeats: each one is machined
+/// as its own outline (several pocket floors give several pockets). A face the app gives no name
+/// is refused: pick its edges instead.
+pub(crate) fn plane_faces(items: &[Item]) -> Result<Vec<String>, EntryError> {
+    let mut names: Vec<String> = Vec::new();
+    for it in items {
+        if let Item::Face { name, surface: Surface::Plane { .. }, .. } = it {
+            let name = name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| refuse("face", "eine ausgewählte Fläche hat keinen Namen; wähle ihre Kanten"))?;
+            if !names.iter().any(|n| n == name) {
+                names.push(name.to_owned());
+            }
+        }
     }
+    Ok(names)
 }
 
 /// The setup's work zero from its selection field ([`PICKS`]), axis by axis, as SolidCraftCAM
@@ -340,72 +345,173 @@ pub(crate) fn plane_face(items: &[Item]) -> Result<Option<String>, EntryError> {
 /// An axis given twice, a slanted face or edge, a curved edge and anything else are refused.
 pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<[Option<f64>; 3], EntryError> {
     let mut axes = [None; 3];
-    let Some(items) = given(host, ZERO_ENTRY, fields)? else { return Ok(axes) };
     let mut edges: Vec<(String, Vec<Value>)> = Vec::new();
-    for it in &items {
-        let found: Vec<(usize, f64)> = match it {
-            Item::SketchPoint { position: Some(p) } => p.iter().copied().enumerate().collect(),
-            Item::Face { surface: Surface::Plane { point, normal }, .. } => {
-                let a = axis_of(*normal)
-                    .ok_or_else(|| refuse(PICKS, "die gewählte Fläche steht schräg; für den Nullpunkt Flächen quer zu X, Y oder Z wählen"))?;
-                vec![(a, point.get(a).copied().unwrap_or_default())]
+    if let Some(items) = given(host, ZERO_ENTRY, fields)? {
+        for it in &items {
+            for (a, v) in coordinates(host, it, PICKS, &mut edges)? {
+                put(&mut axes, a, v, PICKS)?;
             }
-            Item::Edge { body, index: Some(index), .. } => {
-                if !edges.iter().any(|(b, _)| b == body) {
-                    let reply = host.run("model.edges", json!({"body": body}))?;
-                    let rows = reply
-                        .get("edges")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?;
-                    edges.push((body.clone(), rows));
-                }
-                let row = edges
-                    .iter()
-                    .find(|(b, _)| b == body)
-                    .and_then(|(_, rows)| rows.iter().find(|e| e.get("index").and_then(Value::as_u64) == Some(*index)))
-                    .ok_or_else(|| refuse(PICKS, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
-                let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
-                    return Err(refuse(PICKS, "die gewählte Kante ist nicht gerade; für den Nullpunkt gerade Kanten wählen"));
-                };
-                let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
-                let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
-                let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
-                if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
-                    return Err(refuse(PICKS, "die gewählte Kante ist nicht gerade; für den Nullpunkt gerade Kanten wählen"));
-                }
-                let a = axis_of(along)
-                    .ok_or_else(|| refuse(PICKS, "die gewählte Kante liegt schräg; für den Nullpunkt Kanten entlang X, Y oder Z wählen"))?;
-                start.iter().copied().enumerate().filter(|(i, _)| *i != a).collect()
-            }
-            _ => return Err(refuse(PICKS, "für den Nullpunkt ebene Flächen, gerade Kanten, Skizzenpunkte oder Kreise wählen")),
-        };
-        for (a, v) in found {
-            let slot = axes.get_mut(a).ok_or_else(|| refuse(PICKS, "unbekannte Achse"))?;
-            if slot.is_some() {
-                let name = ["X", "Y", "Z"].get(a).copied().unwrap_or("?");
-                return Err(refuse(PICKS, format!("{name} ist durch zwei Auswahlen festgelegt; für jede Achse nur eine wählen")));
-            }
-            *slot = Some(v);
         }
+    }
+    // One field per axis: whatever is picked there gives only that axis.
+    for (axis, key) in ZERO_AXIS_PICKS.into_iter().enumerate() {
+        let Some(items) = given_at(host, ZERO_ENTRY, fields, key)? else { continue };
+        let name = ["X", "Y", "Z"][axis];
+        let [it] = items.as_slice() else {
+            return Err(refuse(key, format!("für {name} genau eine Fläche, Kante, Bohrung oder einen Punkt wählen")));
+        };
+        let v = coordinates(host, it, key, &mut edges)?.into_iter().find(|(a, _)| *a == axis).map(|(_, v)| v).ok_or_else(|| {
+            refuse(
+                key,
+                format!(
+                    "die Auswahl gibt kein {name}: eine Fläche quer zu {name}, eine Kante quer zu {name}, einen Punkt, einen Kreis oder eine Bohrung wählen"
+                ),
+            )
+        })?;
+        put(&mut axes, axis, v, key)?;
     }
     Ok(axes)
 }
 
-/// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]): the model Z
-/// (in the setup's turned frame, as every reply) of the one picked horizontal planar face,
-/// straight horizontal model edge, vertex or sketch point. `None` when nothing is picked there.
-/// More than one pick, a slanted face or edge, a curved edge and anything else are refused.
+/// The selection fields of `setup` that each give one axis of the work zero (X, Y, Z).
+pub(crate) const ZERO_AXIS_PICKS: [&str; 3] = ["zero_pick_x", "zero_pick_y", "zero_pick_z"];
+
+/// Sets axis `a` of the zero to `v`. Two edges of one corner both give the coordinate they share:
+/// the same number twice is the corner, two different ones are a contradiction, refused on `key`.
+fn put(axes: &mut [Option<f64>; 3], a: usize, v: f64, key: &str) -> Result<(), EntryError> {
+    let slot = axes.get_mut(a).ok_or_else(|| refuse(key, "unbekannte Achse"))?;
+    if let Some(was) = *slot
+        && (was - v).abs() > SAME_COORDINATE
+    {
+        let name = ["X", "Y", "Z"].get(a).copied().unwrap_or("?");
+        return Err(refuse(
+            key,
+            format!("{name} ist durch zwei Auswahlen verschieden festgelegt ({was:.3} und {v:.3}); für jede Achse nur eine wählen"),
+        ));
+    }
+    *slot = Some(v);
+    Ok(())
+}
+
+/// The model coordinates (axis, value) one pick fixes for the work zero: a point or a circle all
+/// three, a straight edge the two across it, a bore or boss the two across its axis, a planar face
+/// the one along its normal. Refused on `key`.
+fn coordinates(host: &mut dyn Host, it: &Item, key: &str, edges: &mut Vec<(String, Vec<Value>)>) -> Result<Vec<(usize, f64)>, EntryError> {
+    Ok(match it {
+        Item::SketchPoint { position: Some(p) } => p.iter().copied().enumerate().collect(),
+        Item::Face { surface: Surface::Plane { point, normal }, .. } => {
+            let a = axis_of(*normal)
+                .ok_or_else(|| refuse(key, "die gewählte Fläche steht schräg; für den Nullpunkt Flächen quer zu X, Y oder Z wählen"))?;
+            vec![(a, point.get(a).copied().unwrap_or_default())]
+        }
+        // A bore or a boss: its axis gives the two coordinates across it.
+        Item::Face { surface: Surface::Cylinder { origin, axis, .. }, .. } => {
+            let a = axis_of(*axis).ok_or_else(|| {
+                refuse(key, "die gewählte Rundung steht schräg; für den Nullpunkt Bohrungen oder Zapfen entlang X, Y oder Z wählen")
+            })?;
+            origin.iter().copied().enumerate().filter(|(i, _)| *i != a).collect()
+        }
+        Item::Edge { body, index: Some(index), .. } => {
+            if !edges.iter().any(|(b, _)| b == body) {
+                let reply = host.run("model.edges", json!({"body": body}))?;
+                let rows = reply
+                    .get("edges")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?;
+                edges.push((body.clone(), rows));
+            }
+            let row = edges
+                .iter()
+                .find(|(b, _)| b == body)
+                .and_then(|(_, rows)| rows.iter().find(|e| e.get("index").and_then(Value::as_u64) == Some(*index)))
+                .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+            const NOT_STRAIGHT: &str =
+                "die gewählte Kante ist weder gerade noch ein ganzer Kreis; für den Nullpunkt gerade Kanten oder Kreiskanten wählen";
+            let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
+                return Err(refuse(key, NOT_STRAIGHT));
+            };
+            let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+            let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
+            let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
+            if chord <= 1e-6 {
+                // A closed edge: a whole circle has its middle point straight across from its
+                // start, so its centre is halfway between them.
+                let centre = point(row.get("mid")).and_then(|mid| circle_centre(start, mid, length)).ok_or_else(|| refuse(key, NOT_STRAIGHT))?;
+                centre.into_iter().enumerate().collect()
+            } else {
+                if !((length - chord).abs() <= 1e-6 * length.max(1.0)) {
+                    return Err(refuse(key, NOT_STRAIGHT));
+                }
+                let a = axis_of(along)
+                    .ok_or_else(|| refuse(key, "die gewählte Kante liegt schräg; für den Nullpunkt Kanten entlang X, Y oder Z wählen"))?;
+                start.iter().copied().enumerate().filter(|(i, _)| *i != a).collect()
+            }
+        }
+        _ => return Err(refuse(key, "für den Nullpunkt ebene Flächen, Kanten, Bohrungen, Skizzenpunkte oder Kreise wählen")),
+    })
+}
+
+/// Two picks give the same coordinate when they are this close (mm).
+const SAME_COORDINATE: f64 = 1e-6;
+
+/// The centre of a whole circle from its start and its middle point (half way round): halfway
+/// between them. `model.edges` gives a closed edge's length as its polyline (a Ø10 circle:
+/// 31.365 for π·10 = 31.416), so the length only has to fit the two points as a diameter within
+/// 1 %: a closed edge that is no circle is refused.
+fn circle_centre(start: [f64; 3], mid: [f64; 3], length: f64) -> Option<[f64; 3]> {
+    let across = ((mid[0] - start[0]).powi(2) + (mid[1] - start[1]).powi(2) + (mid[2] - start[2]).powi(2)).sqrt();
+    let round = std::f64::consts::PI * across;
+    (across > 1e-6 && length <= round * (1.0 + 1e-6) && length >= round * 0.99).then(|| std::array::from_fn(|i| (start[i] + mid[i]) / 2.0))
+}
+
+/// The selection field of `setup` that sets the orientation by a face.
+pub(crate) const ORIENTATION_FACE: &str = "orientation_face";
+
+/// The orientation the face picked in [`ORIENTATION_FACE`] gives: the tool comes from the side
+/// the face looks to (its outward normal), so that face is machined from above. `None` when
+/// nothing is picked there.
+pub(crate) fn orientation_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<crate::turn::Orientation>, EntryError> {
+    let Some(items) = given_at(host, ZERO_ENTRY, fields, ORIENTATION_FACE)? else { return Ok(None) };
+    let [Item::Face { surface, .. }] = items.as_slice() else {
+        return Err(refuse(ORIENTATION_FACE, "für die Lage genau eine ebene Fläche wählen"));
+    };
+    let Surface::Plane { normal, .. } = surface else {
+        return Err(refuse(ORIENTATION_FACE, "die gewählte Fläche ist nicht eben; für die Lage eine ebene Fläche wählen"));
+    };
+    crate::turn::Orientation::from_normal(*normal).map(Some).ok_or_else(|| {
+        refuse(
+            ORIENTATION_FACE,
+            "die gewählte Fläche steht schräg; die Maschine fräst nur Flächen quer zu X, Y oder Z des Modells (für schräge Flächen braucht es eine 4./5. Achse)",
+        )
+    })
+}
+
+/// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]); see
+/// [`height_pick`].
 pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
-    let Some(items) = given_at(host, entry, fields, DEPTH_AT)? else { return Ok(None) };
+    height_pick(host, entry, fields, DEPTH_AT, "die Tiefe")
+}
+
+/// The top of the cut, where it starts, from the selection field [`TOP_AT`]; see [`height_pick`].
+pub(crate) fn top_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
+    height_pick(host, entry, fields, TOP_AT, "die Oberkante")
+}
+
+/// A height picked in the selection field `key`: the model Z (in the setup's turned frame, as
+/// every reply) of the one picked horizontal planar face, straight horizontal model edge, vertex
+/// or sketch point. `None` when nothing is picked there. More than one pick, a slanted face or
+/// edge, a curved edge and anything else are refused on `key`; `what` names the height there.
+fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>, key: &str, what: &str) -> Result<Option<f64>, EntryError> {
+    let Some(items) = given_at(host, entry, fields, key)? else { return Ok(None) };
     let [it] = items.as_slice() else {
-        return Err(refuse(DEPTH_AT, "für die Tiefe genau eine Fläche, Kante oder einen Punkt wählen"));
+        return Err(refuse(key, format!("für {what} genau eine Fläche, Kante oder einen Punkt wählen")));
     };
     let z = match it {
         Item::SketchPoint { position: Some(p) } | Item::Vertex { point: Some(p), .. } => p[2],
         Item::Face { surface: Surface::Plane { point, normal }, .. } => {
             if axis_of(*normal) != Some(2) {
-                return Err(refuse(DEPTH_AT, "die gewählte Fläche steht nicht waagrecht; für die Tiefe eine Fläche quer zur Werkzeugachse wählen"));
+                return Err(refuse(key, format!("die gewählte Fläche steht nicht waagrecht; für {what} eine Fläche quer zur Werkzeugachse wählen")));
             }
             point[2]
         }
@@ -418,27 +524,53 @@ pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<Stri
                 .iter()
                 .find(|e| e.get("index").and_then(Value::as_u64) == Some(*index))
                 .cloned()
-                .ok_or_else(|| refuse(DEPTH_AT, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+                .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
             let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
             };
             let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
             let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
             let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
             if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante ist nicht gerade; für die Tiefe eine gerade Kante oder die Fläche wählen"));
+                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
             }
             if along[2].abs() > 1e-6 * chord.max(1.0) {
-                return Err(refuse(DEPTH_AT, "die gewählte Kante liegt nicht waagrecht; für die Tiefe eine waagrechte Kante wählen"));
+                return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
             }
             start[2]
         }
-        _ => return Err(refuse(DEPTH_AT, "für die Tiefe eine waagrechte Fläche, eine gerade Kante oder einen Punkt wählen")),
+        _ => return Err(refuse(key, format!("für {what} eine waagrechte Fläche, eine gerade Kante oder einen Punkt wählen"))),
     };
     if !z.is_finite() {
-        return Err(refuse(DEPTH_AT, "die gewählte Höhe ist keine Zahl"));
+        return Err(refuse(key, "die gewählte Höhe ist keine Zahl"));
     }
     Ok(Some(z))
+}
+
+/// Where an open contour's cut begins, from the selection field [`START_AT`]: the point an edge
+/// was clicked at (near the end meant), or a sketch point, as model X and Y (in the setup's turned
+/// frame, as every reply). `None` when nothing is picked there.
+pub(crate) fn start_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<[f64; 2]>, EntryError> {
+    // The click point of an edge is in the raw pick only.
+    let clicked = fields.get(START_AT).and_then(Value::as_array).and_then(|a| a.first()).and_then(|r| point(r.get("point")));
+    let Some(items) = given_at(host, entry, fields, START_AT)? else { return Ok(None) };
+    let [it] = items.as_slice() else {
+        return Err(refuse(START_AT, "für den Start genau eine Kante oder einen Skizzenpunkt wählen"));
+    };
+    let p = match it {
+        Item::SketchPoint { position: Some(p) } | Item::Vertex { point: Some(p), .. } => *p,
+        Item::Edge { .. } => clicked.ok_or_else(|| refuse(START_AT, "die gewählte Kante nennt keinen Punkt; neu auswählen"))?,
+        _ => {
+            return Err(refuse(
+                START_AT,
+                "für den Start eine Kante nahe dem Ende anklicken, an dem der Fräser beginnt, oder einen Skizzenpunkt wählen",
+            ));
+        }
+    };
+    if !(p[0].is_finite() && p[1].is_finite()) {
+        return Err(refuse(START_AT, "der gewählte Startpunkt ist keine Zahl"));
+    }
+    Ok(Some([p[0], p[1]]))
 }
 
 /// The entry whose selection field is its work zero.
@@ -523,7 +655,7 @@ fn empty(fields: &Map<String, Value>, key: &str) -> bool {
 /// The entries that read a body, and those that read a sketch (and which take curve ids).
 const BODY_ENTRIES: &[&str] = &["model-holes", "model-bore", "model-face"];
 const SKETCH_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
-const CURVE_ENTRIES: &[&str] = &["sketch-slot", "sketch-edge"];
+const CURVE_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 const PROFILE_ENTRIES: &[&str] = &["sketch", "sketch-edge"];
 /// The sketch entries that also machine model edges or a model face (`edges`, `face`) when no
 /// sketch is given.
@@ -569,6 +701,13 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         let name = body(&items)?
             .ok_or_else(|| refuse("body", "den Körper, eine Fläche oder eine Kante im Modell auswählen (in Skripten: `body`, z. B. Body1)"))?;
         fields.insert("body".into(), Value::String(name));
+        // Facing: picked planar faces are faced alone, a picked body over its whole top.
+        if entry == "model-face" && empty(fields, "faces") {
+            let faces = plane_faces(&items)?;
+            if !faces.is_empty() {
+                fields.insert("faces".into(), json!(faces));
+            }
+        }
     }
     if wants_at && let Some(at) = positions(&items)? {
         fields.insert("at".into(), Value::String(at));
@@ -577,8 +716,8 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         return fill_model_edges(host, &items, fields);
     }
     if wants_sketch {
-        let name =
-            sketch(&items)?.ok_or_else(|| refuse("sketch", "Skizze eintragen oder vorher Kurven oder ein Profil der Skizze im Modell auswählen"))?;
+        let name = sketch(&items)?
+            .ok_or_else(|| refuse("sketch", "eine Skizze eintragen oder vorher Kurven oder ein Profil der Skizze im Modell auswählen"))?;
         fields.insert("sketch".into(), Value::String(name));
         let ids = curves(&items);
         if CURVE_ENTRIES.contains(&entry) && empty(fields, "curves") && !ids.is_empty() {
@@ -599,17 +738,22 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
 /// face fills `body` and `face` (a face is kept by its name).
 fn fill_model_edges(host: &mut dyn Host, items: &[Item], fields: &mut Map<String, Value>) -> Result<(), EntryError> {
     let edges = edge_indices(items);
-    let face = plane_face(items)?;
-    let Some(body) = body(items)?.filter(|_| !edges.is_empty() || face.is_some()) else {
-        return Err(refuse("sketch", "Skizze eintragen oder vorher Skizzenkurven, Modellkanten oder eine ebene Fläche auswählen"));
+    let faces = plane_faces(items)?;
+    let Some(body) = body(items)?.filter(|_| !edges.is_empty() || !faces.is_empty()) else {
+        return Err(refuse(
+            "sketch",
+            "eine Skizze eintragen oder unter „Kontur anklicken“ Skizzenkurven, ein Profil, Modellkanten oder ebene Flächen auswählen",
+        ));
     };
-    if !edges.is_empty() && face.is_some() {
-        return Err(refuse("edges", "Kanten und eine Fläche ausgewählt; wähle nur die Kanten oder nur die Fläche"));
+    if !edges.is_empty() && !faces.is_empty() {
+        return Err(refuse("edges", "Kanten und Flächen ausgewählt; wähle nur die Kanten oder nur die Flächen"));
     }
     fields.insert("body".into(), Value::String(body.clone()));
-    match face {
-        Some(face) => fields.insert("face".into(), Value::String(face)),
-        None => {
+    match faces.as_slice() {
+        // One face stays a text, as FCam up to 0.36.2 recorded it; several are a list.
+        [face] => fields.insert("face".into(), Value::String(face.clone())),
+        [_, ..] => fields.insert("face".into(), json!(faces)),
+        [] => {
             if let Some(names) = edge_names(host, &body, &edges)? {
                 fields.insert("edge_names".into(), json!(names));
             }

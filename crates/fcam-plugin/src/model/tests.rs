@@ -437,14 +437,34 @@ fn the_sketch_plan_posts_to_the_same_result_as_the_entry() {
 }
 
 #[test]
-fn a_jobs_drill_picks_the_hole_size_and_must_match_it() {
+fn a_jobs_drill_picks_the_hole_size_may_predrill_smaller_but_never_larger() {
     // The job's tool comes in as `tool_diameter` (it used to be refused as an unknown field).
     let out = run(&mut plate(), "model-holes", json!({"body": "Body1", "tool_diameter": 6})).unwrap();
-    assert!(gcode(&out).contains("T1 D6 drill"), "{}", gcode(&out));
-    let field = |p: Value| run(&mut plate(), "model-holes", p).unwrap_err().field;
-    assert_eq!(field(json!({"body": "Body1", "diameter": 6, "tool_diameter": 5})), "tool_diameter");
-    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 7.5})), "tool_diameter");
-    assert_eq!(field(json!({"body": "Body1", "tool_diameter": 0})), "tool_diameter");
+    let full = gcode(&out);
+    assert!(full.contains("T1 D6 drill") && out.get("warnings").is_none() && out.get("predrill").is_none(), "{full}");
+    // The Ø6 through holes end 1 mm below the wall plus the Ø6 point (118°: 3 / tan 59° = 1.8025).
+    assert!(full.contains("G1 Z-2.8026"), "{full}");
+    // A Ø5 drill pre-drills the Ø6 holes: allowed, with a warning, named so in the program, and
+    // only as deep as its own, shorter point needs (2.5 / tan 59° = 1.5021): Z −2.5022, not −2.8026.
+    let pre = run(&mut plate(), "model-holes", json!({"body": "Body1", "diameter": 6, "tool_diameter": 5})).unwrap();
+    let g = gcode(&pre);
+    assert_eq!(pre["predrill"], true);
+    assert!(pre["warnings"][0].as_str().unwrap().starts_with("Vorbohren: T1 Ø5 ist kleiner als die Bohrungen Ø6"), "{pre}");
+    assert!(g.contains("(Body1 predrill D5 for holes D6)") && g.contains("T1 D5 drill"), "{g}");
+    assert!(g.contains("G1 Z-2.5022") && !g.contains("Z-2.8026"), "{g}");
+    assert_eq!(feed_xy(&g), feed_xy(&full), "the same holes");
+    // A larger drill would cut them oversize: refused, as are a size no hole has and no size.
+    let refused = |p: Value| run(&mut plate(), "model-holes", p).unwrap_err();
+    let e = refused(json!({"body": "Body1", "diameter": 6, "tool_diameter": 6.5}));
+    assert_eq!(e.field, "tool_diameter");
+    assert!(e.reason.contains("larger than the Ø6 holes"), "{}", e.reason);
+    assert_eq!(refused(json!({"body": "Body1", "tool_diameter": 7.5})).field, "tool_diameter");
+    assert_eq!(refused(json!({"body": "Body1", "tool_diameter": 0})).field, "tool_diameter");
+}
+
+/// The X and Y words of a program's lines, in order.
+fn feed_xy(g: &str) -> Vec<String> {
+    g.lines().flat_map(|l| l.split_whitespace().filter(|w| w.starts_with('X') || w.starts_with('Y')).map(str::to_owned).collect::<Vec<_>>()).collect()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,8 +732,251 @@ fn a_bottom_picked_on_the_model_sets_the_depth_below_the_sketch_plane() {
     assert_eq!(gcode(&both), typed);
     // A job keeps the bottom as `bottom_z` and plans it again without the pick.
     assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"bottom_z": 4}))).unwrap()), typed);
-    // A bottom at or above the top is refused on the field it was picked in; no depth at all on `depth`.
-    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 12}))).unwrap_err().field, "depth_at");
-    assert_eq!(run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap_err().field, "depth_at");
+    // A bottom on the sketch plane itself, the top left empty: the plane is the floor (the base
+    // of a boss), cut from the design's highest point, Z 25, down to it: the program of top 25,
+    // depth 15. Up to 0.43.1 this was refused, so every new operation needed "Oberkante bei".
+    let floor = gcode(&run(&mut absatz(), "sketch", with(json!({"bottom_z": 10}))).unwrap());
+    assert_eq!(floor, gcode(&run(&mut absatz(), "sketch", with(json!({"top": 25, "depth": 15}))).unwrap()));
+    assert!(floor.contains("Z10") && !floor.contains("Z9."), "down to the plane, no deeper: {floor}");
+    // A bottom above the top is refused on the field it was picked in; no depth at all on `depth`.
+    let e = run(&mut absatz(), "sketch", with(json!({"bottom_z": 12}))).unwrap_err();
+    assert_eq!(e.field, "depth_at");
+    // It names both heights, and that the top was left empty (the sketch plane's Z 10 holds).
+    assert!(e.reason.contains("Tiefe Z 12 liegt nicht unter der vorgegebenen Oberkante Z 10 („Oberkante bei“ ist leer)"), "{}", e.reason);
+    // A typed top on the plane still refuses a bottom there: the top was given.
+    let e = run(&mut absatz(), "sketch", with(json!({"bottom_z": 10, "top": 10}))).unwrap_err();
+    assert!(e.reason.contains("Tiefe Z 10 liegt nicht unter der Oberkante Z 10;"), "{}", e.reason);
     assert_eq!(run(&mut absatz(), "sketch", profile.clone()).unwrap_err().field, "depth");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chosen curves: completed, open and closed (FCam 0.38)
+
+fn curves(extra: Value) -> Value {
+    let mut params = json!({"sketch": "CAM_Absatz", "depth": 3, "tool_diameter": 6});
+    for (k, v) in extra.as_object().unwrap() {
+        params[k] = v.clone();
+    }
+    params
+}
+
+#[test]
+fn one_picked_curve_stands_for_its_whole_closed_contour() {
+    let picked = run(&mut absatz(), "sketch", curves(json!({"curves": "l2"}))).unwrap();
+    let profile = run(&mut absatz(), "sketch", curves(json!({"profiles": "0"}))).unwrap();
+    assert_eq!(gcode(&picked), gcode(&profile), "the rectangle's four sides are its profile 0, island and all");
+    let mut used: Vec<&str> = picked["curves"].as_array().unwrap().iter().map(|c| c.as_str().unwrap()).collect();
+    used.sort_unstable();
+    assert_eq!(used, ["l1", "l2", "l3", "l4"]);
+}
+
+#[test]
+fn an_open_chain_is_cut_on_the_side_it_names() {
+    // l1 runs east along y −47, then l2 north up x 67: left of that way is inside the rectangle.
+    let left = feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false}))).unwrap()));
+    assert!(left.iter().any(|(_, y)| (y + 44.0).abs() < 1e-6), "the Ø6 tool 3 mm inside, at y −44: {left:?}");
+    assert!(!left.iter().any(|(_, y)| (y + 50.0).abs() < 1e-6), "{left:?}");
+    let right = run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false, "open_side": "right"}))).unwrap();
+    assert_eq!(right["open"], 1);
+    let right = feed_ends(&gcode(&right));
+    assert!(right.iter().any(|(_, y)| (y + 50.0).abs() < 1e-6), "3 mm outside, at y −50: {right:?}");
+    // Without climb the left side is cut the other way round, on the same side.
+    let conventional =
+        feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, l2", "complete": false, "climb": false}))).unwrap()));
+    assert!(conventional.iter().any(|(_, y)| (y + 44.0).abs() < 1e-6), "{conventional:?}");
+}
+
+#[test]
+fn an_open_chain_of_a_sketch_starts_where_picked() {
+    // l1 runs east along y −47, l2 is drawn down x 67 from y 47: joined, the chain runs from
+    // (−67, −47) to (67, 47). Started near (67, 47), the cut runs back: down x 67, then west.
+    let from_top = |extra: Value| {
+        let mut params = curves(json!({"curves": "l1, l2", "complete": false, "start_x": 67.0, "start_y": 46.0}));
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        run(&mut absatz(), "sketch", params).unwrap()
+    };
+    // Right of that way is inside the rectangle: x 64, then y −44; conventional, whatever "Gleichlauf".
+    for climb in [true, false] {
+        let right = from_top(json!({"open_side": "right", "climb": climb}));
+        assert_eq!((right["open_side"].as_str(), right["climb"].as_bool()), (Some("right"), Some(false)));
+        let ends = feed_ends(&gcode(&right));
+        assert_eq!(ends.first().copied(), Some((64.0, -44.0)), "{ends:?}");
+        assert!(ends.iter().all(|(x, y)| *x <= 64.0 + 1e-6 && *y >= -44.0 - 1e-6), "{ends:?}");
+    }
+    // `auto` on a sketch is left (no material to go by): outside, x 70, climb.
+    let auto = from_top(json!({"open_side": "auto"}));
+    assert_eq!((auto["open_side"].as_str(), auto["climb"].as_bool()), (Some("left"), Some(true)));
+    assert_eq!(feed_ends(&gcode(&auto)).first().copied(), Some((70.0, -47.0)));
+}
+
+#[test]
+fn an_open_chain_is_no_pocket_unless_it_is_closed_by_a_line() {
+    let open = curves(json!({"curves": "l1, l2", "complete": false, "kind": "pocket"}));
+    assert_eq!(run(&mut absatz(), "sketch", open.clone()).unwrap_err().field, "close_open");
+    let mut closed = open;
+    closed["close_open"] = json!(true);
+    let ends = feed_ends(&gcode(&run(&mut absatz(), "sketch", closed).unwrap()));
+    // The triangle under the diagonal from (−67, −47) to (67, 47): every cut stays below it.
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|(x, y)| *y <= 47.0 / 67.0 * x + 1e-6), "{ends:?}");
+    // On whole profiles there is nothing to close.
+    assert_eq!(run(&mut absatz(), "sketch", curves(json!({"profiles": "0", "close_open": true}))).unwrap_err().field, "close_open");
+}
+
+#[test]
+fn open_and_closed_chains_are_two_operations_and_an_island_stays_an_island() {
+    let e = run(&mut absatz(), "sketch", curves(json!({"curves": "l1, c1", "complete": false}))).unwrap_err();
+    assert_eq!(e.field, "curves");
+    assert!(e.reason.contains("geschlossene und offene"), "{}", e.reason);
+    // The rectangle and its circle picked together: the rectangle's pocket round the circle.
+    let ends = feed_ends(&gcode(&run(&mut absatz(), "sketch", curves(json!({"curves": "l1, c1", "kind": "pocket"}))).unwrap()));
+    assert!(!ends.is_empty());
+    assert!(ends.iter().all(|(x, y)| (x * x + y * y).sqrt() >= 18.0 - 1e-6), "the Ø6 tool keeps 3 mm off the Ø30 island: {ends:?}");
+    assert_eq!(run(&mut absatz(), "sketch", curves(json!({"curves": "x9"}))).unwrap_err().field, "curves");
+}
+
+/// "Bohrungen überfräsen" drops only the inner circles that are bores of the model reaching from
+/// at most the pocket's bottom up: a boss, a circle with no bore, a square, a blind hole ending
+/// above the pocket's floor and a hole opening below it stay islands.
+#[test]
+fn only_inner_circles_over_a_bore_down_to_the_pocket_floor_are_cleared() {
+    use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+    let circle =
+        |x: f64, y: f64, r: f64| Loop2 { segs: vec![Seg2::Arc { center: Vec2::new(x, y), radius: r, start: 0.0, sweep: -std::f64::consts::TAU }] };
+    let square = |x: f64, y: f64, h: f64| Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(x - h, y - h), b: Vec2::new(x - h, y + h) },
+            Seg2::Line { a: Vec2::new(x - h, y + h), b: Vec2::new(x + h, y + h) },
+            Seg2::Line { a: Vec2::new(x + h, y + h), b: Vec2::new(x + h, y - h) },
+            Seg2::Line { a: Vec2::new(x + h, y - h), b: Vec2::new(x - h, y - h) },
+        ],
+    };
+    let outer = Loop2 {
+        segs: square(0.0, 0.0, 58.0)
+            .segs
+            .iter()
+            .rev()
+            .map(|s| match *s {
+                Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+                s => s,
+            })
+            .collect(),
+    };
+    let holes = vec![
+        circle(-50.0, 30.0, 3.0),  // the Ø6 through hole: cleared
+        circle(0.0, 0.0, 15.0),    // the Ø30 boss: no bore, an island
+        circle(20.0, 20.0, 2.5),   // the blind Ø5 hole, floor at Z 4
+        circle(35.0, -10.0, 3.0),  // a circle with no bore under it
+        square(-20.0, -20.0, 3.0), // not round
+        circle(-35.0, 0.0, 6.0),   // the Ø12 through hole, opening at Z 10
+    ];
+    let plan = |bottom: f64, zero: [f64; 3]| {
+        let mut map = serde_json::Map::new();
+        map.insert("regions".into(), serde_json::to_value(vec![Region2 { outer: outer.clone(), holes: holes.clone() }]).unwrap());
+        map.insert("bottom".into(), json!(bottom));
+        let counts = super::overmill_bores(&mut plate(), &mut map, zero).unwrap();
+        let regions: Vec<Region2> = serde_json::from_value(map["regions"].clone()).unwrap();
+        let centres: Vec<(f64, f64)> = regions[0]
+            .holes
+            .iter()
+            .map(|h| match h.segs[0] {
+                Seg2::Arc { center, .. } => (center.x, center.y),
+                Seg2::Line { a, .. } => (a.x + 3.0, a.y + 3.0),
+                _ => unreachable!(),
+            })
+            .collect();
+        (counts, centres)
+    };
+    // Floor at Z 5: the through holes and the blind hole (down to Z 4) are cleared.
+    let ((dropped, kept), left) = plan(5.0, [0.0; 3]);
+    assert_eq!((dropped, kept), (3, 3), "{left:?}");
+    assert_eq!(left, vec![(0.0, 0.0), (35.0, -10.0), (-20.0, -20.0)]);
+    // Floor at Z 3: the blind hole ends above it and stays.
+    let ((dropped, _), left) = plan(3.0, [0.0; 3]);
+    assert_eq!(dropped, 2);
+    assert!(left.contains(&(20.0, 20.0)), "{left:?}");
+    // Floor at Z 12, above where the holes open at Z 10: every one stays.
+    assert_eq!(plan(12.0, [0.0; 3]).0, (0, 6));
+    // The work zero moves the model's bores into work XY: shifted by 1 mm, nothing matches.
+    assert_eq!(plan(5.0, [1.0, 0.0, 0.0]).0, (0, 6));
+    // In work coordinates the bottom is work Z: zero at Z 10 makes the floor Z 5 into -5.
+    assert_eq!(plan(-5.0, [0.0, 0.0, 10.0]).0.0, 3);
+}
+
+/// The `sketch` pocket with "Bohrungen überfräsen": over the plate, the Ø6 circle drawn over the
+/// Ø6 through hole is cleared, the Ø30 circle round the boss stays an island.
+#[test]
+fn a_sketch_pocket_clears_over_the_bores_and_keeps_the_boss() {
+    let host = || {
+        let mut h = absatz();
+        let mut model = plate_replies();
+        h.replies.insert("model.faces".into(), model.remove("model.faces").unwrap());
+        h.replies.insert("model.edges".into(), model.remove("model.edges").unwrap());
+        let reply = h.replies.get_mut("sketch.inspect").unwrap();
+        reply["curves"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": "c2", "type": "circle", "construction": false, "center": "d", "center_at": [-50, 30], "radius": 3.0}));
+        reply["profiles"][0]["holes"].as_array_mut().unwrap().push(json!(["c2"]));
+        h
+    };
+    let params = |overmill: bool| json!({"sketch": "CAM_Absatz", "profiles": "0", "kind": "pocket", "depth": 2, "tool_diameter": 6, "overmill_bores": overmill});
+    let near = |g: &str, x: f64, y: f64, r: f64| feed_ends(g).iter().any(|e| (e.0 - x).hypot(e.1 - y) < r);
+    let off = run(&mut host(), "sketch", params(false)).unwrap();
+    assert!(off.get("overmilled_bores").is_none());
+    assert!(!near(&gcode(&off), -50.0, 30.0, 3.0 + 3.0 - 1e-6), "without the switch the Ø6 circle is an island");
+    let on = run(&mut host(), "sketch", params(true)).unwrap();
+    assert_eq!(on["overmilled_bores"], json!({"cleared": 1, "islands": 1}));
+    let g = gcode(&on);
+    assert!(near(&g, -50.0, 30.0, 3.0), "the pocket now runs over the hole:\n{g}");
+    // The boss stays: no feed end comes within the tool's radius of its Ø30 wall's inside.
+    assert!(feed_ends(&g).iter().all(|e| e.0.hypot(e.1) >= 15.0 + 3.0 - 1e-6), "the Ø30 boss is kept");
+}
+
+/// "Oberkante bei": the cut's top picked on the model, as "Tiefe bis" picks its bottom. The
+/// sketch lies at Z 10; a face picked at Z 8 starts the cut there.
+#[test]
+fn a_top_picked_on_the_model_starts_the_cut_there() {
+    let profile = json!({"sketch": "CAM_Absatz", "profiles": "0", "tool_diameter": 6, "stepdown": 1});
+    let with = |extra: Value| {
+        let mut p = profile.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            p[k.as_str()] = v.clone();
+        }
+        p
+    };
+    let faces = json!({"faces": [
+        {"index": 3, "name": "Pocket1.floor", "plane_normal": [0, 0, 1], "point": [0, 0, 4]},
+        {"index": 5, "name": "Step.top", "plane_normal": [0, 0, 1], "point": [0, 0, 8]},
+        {"index": 6, "name": "Wall", "plane_normal": [1, 0, 0], "point": [0, 0, 8]},
+    ]});
+    let host = || {
+        let mut h = absatz();
+        h.replies.insert("model.faces".into(), faces.clone());
+        h
+    };
+    let pick = |index: u64| json!([{"type": "face", "body": "Body1", "index": index}]);
+    // Top picked at Z 8, typed depth 2: as typing the top 8.
+    let typed = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 8, "depth": 2}))).unwrap());
+    assert!(typed.contains("Z6") && !typed.contains("Z9"), "{typed}");
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top_at": pick(5), "depth": 2}))).unwrap()), typed);
+    // The pick wins over a typed top.
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top": 3, "top_at": pick(5), "depth": 2}))).unwrap()), typed);
+    // Both picked: from Z 8 down to Z 4.
+    let both = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 8, "depth": 4}))).unwrap());
+    assert_eq!(gcode(&run(&mut host(), "sketch", with(json!({"top_at": pick(5), "depth_at": pick(3)}))).unwrap()), both);
+    // A job keeps the top as `top_z` and plans it again without the pick.
+    assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 4}))).unwrap()), both);
+    // The work zero turns the picked model Z into work Z.
+    let shifted = gcode(&run(&mut absatz(), "sketch", with(json!({"top": 6, "depth": 4, "zero_z": 2}))).unwrap());
+    assert_eq!(gcode(&run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 4, "zero_z": 2}))).unwrap()), shifted);
+    // A bottom not below the picked top is refused on "Tiefe bis"; a slanted face on "Oberkante bei".
+    let e = run(&mut absatz(), "sketch", with(json!({"top_z": 8, "bottom_z": 9}))).unwrap_err();
+    assert_eq!(e.field, "depth_at");
+    assert!(e.reason.contains("Tiefe Z 9 liegt nicht unter der Oberkante Z 8;"), "{}", e.reason);
+    let e = run(&mut host(), "sketch", with(json!({"top_at": pick(6), "depth": 2}))).unwrap_err();
+    assert_eq!(e.field, "top_at");
+    assert!(e.reason.contains("für die Oberkante"), "{e:?}");
 }

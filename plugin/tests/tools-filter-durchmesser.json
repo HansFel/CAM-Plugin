@@ -1,0 +1,7 @@
+{
+  "entry": "tools-filter",
+  "description": "Ein Ø im Filter des Panels „FCam Werkzeuge“, getippt als Text und so geschickt, wie SolidCraft es tut ({\"text\": \"6,5\"}); bis 0.50.2 wurde das als „keine Länge“ abgelehnt.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "change", "path": "/filter/d_min", "value": {"text": "6,5"}},
+  "expect": {"reply": {"result": {"empty": false, "filter": {"d_min": 6.5}, "of": 0}}}
+}

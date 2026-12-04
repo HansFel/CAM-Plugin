@@ -51,16 +51,17 @@ pub(crate) fn tool_for(
         Some(v) => {
             // A number that is not a number is refused by `job::fill`, which names the field.
             let Some(number) = v.as_u64().and_then(|n| u32::try_from(n).ok()) else { return Ok(None) };
-            take_named(host, job, number)
+            take_named(host, job, s, number)
         }
         None if CHOOSES.contains(&entry) => choose(host, job, s, zero, entry, recorded).map(Some),
-        None => take_named(host, job, 1),
+        None => take_named(host, job, s, 1),
     }
 }
 
-/// Tool `number` from the library into `job`, when the job lacks it and the library has it.
-fn take_named(host: &mut dyn Host, job: &mut JobFile, number: u32) -> Result<Option<Value>, EntryError> {
-    if job.tools.iter().any(|t| t.number == number) {
+/// Tool `number` from the library into `job`, when neither the job nor the machine setup `s` runs
+/// on has it and the library has it.
+fn take_named(host: &mut dyn Host, job: &mut JobFile, s: usize, number: u32) -> Result<Option<Value>, EntryError> {
+    if job.setups.get(s).is_some_and(|setup| job.tool_in(setup, number).is_some()) {
         return Ok(None);
     }
     let lib = library_for_job(host)?;
@@ -89,10 +90,12 @@ fn choose(
     let kinds = job::tool_kinds(entry, recorded);
     let lib = library_for_job(host)?;
     let mut candidates: Vec<(Tool, bool)> = Vec::new();
-    let mut own: Vec<&Tool> = job.tools.iter().filter(|t| kinds.contains(&t.kind)).collect();
-    // A library tool whose number the job already uses for another tool is left out: taking it
-    // would replace the job's tool under the other operations.
-    let mut theirs: Vec<&Tool> = lib.tools.iter().filter(|t| kinds.contains(&t.kind) && !job.tools.iter().any(|j| j.number == t.number)).collect();
+    // The setup's tools: its machine's tool set and the job's own.
+    let have: Vec<Tool> = job.setups.get(s).map(|setup| job.tools_of(setup).into_iter().cloned().collect()).unwrap_or_default();
+    let mut own: Vec<&Tool> = have.iter().filter(|t| kinds.contains(&t.kind)).collect();
+    // A library tool whose number the setup already uses for another tool is left out: taking it
+    // would replace that tool under the other operations.
+    let mut theirs: Vec<&Tool> = lib.tools.iter().filter(|t| kinds.contains(&t.kind) && !have.iter().any(|j| j.number == t.number)).collect();
     if entry == "model-bore" {
         own.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
         theirs.sort_by(|a, b| b.diameter.total_cmp(&a.diameter));
@@ -118,7 +121,16 @@ fn choose(
         }
         let mut fields = recorded.clone();
         fields.insert("tool_number".into(), json!(tool.number));
-        match plans(host, &trial, s, zero, entry, &fields) {
+        // A smaller drill plans the holes as a pre-drill only: chosen by the user, never here,
+        // where the holes are to be drilled to size.
+        let outcome = planned(host, &trial, s, zero, entry, &fields).and_then(|p| {
+            if p.extra.get("predrill") == Some(&json!(true)) {
+                Err(refuse("tool_number", format!("T{} Ø{} würde nur vorbohren", tool.number, crate::job::mm(tool.diameter))))
+            } else {
+                Ok(())
+            }
+        });
+        match outcome {
             Ok(()) => {
                 recorded.insert("tool_number".into(), json!(tool.number));
                 *job = trial;
@@ -133,11 +145,30 @@ fn choose(
 }
 
 /// Whether operation `entry` with `fields` plans in setup `s` of `job` with the job's tools.
-fn plans(host: &mut dyn Host, job: &JobFile, s: usize, zero: [f64; 3], entry: &str, fields: &Map<String, Value>) -> Result<(), EntryError> {
+pub(crate) fn plans(
+    host: &mut dyn Host,
+    job: &JobFile,
+    s: usize,
+    zero: [f64; 3],
+    entry: &str,
+    fields: &Map<String, Value>,
+) -> Result<(), EntryError> {
+    planned(host, job, s, zero, entry, fields).map(|_| ())
+}
+
+/// [`plans`] with the plan.
+pub(crate) fn planned(
+    host: &mut dyn Host,
+    job: &JobFile,
+    s: usize,
+    zero: [f64; 3],
+    entry: &str,
+    fields: &Map<String, Value>,
+) -> Result<crate::Planned, EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut filled = fields.clone();
     job::fill(host, job, setup, zero, entry, &entry_keys(entry), &mut filled)?;
-    plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled).map(|_| ())
+    plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled)
 }
 
 /// One library tool and what it suits.

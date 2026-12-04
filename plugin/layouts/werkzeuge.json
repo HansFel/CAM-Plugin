@@ -1,0 +1,125 @@
+{
+  "root": 0,
+  "nodes": [
+    {
+      "widget": {
+        "group": [
+          1,
+          2,
+          3
+        ]
+      }
+    },
+    {
+      "widget": {
+        "toolbar": [
+          {
+            "label": "Aktualisieren",
+            "icon": null,
+            "entry": "panel"
+          },
+          {
+            "label": "Neues Werkzeug",
+            "icon": null,
+            "entry": "panel-new"
+          },
+          {
+            "label": "Bearbeiten",
+            "icon": null,
+            "entry": "panel-open"
+          },
+          {
+            "label": "Filter leeren",
+            "icon": null,
+            "entry": "tools-filter"
+          }
+        ]
+      }
+    },
+    {
+      "widget": {
+        "form": {
+          "bind": "/filter",
+          "fields": [
+            {
+              "key": "kind",
+              "label": "Art",
+              "kind": "choice",
+              "choices": [
+                "alle",
+                "Schaftfräser",
+                "Kugelfräser",
+                "Torusfräser",
+                "Fasenfräser",
+                "Gravierstichel",
+                "T-Nutenfräser",
+                "Gewindefräser",
+                "Bohrer",
+                "Zentrierbohrer",
+                "Reibahle",
+                "Gewindebohrer"
+              ],
+              "on_change": "tools-filter"
+            },
+            {
+              "key": "d_min",
+              "label": "Ø ab (mm)",
+              "kind": "text",
+              "choices": [],
+              "on_change": "tools-filter"
+            },
+            {
+              "key": "d_max",
+              "label": "Ø bis (mm)",
+              "kind": "text",
+              "choices": [],
+              "on_change": "tools-filter"
+            },
+            {
+              "key": "length_min",
+              "label": "Schneide ab (mm)",
+              "kind": "text",
+              "choices": [],
+              "on_change": "tools-filter"
+            },
+            {
+              "key": "text",
+              "label": "Suche",
+              "kind": "text",
+              "choices": [],
+              "on_change": "tools-filter"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "widget": {
+        "table": {
+          "bind": "/rows",
+          "row_id": "id",
+          "columns": [
+            {
+              "key": "name",
+              "label": "Name",
+              "unit": null
+            },
+            {
+              "key": "kind",
+              "label": "Art",
+              "unit": null
+            },
+            {
+              "key": "info",
+              "label": "Details",
+              "unit": null
+            }
+          ],
+          "select": "single",
+          "on_select": null,
+          "on_edit": "panel-open"
+        }
+      }
+    }
+  ]
+}

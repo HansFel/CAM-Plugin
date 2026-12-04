@@ -180,3 +180,213 @@ fn a_corner_radius_end_mill_faces_with_lanes_no_wider_than_its_flat() {
     let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 10, "corner_radius": 6})).unwrap_err();
     assert_eq!(e.field, "corner_radius");
 }
+
+#[test]
+fn the_strategy_and_the_direction_reach_the_program() {
+    let base = json!({"body": "Body1", "depth": 1, "tool_diameter": 6});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        gcode(&run(&mut plate(false), p).unwrap())
+    };
+    // Along Y: every cutting lane keeps its X and the lanes reach past the stock in Y
+    // ([-10, 10] plus the Ø6 tool's radius and its 3 mm overrun).
+    let along_y = feed_ends(&with(json!({"direction": "y"})));
+    let max_y = along_y.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!((max_y - 16.0).abs() < 1e-6, "{along_y:?}");
+    // One-way: every lane is cut in the same direction, so there are as many lanes as plunges
+    // and the program goes up between them.
+    let one_way = with(json!({"strategy": "one-way"}));
+    let zigzag = with(json!({}));
+    let rapids = |g: &str| g.lines().filter(|l| l.trim_start().starts_with("G0")).count();
+    assert!(rapids(&one_way) > rapids(&zigzag) + 2, "one-way goes back above the stock:\n{one_way}");
+    // The spirals cut rings: the program differs from the lanes and from each other.
+    let (inward, outward) = (with(json!({"strategy": "spiral-in"})), with(json!({"strategy": "spiral-out"})));
+    assert!(inward != zigzag && outward != zigzag && inward != outward);
+    // An angle only with `direction` `angle`; out of range is refused on its field.
+    assert_ne!(with(json!({"direction": "angle", "angle": 30})), zigzag);
+    let err = run(&mut plate(false), json!({"body": "Body1", "depth": 1, "tool_diameter": 6, "direction": "angle", "angle": 400})).unwrap_err();
+    assert_eq!(err.field, "angle");
+    let err = run(&mut plate(false), json!({"body": "Body1", "depth": 1, "tool_diameter": 6, "strategy": "spiral"})).unwrap_err();
+    assert!(err.reason.contains("spiral-in"), "the refusal names the strategies: {err:?}");
+}
+
+/// A straight edge from `a` to `b`, with its mid and length (a vertical one has length 0 in XY,
+/// as only its ends matter here).
+fn edge(index: usize, name: &str, a: [f64; 3], b: [f64; 3]) -> Value {
+    let mid = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0];
+    let length = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    json!({"index": index, "name": name, "mid": mid, "length": length, "start": a, "end": b})
+}
+
+/// A step as SolidCraft 0.54 names its edges (`plugin/tests/fixtures/stufe.json`): a block
+/// 60 × 30 from Z 0 to Z 10, its top `F1:+z` from X 20 to 60, with a block 20 × 30 on its left
+/// reaching to Z 20 (top `F2:+z`); between the two tops the wall `F2:+x` at X 20. The front
+/// `F1:-y` and back `F1:+y` are one L-shaped face each, from Z 0 up to Z 20 on the left only.
+/// With `clamp`, a clamp to Z 25 two millimetres right of the step, from Y 10 to Y 20.
+fn step(clamp: bool) -> Recorded {
+    let edges = vec![
+        edge(0, "F1:+x|F1:-y", [60.0, 0.0, 0.0], [60.0, 0.0, 10.0]),
+        edge(1, "F1:+x|F1:-z", [60.0, 0.0, 0.0], [60.0, 30.0, 0.0]),
+        edge(2, "F1:+x|F1:+y", [60.0, 30.0, 0.0], [60.0, 30.0, 10.0]),
+        edge(3, "F1:+x|F1:+z", [60.0, 0.0, 10.0], [60.0, 30.0, 10.0]),
+        edge(4, "F1:-x|F1:-z", [0.0, 30.0, 0.0], [0.0, 0.0, 0.0]),
+        edge(5, "F1:+y|F1:-z", [60.0, 30.0, 0.0], [0.0, 30.0, 0.0]),
+        edge(6, "F1:-y|F1:-z", [0.0, 0.0, 0.0], [60.0, 0.0, 0.0]),
+        edge(7, "F1:+z|F2:+x", [20.0, 0.0, 10.0], [20.0, 30.0, 10.0]),
+        edge(8, "F1:+z|F1:-y", [20.0, 0.0, 10.0], [60.0, 0.0, 10.0]),
+        edge(9, "F1:+y|F1:+z", [60.0, 30.0, 10.0], [20.0, 30.0, 10.0]),
+        edge(10, "F1:+y|F1:-x", [0.0, 30.0, 0.0], [0.0, 30.0, 20.0]),
+        edge(11, "F1:-x|F1:-y", [0.0, 0.0, 0.0], [0.0, 0.0, 20.0]),
+        edge(12, "F1:-x|F2:+z", [0.0, 30.0, 20.0], [0.0, 0.0, 20.0]),
+        edge(13, "F1:-y|F2:+z", [0.0, 0.0, 20.0], [20.0, 0.0, 20.0]),
+        edge(14, "F2:+x|F2:+z", [20.0, 0.0, 20.0], [20.0, 30.0, 20.0]),
+        edge(15, "F1:+y|F2:+z", [20.0, 30.0, 20.0], [0.0, 30.0, 20.0]),
+        edge(16, "F1:-y|F2:+x", [20.0, 0.0, 10.0], [20.0, 0.0, 20.0]),
+        edge(17, "F1:+y|F2:+x", [20.0, 30.0, 10.0], [20.0, 30.0, 20.0]),
+    ];
+    let mut bodies = vec![json!({"name": "Body1", "bbox": {"min": [0, 0, 0], "max": [60, 30, 20]}})];
+    if clamp {
+        bodies.push(json!({"name": "Clamp", "bbox": {"min": [62, 10, 0], "max": [70, 20, 25]}}));
+    }
+    Recorded {
+        replies: BTreeMap::from([("document.inspect".to_owned(), json!({"bodies": bodies})), ("model.edges".to_owned(), json!({"edges": edges}))]),
+        calls: Vec::new(),
+    }
+}
+
+/// The feed moves' ends at the face's height (Z 10, the work zero at 0).
+fn ends_at_face(g: &str) -> Vec<(f64, f64)> {
+    let (mut z, mut feeding) = (f64::NAN, false);
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut out = Vec::new();
+    for line in g.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        x = word(line, 'X').unwrap_or(x);
+        y = word(line, 'Y').unwrap_or(y);
+        z = word(line, 'Z').unwrap_or(z);
+        if feeding && (z - 10.0).abs() < 1e-6 && (word(line, 'X').is_some() || word(line, 'Y').is_some()) {
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+#[test]
+fn a_picked_face_is_overrun_at_its_open_edges_and_stays_off_the_wall() {
+    let mut host = step(false);
+    let out = run(&mut host, json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10, "stepover": 7})).unwrap();
+    assert_eq!(out["faces"], json!(["F1:+z"]));
+    assert!(out.get("warnings").is_none(), "{out}");
+    let ends = ends_at_face(&gcode(&out));
+    assert!(!ends.is_empty());
+    // The tool's edge on the wall (X 20), never past it; the open edges overrun by radius 5
+    // plus the default overrun 5 (half the tool).
+    let xs: Vec<f64> = ends.iter().filter(|e| (0.0..=30.0).contains(&e.1)).map(|e| e.0).collect();
+    let low = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let high = ends.iter().map(|e| e.0).fold(f64::NEG_INFINITY, f64::max);
+    assert!((low - 25.0).abs() < 1e-3, "at the wall: X {low}");
+    assert!((high - 70.0).abs() < 1e-3, "past the right edge: X {high}");
+    // Lanes along Y: past the open front and back (Y 0 and 30) by radius plus overrun, though
+    // the front and back faces rise beside the high block.
+    let out = run(&mut step(false), json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10, "stepover": 7, "direction": "y"})).unwrap();
+    let ends = ends_at_face(&gcode(&out));
+    let low_y = ends.iter().map(|e| e.1).fold(f64::INFINITY, f64::min);
+    let high_y = ends.iter().map(|e| e.1).fold(f64::NEG_INFINITY, f64::max);
+    assert!((low_y + 10.0).abs() < 1e-3 && (high_y - 40.0).abs() < 1e-3, "Y {low_y} to {high_y}");
+    // Beside the wall the lane keeps 5 from the high block's corners (20, 0) and (20, 30).
+    for (x, y) in &ends {
+        let corner = (x - 20.0).hypot(y - 0.0).min((x - 20.0).hypot(y - 30.0));
+        assert!(*x >= 25.0 - 1e-3 || corner >= 5.0 - 1e-3, "X {x} Y {y}");
+    }
+    // Top 1 mm above the face (Z 11), the travel above the high block (Z 20 + 10).
+    assert_eq!(out["top"], json!(11.0));
+    assert_eq!(out["clearance"], json!(30.0));
+}
+
+#[test]
+fn a_clamp_beside_a_picked_face_shortens_the_overrun_and_warns() {
+    let mut host = step(true);
+    let out = run(&mut host, json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10, "stepover": 7, "keep_clear": 1})).unwrap();
+    assert_eq!(out["keep_clear_of"], json!(["Clamp"]));
+    let warning = out["warnings"][0].as_str().unwrap();
+    assert!(warning.starts_with("Überlauf an "), "{warning}");
+    let ends = ends_at_face(&gcode(&out));
+    // Lanes beside the clamp (Y 10 − 6 to 20 + 6) stop at X 56 (62 − radius 5 − 1).
+    for (x, y) in &ends {
+        let dx = (62.0 - x).max(x - 70.0).max(0.0);
+        let dy = (10.0 - y).max(y - 20.0).max(0.0);
+        assert!(dx.hypot(dy) >= 6.0 - 1e-3, "the tool comes within {} of the clamp at X {x} Y {y}", dx.hypot(dy));
+    }
+    assert!(ends.iter().any(|e| (e.0 - 56.0).abs() < 1e-3 && (10.0..=20.0).contains(&e.1)));
+    // A clamp kept no gap from comes nearer.
+    let out = run(&mut step(true), json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10, "stepover": 7, "keep_clear": 0})).unwrap();
+    assert!(ends_at_face(&gcode(&out)).iter().any(|e| (e.0 - 57.0).abs() < 1e-3));
+}
+
+#[test]
+fn the_round_along_the_edges_and_its_refusals() {
+    let plain = run(&mut step(false), json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10})).unwrap();
+    let round = run(&mut step(false), json!({"body": "Body1", "faces": ["F1:+z"], "tool_diameter": 10, "finish_edges": true})).unwrap();
+    let (a, b) = (ends_at_face(&gcode(&plain)), ends_at_face(&gcode(&round)));
+    assert!(b.len() > a.len());
+    // The round runs 5 inside the outline: its corners at (25, 5), (55, 5), (55, 25), (25, 25).
+    for corner in [(25.0, 5.0), (55.0, 5.0), (55.0, 25.0), (25.0, 25.0)] {
+        assert!(b.iter().any(|e| (e.0 - corner.0).abs() < 1e-3 && (e.1 - corner.1).abs() < 1e-3), "{corner:?}");
+    }
+    // A face that is not level, a round on the whole body.
+    let e = run(&mut step(false), json!({"body": "Body1", "faces": ["F2:+x"], "tool_diameter": 10})).unwrap_err();
+    assert_eq!(e.field, "faces");
+    let e = run(&mut plate(false), json!({"body": "Body1", "tool_diameter": 6, "finish_edges": true})).unwrap_err();
+    assert_eq!(e.field, "finish_edges");
+}
+
+/// Where each feed move ends, with its Z, modal values carried over.
+fn feed_ends_3d(g: &str) -> Vec<[f64; 3]> {
+    let (mut p, mut feeding) = ([0.0; 3], false);
+    let mut out = Vec::new();
+    for line in g.lines() {
+        let line = line.split(['(', ';']).next().unwrap_or("");
+        match word(line, 'G').map(|g| g as i64) {
+            Some(0) => feeding = false,
+            Some(1..=3) => feeding = true,
+            _ => {}
+        }
+        let given = ['X', 'Y', 'Z'].map(|c| word(line, c));
+        for (k, v) in given.iter().enumerate() {
+            p[k] = v.unwrap_or(p[k]);
+        }
+        if feeding && given.iter().any(Option::is_some) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[test]
+fn faces_at_two_heights_are_faced_one_after_the_other_from_the_top_down() {
+    // Picked low face first: the order of the picks does not matter.
+    let out = run(&mut step(false), json!({"body": "Body1", "faces": ["F1:+z", "F2:+z"], "tool_diameter": 10, "stepover": 7})).unwrap();
+    assert_eq!(out["levels"].as_array().map(Vec::len), Some(2), "{out}");
+    assert_eq!(out["bottom"], json!(10.0));
+    let ends = feed_ends_3d(&gcode(&out));
+    let at = |z: f64| ends.iter().filter(|p| (p[2] - z).abs() < 1e-6).collect::<Vec<_>>();
+    let (high, low) = (at(20.0), at(10.0));
+    assert!(!high.is_empty() && !low.is_empty());
+    // The top face first: its last cut comes before the low face's first.
+    let last_high = ends.iter().rposition(|p| (p[2] - 20.0).abs() < 1e-6).unwrap();
+    let first_low = ends.iter().position(|p| (p[2] - 10.0).abs() < 1e-6).unwrap();
+    assert!(last_high < first_low);
+    // The top face (X 0 to 20) has no wall: past X 0 and X 20 by radius plus overrun.
+    let xs = |v: &[&[f64; 3]]| (v.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min), v.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max));
+    let (lo, hi) = xs(&high);
+    assert!((lo + 10.0).abs() < 1e-3 && (hi - 30.0).abs() < 1e-3, "top face X {lo} to {hi}");
+    // The low face still stops at the step's wall and overruns its open edge.
+    let (lo, hi) = xs(&low);
+    assert!((lo - 25.0).abs() < 1e-3 && (hi - 70.0).abs() < 1e-3, "low face X {lo} to {hi}");
+}

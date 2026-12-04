@@ -9,20 +9,23 @@
 //!   not reset them; the host never overwrites a field the user deliberately edited. Integration
 //!   enables `dialog_hook` on `setup` and lets the manifest test accept that entry alongside `tool`
 //!   and operation entries; neither shared file is changed here.
-//!   It also runs the setup entry on a [`Dry`] host, which reads the design and keeps every
-//!   change to itself, so a refusal shows as "⚠" at its field while the user fills the dialog,
-//!   not only after Run.
-//! - The operation entries: which tool the chosen number is in the job (or that the job lacks
-//!   it), as a hint on `tool_number`, and a hint on `job` when the design has no job of that name;
-//!   a "Tiefe bis" pick the entry would refuse, with the setup's tool direction.
+//!   It also runs the setup entry on a [`Dry`] host, which reads only FCam's own data and keeps
+//!   every change to itself, so a refusal of the fields themselves shows as "⚠" at its field
+//!   while the user fills the dialog, not only after Run. Whatever needs the model (the stock
+//!   against the part, picked zero geometry) is left to Run.
+//! - The operation entries: the tool dropdown `tool`, narrowed to the tools that suit
+//!   ([`crate::toolchoice`], FCam 0.48.0); with "andere Nummer" which tool the typed number is in
+//!   the job (or that the job lacks it), as a hint on `tool_number`; and a hint on `job` when the
+//!   design has no job of that name.
 //!
-//! The app's hook may not mark a field invalid, and its budget is small (250 ms, 10 M fuel, 16
-//! MiB, also before a script's run, where a failed hook fails the run): the checks only read and
-//! never plan a toolpath.
+//! The app's hook may not mark a field invalid, and its budget is small: 250 ms, 10 M fuel and 16
+//! MiB, also when the app runs it before every Run, where a hook over budget fails the run
+//! ("used all 10000000 fuel"). So the hook never asks the app about the model: `model.faces` of a
+//! part with 325 faces is 90 KB of JSON, and reading it alone used the whole budget (FCam 0.36.0).
+//! It reads only the job document, which the hook read before 0.36 too.
 
-use crate::selection::DEPTH_AT;
-use crate::turn::{Orientation, Turned};
-use crate::{DEPTH_PICK_ENTRIES, EntryError, Host, OPERATION_ENTRIES, job, refuse, selection};
+use crate::turn::Orientation;
+use crate::{EntryError, Host, OPERATION_ENTRIES, job, refuse};
 use serde_json::{Map, Value, json};
 
 /// Hints are at most 1024 bytes (the app's limit); FCam's are far shorter.
@@ -37,7 +40,32 @@ fn properties(entry: &str) -> Option<Map<String, Value>> {
     let start = format!("{{\"name\":\"{entry}\"");
     let line = MANIFEST.lines().map(str::trim).find(|l| l.starts_with(&start))?;
     let parsed: Value = serde_json::from_str(line.trim_end_matches(',')).ok()?;
-    parsed.pointer("/input_schema/properties")?.as_object().cloned()
+    let mut properties = parsed.pointer("/input_schema/properties")?.as_object().cloned()?;
+    // A shared field (`{"$ref": "#/$defs/tool"}`) as the app inlines it: the definition, with the
+    // keys beside the reference in place of its own.
+    if properties.values().any(|p| p.get("$ref").is_some()) {
+        let defs = MANIFEST.lines().map(str::trim).find_map(|l| l.strip_prefix("\"$defs\": "));
+        let defs: Value = defs.and_then(|d| serde_json::from_str(d.trim_end_matches(',')).ok()).unwrap_or_default();
+        for property in properties.values_mut() {
+            let Value::Object(own) = property else { continue };
+            let Some(name) = own.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) else { continue };
+            let Some(Value::Object(mut def)) = defs.get(name).cloned() else { continue };
+            def.extend(own.iter().filter(|(k, _)| k.as_str() != "$ref").map(|(k, v)| (k.clone(), v.clone())));
+            *property = Value::Object(def);
+        }
+    }
+    Some(properties)
+}
+
+/// The manifest's read entries (`"effect":"read"`); every other entry of [`crate::ENTRIES`] edits.
+pub(crate) const READ_ENTRIES: &[&str] = &["about", "overview", "panel", "panels"];
+
+/// Whether the manifest declares `entry` an edit entry (`"effect":"edit"`). It runs on every call,
+/// also in the design-changed listener with its 1,000,000 fuel: up to FCam 0.49.7 it searched the
+/// whole embedded plugin.json, about 50 KiB, and that alone took several hundred thousand fuel.
+/// A test checks the lists against the manifest.
+pub(crate) fn edits(entry: &str) -> bool {
+    crate::ENTRIES.contains(&entry) && !READ_ENTRIES.contains(&entry)
 }
 
 /// A refusal as the app shows it: the reason after the dialog's name of the field at fault
@@ -94,18 +122,27 @@ fn warn(reply: &mut Map<String, Value>, field: &str, text: &str) {
     slot["hint"] = Value::String(hint(text));
 }
 
-/// The design as the dialog hook may use it: reads go to the app, a change (the job saved, the
-/// view turned, a file written) is kept here and dropped.
+/// The design as the dialog hook may use it: FCam's own data is read from the app; the model is
+/// not (a host error, which the hook shows nothing for), and a change (the job saved, the view
+/// turned, a file written) is kept here and dropped.
 struct Dry<'a> {
     host: &'a mut dyn Host,
 }
 
-/// The app's read-only commands FCam's entries ask; anything else is kept from the app.
-const READS: &[&str] = &["document.inspect", "model.edges", "model.faces", "sketch.inspect", "storage.get"];
+/// What the dry run reads from the app: FCam's own data, small and read by the hook anyway.
+const READS: &[&str] = &["storage.get"];
+/// The app's model commands: too big for the hook's budget, so refused, as a failed command.
+const MODEL: &[&str] = &["document.inspect", "model.edges", "model.faces", "model.mesh", "sketch.inspect", "selection.get"];
 
 impl Host for Dry<'_> {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
-        if READS.contains(&command) { self.host.run(command, args) } else { Ok(json!({})) }
+        if READS.contains(&command) {
+            self.host.run(command, args)
+        } else if MODEL.contains(&command) {
+            Err(EntryError::host(command, "the dialog hook does not read the model"))
+        } else {
+            Ok(json!({}))
+        }
     }
 
     fn write_file(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), EntryError> {
@@ -123,10 +160,57 @@ impl Host for Dry<'_> {
     fn open_form(&mut self, _: &str, _: Value) -> Result<(), EntryError> {
         Ok(())
     }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, _: &str, _: &str) -> Result<(), EntryError> {
+        Ok(())
+    }
+}
+
+/// The app as the hook gets it: SolidCraft gives the hook no folder grants, and a refused file read
+/// fails the whole call, also the Run the hook runs before (SolidCraft 0.51: "Hook code receives a
+/// scratch host with no file or edit grants"). So no file is asked for: a read is answered here as
+/// a failed command, and the machine list and the tool library are left out of the hints.
+struct NoFiles<'a> {
+    host: &'a mut dyn Host,
+}
+
+impl Host for NoFiles<'_> {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.host.run(command, args)
+    }
+
+    fn write_file(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), EntryError> {
+        Err(EntryError::host("files.write-file", "the dialog hook writes no files"))
+    }
+
+    fn read_file(&mut self, _: &str, _: &str) -> Result<Vec<u8>, EntryError> {
+        Err(EntryError::host(job::READ_FILE, "the dialog hook has no folder grant"))
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.document_part(offset, len)
+    }
+
+    fn open_form(&mut self, _: &str, _: Value) -> Result<(), EntryError> {
+        Ok(())
+    }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, _: &str, _: &str) -> Result<(), EntryError> {
+        Err(EntryError::host("user-storage.set", "the dialog hook saves no settings"))
+    }
 }
 
 /// The reply to `update-fields` for `entry` with the dialog's `values` (a JSON object).
 pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> Result<String, EntryError> {
+    let host = &mut NoFiles { host };
     let values: Value = serde_json::from_str(values).map_err(|e| refuse("values", format!("not JSON: {e}")))?;
     let Value::Object(values) = values else {
         return Err(refuse("values", "the values must be a JSON object"));
@@ -134,6 +218,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
     let reply = match entry {
         "tool" => tool_fields(&values),
         "setup" => setup_fields(host, &values).unwrap_or_default(),
+        "machine" => crate::machines::dialog_fields(host, &values),
         // The app runs the hook before a script's call too, and a failed hook fails that call:
         // a design FCam can't read gives no hint instead.
         e if OPERATION_ENTRIES.contains(&e) => operation_fields(host, e, &values).unwrap_or_default(),
@@ -142,7 +227,7 @@ pub(crate) fn update_fields(host: &mut dyn Host, entry: &str, values: &str) -> R
     serde_json::to_string(&Value::Object(reply)).map_err(|e| refuse("values", e.to_string()))
 }
 
-fn hint(text: String) -> String {
+pub(crate) fn hint(text: String) -> String {
     if text.len() <= MAX_HINT {
         return text;
     }
@@ -203,7 +288,37 @@ fn setup_refusal(host: &mut dyn Host, values: &Map<String, Value>) -> Option<(St
 /// An existing setup's post and work offset as dialog defaults.
 fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
+    // The machine typed in this dialog, else the job's: its control is the setup's.
+    let asked = values.get("machine").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
+    // `job` (or `keine`) in the field: the setup runs on the job's machine.
+    let follows = asked.is_some_and(crate::machines::follows_job);
+    let typed = asked.filter(|n| !crate::machines::follows_job(n));
+    let machines = crate::machines::load(host).ok();
+    if let Some(list) = &machines {
+        let names: Vec<&str> = list.machines.iter().map(|m| m.machine.name.as_str()).collect();
+        let there = if names.is_empty() { "die Maschinenliste ist leer".to_owned() } else { format!("vorhanden: {}", names.join(", ")) };
+        let text = match typed {
+            Some(t) if !names.iter().any(|n| n.eq_ignore_ascii_case(t)) => format!("{WARN}keine Maschine `{t}`; {there}"),
+            _ => there,
+        };
+        reply.insert("machine".into(), json!({"hint": hint(text)}));
+    }
+    let post_of = |name: &str| {
+        machines
+            .as_ref()?
+            .machines
+            .iter()
+            .find(|m| m.machine.name.eq_ignore_ascii_case(name))
+            .and_then(|m| m.machine.post.clone().map(|p| (m.machine.name.clone(), p)))
+    };
+    let machine_post = |job_machine: Option<&str>| typed.or(job_machine).and_then(post_of);
+    let set_post = |reply: &mut Map<String, Value>, found: Option<(String, String)>| {
+        if let Some((machine, post)) = found {
+            reply.insert("post".into(), json!({"default": post, "hint": hint(format!("die Steuerung der Maschine `{machine}`"))}));
+        }
+    };
     if values.get("new").and_then(Value::as_bool) == Some(true) {
+        set_post(&mut reply, machine_post(None));
         return Ok(reply);
     }
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
@@ -212,66 +327,124 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     let Some(found) = job::from_document(&document, name) else { return Ok(reply) };
     let Ok(found) = found else { return Ok(reply) };
     let wanted = values.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&found.current);
-    let Some(setup) = found.setups.iter().find(|s| s.name == wanted) else { return Ok(reply) };
-    reply.insert("post".into(), json!({"default": setup.post}));
-    reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+    let setup = found.setups.iter().find(|s| s.name == wanted);
+    if let Some(setup) = setup {
+        reply.insert("post".into(), json!({"default": setup.post}));
+        reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+        // The margin per side as the setup has it: the switch would else reset it to all round.
+        reply.insert("stock_margin_sides".into(), json!({"default": setup.stock.sides.is_some()}));
+        for (field, value) in job::STOCK_SIDE_FIELDS.iter().zip(setup.stock.margins()) {
+            reply.insert((*field).into(), json!({"default": value}));
+        }
+        lock_orientation(&mut reply, setup);
+    }
+    // The machine the setup runs on: its own, else the job's.
+    let own = if follows { None } else { setup.and_then(|s| s.machine.as_deref()) };
+    set_post(&mut reply, machine_post(own.or(found.machine.as_deref())));
     Ok(reply)
 }
 
-/// What the chosen tool number is in the job, as a hint; a job the design lacks, as a hint on
-/// `job`.
+/// The setup's orientation as the dialog's: its value by default. A setup with operations keeps
+/// it (their positions are in its frame), so there the field offers only that one and is off, as
+/// is picking a face for it, with the reason; a different value left in the dialog would only be
+/// refused at Run.
+fn lock_orientation(reply: &mut Map<String, Value>, setup: &job::Setup) {
+    let current = json!(setup.orientation);
+    let count = setup.operations.len();
+    if count == 0 {
+        reply.insert("orientation".into(), json!({"default": current}));
+        return;
+    }
+    let why = hint(format!(
+        "fest: „{}“ hat {count} Bearbeitung{} in der Lage „{}“; für eine andere Lage eine neue Aufspannung anlegen",
+        setup.name,
+        if count == 1 { "" } else { "en" },
+        setup.orientation.label()
+    ));
+    reply.insert("orientation".into(), json!({"value": current, "default": current, "choices": [current], "enabled": false, "hint": why}));
+    reply.insert(crate::selection::ORIENTATION_FACE.into(), json!({"enabled": false, "hint": why}));
+}
+
+/// The operation dialogs: the tool dropdown ([`crate::toolchoice`]); with "andere Nummer" (or a
+/// script's number) also what that number is in the job and which other tools of the job suit
+/// `entry`, as a hint; a tool of the wrong kind, and a job the design lacks, as a warning. The job
+/// is read once: the hook's budget is small.
 fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value>) -> Result<Map<String, Value>, EntryError> {
     let mut reply = Map::new();
     let name = values.get("job").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
-    let Some(name) = name else { return Ok(reply) };
-    let document = job::read_document(host)?;
-    let Some(found) = job::from_document(&document, name) else {
-        warn(&mut reply, "job", &format!("diese Konstruktion hat keinen Job `{name}`; mit „Aufspannung“ und „Neuer Job“ anlegen"));
-        return Ok(reply);
-    };
-    let Ok(found) = found else { return Ok(reply) };
-    if let Ok(setup) = found.current() {
-        depth_check(host, entry, values, setup, &mut reply);
+    let mut found = None;
+    if let Some(name) = name {
+        let document = job::read_document(host)?;
+        match job::from_document(&document, name) {
+            None => warn(&mut reply, "job", &format!("diese Konstruktion hat keinen Job `{name}`; mit „Aufspannung“ und „Neuer Job“ anlegen")),
+            Some(Ok(mut job)) => {
+                // The current setup's tools: its machine's tool set, then the job's own.
+                job::attach_machines(host, &mut job);
+                found = Some(job);
+            }
+            Some(Err(_)) => {}
+        }
     }
+    for (field, patch) in crate::toolchoice::dialog_fields(host, entry, values, found.as_ref()) {
+        reply.insert(field, patch);
+    }
+    // The number counts only with "andere Nummer", or without the dropdown (a script).
+    let counts = matches!(values.get(crate::toolchoice::FIELD).and_then(Value::as_str), None | Some(crate::toolchoice::OTHER));
+    if let (Some(name), Some(found), true) = (name, &found, counts) {
+        number_hint(&mut reply, entry, values, name, found);
+    }
+    Ok(reply)
+}
+
+/// What the typed tool number is in the job, as a hint on `tool_number`.
+fn number_hint(reply: &mut Map<String, Value>, entry: &str, values: &Map<String, Value>, name: &str, found: &job::JobFile) {
     let Some(number) = values.get("tool_number").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else {
-        return Ok(reply);
+        return;
     };
-    match found.tools.iter().find(|t| t.number == number) {
+    let Ok(setup) = found.current() else { return };
+    let tools = found.tools_of(setup);
+    let kinds = job::tool_kinds(entry, values);
+    let others: Vec<String> = tools
+        .iter()
+        .filter(|t| t.number != number && kinds.contains(&t.kind))
+        .map(|t| format!("T{} {} Ø{}", t.number, job::kind_name(t.kind), job::mm(t.diameter)))
+        .collect();
+    let also = if others.is_empty() { String::new() } else { format!(" · passend im Job auch: {}", others.join(", ")) };
+    match tools.iter().find(|t| t.number == number) {
+        Some(tool) if kinds.contains(&tool.kind) => {
+            let place = match found.runs_on(setup) {
+                Some(m) if found.in_machine_set(setup, number) => format!("Maschine {m}"),
+                _ => "im Job".to_owned(),
+            };
+            let slot = reply.entry("tool_number".to_owned()).or_insert_with(|| json!({}));
+            slot["hint"] = Value::String(hint(format!("{place}: {}{also}", job::tool_line(tool))));
+        }
         Some(tool) => {
-            reply.insert("tool_number".into(), json!({"hint": hint(format!("im Job: {}", job::tool_line(tool)))}));
+            let wanted: Vec<String> = kinds.iter().map(|k| job::kind_name(*k)).collect();
+            let choose = if others.is_empty() {
+                "; der Job hat keins: mit „Werkzeug“ anlegen".to_owned()
+            } else {
+                format!("; passend im Job: {}", others.join(", "))
+            };
+            warn(reply, "tool_number", &format!("T{number} ist ein {}; hier passt {}{choose}", job::kind_name(tool.kind), wanted.join(" oder ")));
         }
         None => warn(
-            &mut reply,
+            reply,
             "tool_number",
             &format!(
                 "T{number} ist nicht im Job `{name}`: mit „Werkzeug“ anlegen; sonst nimmt die Bearbeitung es aus der Werkzeugliste, wenn es dort ist"
             ),
         ),
     }
-    Ok(reply)
 }
 
-/// The "Tiefe bis" pick as the entry reads it in the job's current setup: a warning when it
-/// would be refused, naming the direction the tool comes from there, since "waagrecht" means
-/// square to that direction.
-fn depth_check(host: &mut dyn Host, entry: &str, values: &Map<String, Value>, setup: &job::Setup, reply: &mut Map<String, Value>) {
-    if !DEPTH_PICK_ENTRIES.contains(&entry) {
-        return;
+/// A refused "Tiefe bis" pick in a turned setup, with the direction the tool comes from there:
+/// "waagrecht" means square to that direction, not to Z of the model.
+pub(crate) fn depth_note(reason: &str, setup: &str, turn: Orientation) -> String {
+    match turn {
+        Orientation::PlusZ => reason.to_owned(),
+        _ => format!("{reason}. In „{setup}“: {}, also eine Fläche quer zu {} im Modell wählen", turn.label(), tool_axis(turn)),
     }
-    let Some(mut pick) = values.get(DEPTH_AT).filter(|v| v.as_array().is_some_and(|a| !a.is_empty())).cloned() else { return };
-    let turn = setup.orientation;
-    turn.turn_value(&mut pick);
-    let mut fields = Map::new();
-    fields.insert(DEPTH_AT.into(), pick);
-    let Err(e) = selection::depth_pick(&mut Turned { host: &mut *host, turn }, entry, &mut fields) else { return };
-    if e.command.is_some() {
-        return;
-    }
-    let text = match turn {
-        Orientation::PlusZ => e.reason,
-        _ => format!("{}. In „{}“: {}, also quer zu {} im Modell wählen", e.reason, setup.name, turn.label(), tool_axis(turn)),
-    };
-    warn(reply, DEPTH_AT, &text);
 }
 
 /// The model axis the tool runs along in a setup, as `X`, `Y` or `Z`.

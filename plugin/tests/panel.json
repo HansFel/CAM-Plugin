@@ -1,0 +1,12 @@
+{
+  "entry": "panel",
+  "description": "Das FCam-Panel zeigt den Job, seine Aufspannung, die Bearbeitung und das Werkzeug als Zeilen.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel"},
+  "expect": {"reply": {"result": {"rows": [
+    {"id": "[\"job\",\"Platte\"]", "name": "Platte"},
+    {"id": "[\"setup\",\"Platte\",\"Aufspannung 1\"]", "name": "Aufspannung 1"},
+    {"id": "[\"op\",\"Platte\",\"Aufspannung 1\",\"363b3a12e608fed3\",0]", "name": "1 Rectangle contour"},
+    {"id": "[\"tool\",\"Platte\",1]", "name": "T1"}
+  ]}}}
+}

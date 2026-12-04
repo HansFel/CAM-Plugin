@@ -71,10 +71,30 @@ fn fcam_calls_ask_the_approval_once_and_send_the_design_with_an_edit() {
 }
 
 #[test]
+fn an_unknown_fcam_command_runs_the_entry_from_the_installed_folder() {
+    let (port, server) = serve(|r| {
+        let command = r["params"]["command"].as_str().unwrap_or_default();
+        match command {
+            "plugin.tools" => json!({"id": r["id"], "ok": true, "result": {"tools": [{"name": "fcam.overview", "approval": "HASH"}]}}),
+            "fcam.overview" => json!({"id": r["id"], "ok": false, "error": "unknown command `fcam.overview`"}),
+            _ => json!({"id": r["id"], "ok": true, "result": {"result": {"ran": command, "path": r["params"]["params"]["path"]}}}),
+        }
+    });
+    let mut fcam = Fcam::new(Connection::open(port, "t".into()).unwrap());
+    let reply = fcam.run("overview", json!({"data": true}), None).unwrap();
+    assert_eq!(reply["ran"], "plugin.run");
+    assert!(reply["path"].as_str().unwrap().ends_with("fcam"), "{reply}");
+    drop(fcam);
+    let seen = server.join().unwrap();
+    assert_eq!(seen[2]["params"]["params"]["entry"], "overview");
+    assert_eq!(seen[2]["params"]["params"]["approval"], "HASH");
+    assert_eq!(seen[2]["params"]["params"]["params"], json!({"data": true}));
+}
+#[test]
 fn the_port_and_token_files_are_read_and_checked() {
     let dir = std::env::temp_dir().join(format!("fcam-fenster-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(find_port(&dir, None).unwrap_err().contains("keine laufende SolidCraft"));
+    assert!(find_port(&dir, None).unwrap_err().contains("no running SolidCraft"));
     std::fs::write(dir.join("current.port"), "27882\n").unwrap();
     assert_eq!(find_port(&dir, None), Ok(27882));
     assert_eq!(find_port(&dir, Some(27879)), Ok(27879), "a given port wins");
@@ -89,6 +109,13 @@ fn the_port_and_token_files_are_read_and_checked() {
 
 #[test]
 fn a_missing_fcam_is_said() {
-    assert!(approval_of(&json!({"tools": []})).unwrap_err().contains("nicht installiert"));
+    assert!(approval_of(&json!({"tools": []})).unwrap_err().contains("not installed"));
     assert_eq!(approval_of(&json!({"tools": [{"approval": "A"}]})), Ok("A".to_owned()));
+}
+
+#[test]
+fn the_installed_plugin_version_comes_from_the_tools_reply() {
+    let reply = json!({"tools": [{"name": "fcam.overview", "approval": "H", "plugin_version": "0.35.0"}]});
+    assert_eq!(super::version_of(&reply).as_deref(), Some("0.35.0"));
+    assert_eq!(super::version_of(&json!({"tools": []})), None);
 }

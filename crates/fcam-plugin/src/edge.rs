@@ -101,6 +101,8 @@ pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value
 
 /// [`sketch_edge`] before posting.
 pub(crate) fn sketch_edge_plan(host: &mut dyn Host, mut input: EdgeInput) -> Result<Planned, EntryError> {
+    // A top picked on the model is the top, for both kinds, as a typed one.
+    input.flat.resolve_top(input.zero_z)?;
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
         // A chamfer's depth comes from its width and the cone, so there is no bottom to pick.
         EdgeKind::Chamfer if input.flat.bottom_z.is_some() => {
@@ -252,7 +254,7 @@ fn chamfer_plan(host: &mut dyn Host, input: &EdgeInput) -> Result<Planned, Entry
     // The contour code offsets by the tool's radius: give it a flat tool as wide as the cone is
     // where it meets the wall, so the centre runs `contact` off the wall.
     let contact_tool = Tool::new(input.flat.tool_number, ToolKind::FlatEndmill, 2.0 * contact, tool.flute_length);
-    let params = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0 };
+    let params = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0, dogbone: false };
     let path = contour(&regions, &contact_tool, &params, &cut)?;
     let name = format!("{} chamfer", input.sketch);
     let job = Job { name, tool, spindle_rpm: rpm, coolant: input.flat.coolant, post: &input.flat.post, canned_cycles: None, work_offset: None };

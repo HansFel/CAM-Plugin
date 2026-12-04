@@ -16,6 +16,98 @@ fn hook(host: &mut Design, entry: &str, values: Value) -> Value {
     serde_json::from_str(&update_fields(host, entry, &values.to_string()).unwrap()).unwrap()
 }
 
+/// The design's FCam data, and a `cam` folder that counts every read: SolidCraft gives the hook no
+/// folder grant, and a refused read fails the Run the hook runs before.
+#[derive(Default)]
+struct Watched {
+    design: Design,
+    reads: Vec<String>,
+}
+
+impl Host for Watched {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        self.design.run(command, args)
+    }
+
+    fn read_file(&mut self, _: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.reads.push(path.to_owned());
+        Err(EntryError::host(crate::job::READ_FILE, "path: no such file"))
+    }
+}
+
+#[test]
+fn the_hook_reads_no_file_as_the_app_gives_it_no_folder() {
+    let mut host = Watched::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    host.design.0.job("Platte");
+    host.reads.clear();
+    let cases = [
+        ("setup", json!({"job": "Platte", "name": "Unten", "machine": "Routron"})),
+        ("setup", json!({"job": "Platte", "new": true, "machine": "Routron"})),
+        ("machine", json!({"name": "Routron"})),
+        ("tool", json!({"job": "Platte", "number": 1, "diameter": 6, "material": "aluminium"})),
+        ("rect", json!({"job": "Platte", "tool_number": 1})),
+        ("model-holes", json!({"job": "Platte"})),
+    ];
+    for (entry, values) in cases {
+        update_fields(&mut host, entry, &values.to_string()).unwrap();
+        assert!(host.reads.is_empty(), "{entry}: the hook read {:?}", host.reads);
+    }
+}
+
+/// The form's live preview (SolidCraft 0.53): `plugin.preview` says so, and the run has no folder
+/// grant, so any file access would fail the whole preview. Every access is counted.
+#[derive(Default)]
+struct Previewed {
+    design: Design,
+    preview: bool,
+    asked: usize,
+    touched: Vec<String>,
+}
+
+impl Host for Previewed {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        if command == crate::PREVIEW {
+            self.asked += 1;
+            return Ok(json!({"preview": self.preview}));
+        }
+        self.design.run(command, args)
+    }
+
+    fn read_file(&mut self, _: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.touched.push(format!("read {path}"));
+        Err(EntryError::host(crate::job::READ_FILE, "path: no such file"))
+    }
+
+    fn write_file(&mut self, _: &str, path: &str, _: &[u8]) -> Result<(), EntryError> {
+        self.touched.push(format!("write {path}"));
+        Ok(())
+    }
+}
+
+#[test]
+fn the_forms_preview_touches_no_file_and_run_still_does() {
+    let cases = [
+        ("setup", json!({"job": "Platte", "new": true, "machine": "Routron"})),
+        ("machine", json!({"name": "Routron"})),
+        ("tool", json!({"job": "Platte", "number": 1, "diameter": 6, "material": "aluminium"})),
+    ];
+    for (entry, values) in &cases {
+        let mut host = Previewed { preview: true, ..Previewed::default() };
+        // An entry that needs a list from `cam` says why the preview lacks it, never "empty".
+        if let Err(e) = execute_with(&mut host, entry, &values.to_string()) {
+            assert!(e.reason.contains(crate::PREVIEW_READS), "{entry}: {e:?}");
+        }
+        assert!(host.touched.is_empty(), "{entry}: the preview touched {:?}", host.touched);
+        assert!(host.asked <= 1, "{entry}: asked {} times", host.asked);
+    }
+    // Run (no preview) reads and writes the files as before.
+    let mut host = Previewed::default();
+    execute_with(&mut host, "machine", &json!({"name": "Routron"}).to_string()).unwrap();
+    assert!(host.touched.iter().any(|t| t.starts_with("write ")), "{:?}", host.touched);
+    assert_eq!(host.asked, 1, "asked once per run");
+}
+
 #[test]
 fn the_tool_dialog_suggests_the_feed_and_speed_the_entry_fills_in() {
     let mut host = Design::default();
@@ -56,9 +148,10 @@ fn an_operation_dialog_says_which_tool_its_number_is_in_the_job() {
     assert_eq!(reply["tool_number"]["hint"], "im Job: T1 flat_endmill Ø6 · Schneide 20 · F600 · S12000");
     let reply = hook(&mut host, "rect", json!({"job": "Platte", "tool_number": 4}));
     assert!(reply["tool_number"]["hint"].as_str().unwrap().contains("T4 ist nicht im Job"), "{reply}");
-    // Without a number (a hole entry chooses one) or a job, and for other entries: nothing.
-    assert_eq!(hook(&mut host, "model-holes", json!({"job": "Platte"})), json!({}));
-    assert_eq!(hook(&mut host, "rect", json!({"tool_number": 1})), json!({}));
+    // Without a number (a hole entry chooses one) or a job: the dropdown alone (FCam 0.48.0,
+    // `toolchoice`); for other entries: nothing.
+    assert!(hook(&mut host, "model-holes", json!({"job": "Platte"})).get("tool_number").is_none());
+    assert!(hook(&mut host, "rect", json!({"tool_number": 1})).get("job").is_none());
     assert_eq!(hook(&mut host, "job", json!({"job": "Platte"})), json!({}));
     // The hook reads and never writes.
     let writes = host.0.writes;
@@ -86,6 +179,24 @@ fn the_tool_hint_names_a_corner_radius() {
 }
 
 #[test]
+fn the_tool_hint_names_the_other_tools_that_suit_and_warns_of_one_that_does_not() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 1, "diameter": 6}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 2, "kind": "drill", "diameter": 5}"#).unwrap();
+    execute_with(&mut host, "tool", r#"{"job": "Platte", "number": 3, "kind": "bull_nose", "diameter": 10, "corner_radius": 1.5}"#).unwrap();
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 1}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T1 flat_endmill Ø6 · Schneide 20 · passend im Job auch: T3 bull_nose Ø10");
+    let reply = hook(&mut host, "sketch", json!({"job": "Platte", "tool_number": 2}));
+    assert_eq!(
+        reply["tool_number"]["hint"],
+        "⚠ T2 ist ein drill; hier passt flat_endmill oder bull_nose; passend im Job: T1 flat_endmill Ø6, T3 bull_nose Ø10"
+    );
+    let reply = hook(&mut host, "hole-pattern", json!({"job": "Platte", "tool_number": 2}));
+    assert_eq!(reply["tool_number"]["hint"], "im Job: T2 drill Ø5 · Schneide 20");
+}
+
+#[test]
 fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     let mut host = Design::default();
     execute_with(&mut host, "setup", r#"{"job":"Platte","new":true,"post":"fanuc","work_offset":2}"#).unwrap();
@@ -94,6 +205,13 @@ fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "post": "linuxcnc", "work_offset": 0}));
     assert_eq!(reply["post"]["default"], "fanuc");
     assert_eq!(reply["work_offset"]["default"], 2);
+    // The margin switch and its sides as stored, so Run does not turn a per-side margin back
+    // into the margin all round (FCam 0.49.7).
+    assert_eq!(reply["stock_margin_sides"]["default"], false);
+    execute_with(&mut host, "setup", r#"{"job":"Platte","stock_margin_sides":true,"stock_margin_z_max":3}"#).unwrap();
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1"}));
+    assert_eq!((reply["stock_margin_sides"]["default"].as_bool(), reply["stock_margin_z_max"]["default"].as_f64()), (Some(true), Some(3.0)));
+    assert_eq!(reply["stock_margin_x_min"]["default"], 0.0);
     assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "new": true})), json!({}));
     assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu"})), json!({}));
     let writes = host.0.writes;
@@ -101,40 +219,76 @@ fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     assert_eq!(host.0.writes, writes, "the dialog hook only reads");
 }
 
-/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes).
+/// FCam 0.43.10: the dialog shows the setup's own orientation, and a setup with operations keeps
+/// it: the field offers only that one and is off, as is the face pick, so the dialog no longer
+/// offers a value that Run refuses.
+#[test]
+fn the_setup_dialog_shows_the_orientation_and_locks_it_once_there_are_operations() {
+    let mut host = Design::default();
+    execute_with(&mut host, "setup", r#"{"job":"Platte","new":true,"name":"Links","orientation":"-x"}"#).unwrap();
+    // No operations yet: the setup's orientation as the default, still free to change.
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Links", "orientation": "+z"}));
+    assert_eq!(reply["orientation"], json!({"default": "-x"}));
+    assert!(reply.get("orientation_face").is_none());
+    let tool = json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000});
+    execute_with(&mut host, "tool", &tool.to_string()).unwrap();
+    execute_with(&mut host, "hole-pattern", r#"{"job":"Platte","at":"30, 10","depth":8,"tool_number":1}"#).unwrap();
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Links", "orientation": "+z"}));
+    let orientation = &reply["orientation"];
+    assert_eq!((&orientation["value"], &orientation["choices"], &orientation["enabled"]), (&json!("-x"), &json!(["-x"]), &json!(false)));
+    let why = orientation["hint"].as_str().unwrap();
+    assert!(why.contains("„Links“ hat 1 Bearbeitung in der Lage") && why.contains("neue Aufspannung"), "{why}");
+    assert_eq!(reply["orientation_face"]["enabled"], false);
+}
+
+/// The design's FCam data and one body whose face 3 is a plane facing `normal` (model axes);
+/// counts the model commands asked.
 struct OneFace {
     design: Storage,
     normal: [f64; 3],
+    model_calls: usize,
 }
 
 impl Host for OneFace {
     fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
         if command == "model.faces" {
+            self.model_calls += 1;
             return Ok(json!({"faces": [{"index": 3, "name": "F3", "plane_normal": self.normal, "point": [0.0, 0.0, 10.0]}]}));
+        }
+        if command == "selection.get" {
+            return Ok(json!({"items": []}));
+        }
+        if command.starts_with("model.") || command == "document.inspect" || command == "sketch.inspect" {
+            self.model_calls += 1;
         }
         self.design.handle(command, &args).unwrap_or_else(|| Err(EntryError::host(command, "no model in this test")))
     }
 }
 
-/// A "Tiefe bis" face the entry would refuse is marked while the dialog is open, with the
-/// direction the setup's tool comes from; one square to it is not.
+/// The hook never reads the model: in SolidCraft 0.50 it has 10 M fuel, and `model.faces` of a
+/// part with 325 faces alone used them all, which failed the Run. A refused "Tiefe bis" pick is
+/// named after Run instead, with the direction the setup's tool comes from.
 #[test]
-fn a_depth_face_along_the_tool_of_a_turned_setup_is_marked_at_its_field() {
-    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0] };
+fn the_hook_never_reads_the_model_and_a_refused_depth_pick_names_the_tool_direction() {
+    let mut host = OneFace { design: Storage::default(), normal: [0.0, 0.0, 1.0], model_calls: 0 };
     execute_with(&mut host, "setup", r#"{"job": "Platte", "new": true, "orientation": "+x"}"#).unwrap();
-    let values = json!({"job": "Platte", "depth_at": [{"type": "face", "body": "Body1", "index": 3}]});
-    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
-    let text = reply["depth_at"]["hint"].as_str().unwrap();
-    assert!(text.starts_with("⚠ ") && text.contains("nicht waagrecht"), "{reply}");
-    assert!(text.contains("Werkzeug von +X") && text.contains("quer zu X im Modell"), "{text}");
-    // The face square to X is the right one in that setup.
-    host.normal = [1.0, 0.0, 0.0];
-    let reply: Value = serde_json::from_str(&update_fields(&mut host, "sketch", &values.to_string()).unwrap()).unwrap();
-    assert!(reply.get("depth_at").is_none(), "{reply}");
-    // An entry without a depth pick never reads it.
-    assert!(serde_json::from_str::<Value>(&update_fields(&mut host, "rect", &values.to_string()).unwrap()).unwrap().get("depth_at").is_none());
+    // Run itself may read the model (a new setup looks for the stock to put its zero on); only
+    // the hook below must not.
+    host.model_calls = 0;
+    let pick = json!([{"type": "face", "body": "Body1", "index": 3}]);
+    for (entry, values) in [
+        ("sketch", json!({"job": "Platte", "depth_at": pick, "geometry": pick, "tool_number": 1})),
+        ("setup", json!({"job": "Platte", "geometry": pick, "zero": "axes", "stock_kind": "box", "stock_max_x": 5})),
+        ("setup", json!({"job": "Platte", "zero": "stock_box"})),
+    ] {
+        update_fields(&mut host, entry, &values.to_string()).unwrap();
+    }
+    assert_eq!(host.model_calls, 0, "the hook asked the app about the model");
+    let e =
+        execute_with(&mut host, "sketch", &json!({"job": "Platte", "sketch": "Sketch1", "depth_at": pick, "add": false}).to_string()).unwrap_err();
+    assert_eq!(e.field, "depth_at", "{e:?}");
+    assert!(e.reason.contains("nicht waagrecht") && e.reason.contains("Werkzeug von +X") && e.reason.contains("quer zu X im Modell"), "{}", e.reason);
 }
-
 /// The setup dialog shows what Run would refuse at the field at fault, before Run, and reads only.
 #[test]
 fn the_setup_dialog_marks_what_the_entry_would_refuse() {
@@ -162,4 +316,16 @@ fn a_refusal_names_the_field_by_its_title() {
     assert_eq!(explain("setup", &refuse("remove", "x")), "Feld „Aufspannung entfernen“: x");
     assert_eq!(explain("setup", &refuse("params", "x")), "x", "a field the dialog lacks");
     assert_eq!(explain("setup", &EntryError::host("model.faces", "weg")), "weg", "a failed command");
+}
+
+/// A job name FCam refuses is named with what is wrong in it, so the user finds the field.
+#[test]
+fn a_refused_job_name_shows_the_name_and_what_is_wrong() {
+    let mut host = Design::default();
+    let e = execute_with(&mut host, "setup", r#"{"job": "Platte.1/A", "new": true}"#).unwrap_err();
+    assert_eq!(e.field, "job");
+    assert!(e.reason.contains("„Platte.1/A“ enthält „./“"), "{}", e.reason);
+    let e = execute_with(&mut host, "setup", r#"{"job": "  ", "new": true}"#).unwrap_err();
+    assert!(e.reason.starts_with("ist leer"), "{}", e.reason);
+    assert_eq!(crate::explain("setup", &e), "Feld „Job“: ist leer; den Namen des Jobs eintragen, z. B. job");
 }

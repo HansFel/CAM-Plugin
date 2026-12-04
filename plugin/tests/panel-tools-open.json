@@ -1,0 +1,7 @@
+{
+  "entry": "panel-open",
+  "description": "Ohne gewählte Zeile im Panel „FCam Werkzeuge“ öffnet sich nichts, die Meldung sagt was fehlt.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "press", "path": "panel-open", "row": "", "value": null},
+  "expect": {"error": "invalid_input"}
+}

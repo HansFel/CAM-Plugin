@@ -1,0 +1,11 @@
+{
+  "entry": "job",
+  "description": "Programm schreiben: in den cam-Ordner und, weil die Fräse einen eigenen Ordner hat, auch nach cam/Fräse, jeweils mit Einrichteblatt.",
+  "design": "fixtures/platte-maschine.sc",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": true, "from": "fixtures/cam"}]},
+  "params": {"job": "Platte", "kind": "post"},
+  "expect": {
+    "reply": {"result": {"file": "Platte.ngc", "machine_file": "Fräse/Platte.ngc", "machine_sheet": "Fräse/Platte.einrichteblatt.html"}},
+    "files": ["cam/Platte.ngc", "cam/Platte.einrichteblatt.html", "cam/Fräse/Platte.ngc", "cam/Fräse/Platte.einrichteblatt.html"]
+  }
+}

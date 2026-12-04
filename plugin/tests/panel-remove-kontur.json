@@ -1,0 +1,11 @@
+{
+  "entry": "panel-remove",
+  "description": "„Entfernen“ im FCam-Panel nimmt die gewählte Kontur heraus, und das Panel zeigt sie gleich nicht mehr.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel-remove", "row": "[\"op\",\"Platte\",\"Aufspannung 1\",\"363b3a12e608fed3\",0]"},
+  "expect": {"reply": {"result": {"job": "Platte", "operations": [], "rows": [
+    {"id": "[\"job\",\"Platte\"]", "name": "Platte"},
+    {"id": "[\"setup\",\"Platte\",\"Aufspannung 1\"]", "name": "Aufspannung 1"},
+    {"id": "[\"tool\",\"Platte\",1]", "name": "T1"}
+  ]}}}
+}

@@ -1,0 +1,7 @@
+{
+  "entry": "tools-filter",
+  "description": "„Filter leeren“ im Panel „FCam Werkzeuge“ (FCam 0.48.0): speichert den leeren Filter in den Benutzereinstellungen und zeigt die ganze Werkzeugbibliothek, hier ohne Bibliothek im cam-Ordner keine Zeile.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "press", "path": "tools-filter", "row": "", "value": null},
+  "expect": {"reply": {"result": {"empty": true, "of": 0, "rows": []}}}
+}

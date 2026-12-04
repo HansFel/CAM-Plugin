@@ -1,0 +1,7 @@
+{
+  "entry": "model-face",
+  "description": "Planfräsen beider Flächen einer Stufe in einer Bearbeitung: erst die obere (Z 20), dann die untere (Z 10).",
+  "design": "fixtures/stufe-job.sc",
+  "params": {"job": "Stufe", "body": "Stufe", "faces": ["F1:+z", "F2:+z"], "tool_number": 1, "stepover": 7, "keep_clear": 1, "add": false},
+  "expect": {"reply": {"result": {"faces": ["F1:+z", "F2:+z"], "top": -4.0, "bottom": -15.0, "clearance": 10.0, "levels": [{"z": 20.0, "top": -4.0, "bottom": -5.0}, {"z": 10.0, "top": -14.0, "bottom": -15.0}]}}}
+}

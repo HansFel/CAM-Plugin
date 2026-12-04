@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "„Aktualisieren“ im Panel „FCam Werkzeuge“: ohne Werkzeugbibliothek im cam-Ordner zeigt das Panel, wie man sie anlegt, und keine Werkzeugzeile.",
+  "grants": {"folders": [{"name": "cam", "read": true, "write": false, "from": "fixtures/cam"}]},
+  "params": {"panel": "werkzeuge", "event": "press", "path": "panel", "row": "", "value": null},
+  "expect": {"reply": {"result": {"file": "werkzeuge.fcam-tools.json", "rows": []}}}
+}

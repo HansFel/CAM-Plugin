@@ -12,10 +12,11 @@
 //! operation of one setup and posts them as that setup's program.
 
 use crate::library;
+use crate::machines::{self, MachineEntry};
 use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
 use crate::turn::{Orientation, Turned};
-use crate::zero::{self, BoxSide, ZeroMode, ZeroSetup};
+use crate::zero::{self, AxisFrom, BoxSide, ZeroMode, ZeroSetup};
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
@@ -26,16 +27,23 @@ use serde_json::{Map, Value, json};
 pub(crate) const CAM_GRANT: &str = "cam";
 pub(crate) const READ_FILE: &str = "files.read-file";
 const STORAGE_GET: &str = "storage.get";
+/// The setup form's per-side margin fields, in the order of `StockSetup::sides`.
+pub(crate) const STOCK_SIDE_FIELDS: [&str; 6] =
+    ["stock_margin_x_min", "stock_margin_x_max", "stock_margin_y_min", "stock_margin_y_max", "stock_margin_z_min", "stock_margin_z_max"];
+/// The work offset of a new setup that names none: G54 (FCam 0.49.7; before, the control's).
+const NEW_WORK_OFFSET: u8 = 1;
+/// The setup dialog's "kein Werkstoff": clears the stock's material.
+const NO_MATERIAL: &str = "none";
 const STORAGE_PATCH: &str = "storage.patch";
 /// The key of the jobs in FCam's main document.
-const JOBS: &str = "jobs";
-const FORMAT: &str = "fcam-job";
+pub(crate) const JOBS: &str = "jobs";
+pub(crate) const FORMAT: &str = "fcam-job";
 /// 1: one setup; 2: several setups, each with its operations (a version 1 file is read as one);
 /// 3: a setup's zero is an object (mode, point, box corner, follows); an older zero, the point its
 /// picks or numbers gave, is read as mode `axes` with that point; 4: a setup has its stock (an
 /// older job reads as the box round the model, which is what it was cut from); 5: an operation
 /// may keep the picks its fields came from (`picked`), for editing it in its form.
-const VERSION: u32 = 5;
+pub(crate) const VERSION: u32 = 5;
 /// One job written out stays inside the host's 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
 /// FCam's whole main document, all its jobs, as one `storage.get` reply gives it (the host keeps
@@ -71,6 +79,15 @@ pub(crate) struct JobFile {
     /// The setup new operations go into, by name.
     pub(crate) current: String,
     pub(crate) setups: Vec<Setup>,
+    /// The machine of the machine list that runs the job (FCam 0.38.3 on), by its name: the
+    /// default for its setups. A setup that runs on it posts for its control, cuts with its tool
+    /// set, and its program is checked against it before it is written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<String>,
+    /// The rows of the machine list the job and its setups run on, as [`load`] read them (not
+    /// saved): their tool sets.
+    #[serde(skip)]
+    pub(crate) machines: Vec<MachineEntry>,
 }
 
 /// One way the part sits on the machine: its work zero, how its program is written, and the
@@ -82,6 +99,10 @@ pub(crate) struct Setup {
     /// Where the work zero sits and how it is found; its point is in model coordinates (mm).
     pub(crate) zero: ZeroSetup,
     pub(crate) post: String,
+    /// The machine of the list this setup runs on instead of the job's (FCam 0.39 on); none: the
+    /// job's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) machine: Option<String>,
     /// 1 to 6 for G54 to G59; none: the post's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_offset: Option<u8>,
@@ -146,6 +167,66 @@ impl JobFile {
     fn operation_count(&self) -> usize {
         self.setups.iter().map(|s| s.operations.len()).sum()
     }
+
+    /// The machine `setup` runs on, by name: its own, else the job's.
+    pub(crate) fn runs_on<'a>(&'a self, setup: &'a Setup) -> Option<&'a str> {
+        setup.machine.as_deref().or(self.machine.as_deref())
+    }
+
+    /// The row of the machine list `setup` runs on, as read with the job.
+    pub(crate) fn machine_of(&self, setup: &Setup) -> Option<&MachineEntry> {
+        let name = self.runs_on(setup)?;
+        self.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name))
+    }
+
+    fn machine_set(&self, setup: &Setup) -> &[Tool] {
+        self.machine_of(setup).map_or(&[], |m| m.tools.as_slice())
+    }
+
+    /// The tools `setup` cuts with, by number: its machine's tool set, and the job's own tools
+    /// under the numbers that set has none for.
+    pub(crate) fn tools_of(&self, setup: &Setup) -> Vec<&Tool> {
+        let set = self.machine_set(setup);
+        let mut tools: Vec<&Tool> = set.iter().chain(self.tools.iter().filter(|t| !set.iter().any(|m| m.number == t.number))).collect();
+        tools.sort_by_key(|t| t.number);
+        tools
+    }
+
+    /// Tool `number` as `setup` cuts with it: its machine's, else the job's.
+    pub(crate) fn tool_in(&self, setup: &Setup, number: u32) -> Option<&Tool> {
+        self.machine_set(setup).iter().find(|t| t.number == number).or_else(|| self.tools.iter().find(|t| t.number == number))
+    }
+
+    /// Whether `setup`'s tool `number` comes from its machine's tool set.
+    pub(crate) fn in_machine_set(&self, setup: &Setup, number: u32) -> bool {
+        self.machine_set(setup).iter().any(|t| t.number == number)
+    }
+}
+
+/// Keeps with `job` the rows of `list` it and its setups run on, for their tool sets.
+pub(crate) fn attach(job: &mut JobFile, list: &machines::MachineList) {
+    let names: Vec<&String> = job.machine.iter().chain(job.setups.iter().filter_map(|s| s.machine.as_ref())).collect();
+    let used: Vec<MachineEntry> = list.machines.iter().filter(|m| names.iter().any(|n| n.eq_ignore_ascii_case(&m.machine.name))).cloned().collect();
+    job.machines = used;
+}
+
+/// [`attach`] with the list in the `cam` folder, when the job runs on a machine. A list FCam
+/// can't read leaves the job without tool sets; posting on that machine then says why.
+pub(crate) fn attach_machines(host: &mut dyn Host, job: &mut JobFile) {
+    if job.machine.is_none() && job.setups.iter().all(|s| s.machine.is_none()) {
+        return;
+    }
+    if let Ok(list) = machines::load(host) {
+        attach(job, &list);
+    }
+}
+
+/// Keeps `entry` with the job when it does not have it yet.
+fn remember(job: &mut JobFile, entry: MachineEntry) {
+    match job.machines.iter_mut().find(|m| m.machine.name == entry.machine.name) {
+        Some(slot) => *slot = entry,
+        None => job.machines.push(entry),
+    }
 }
 
 /// One operation: the entry that plans it and the fields its dialog sent, without the job's own.
@@ -178,10 +259,19 @@ pub(crate) struct Picked {
 pub(crate) fn job_file(name: &str) -> Result<String, EntryError> {
     let name = name.trim();
     let plain = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+'));
-    if name.is_empty() || name.chars().count() > MAX_NAME || !plain {
+    if name.is_empty() {
+        return Err(refuse("job", "ist leer; den Namen des Jobs eintragen, z. B. job"));
+    }
+    if name.chars().count() > MAX_NAME || !plain {
+        // The value as it came, so a name the user did not type (a form filled from elsewhere)
+        // shows what is wrong with it.
+        let wrong: String = name.chars().filter(|c| !(c.is_alphanumeric() || matches!(c, '-' | '_' | ' ' | '+'))).collect();
+        let what = if wrong.is_empty() { format!("ist länger als {MAX_NAME} Zeichen") } else { format!("enthält „{wrong}“") };
         return Err(refuse(
             "job",
-            format!("der Jobname muss ein einfacher Name aus höchstens {MAX_NAME} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein"),
+            format!(
+                "„{name}“ {what}; der Jobname ist ein einfacher Name aus höchstens {MAX_NAME} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+`"
+            ),
         ));
     }
     if crate::DEVICE_NAMES.contains(&name.to_ascii_lowercase().as_str()) {
@@ -198,12 +288,18 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
     let path = job_file(name)?;
     let name = name.trim();
     let document = read_document(host)?;
-    if let Some(saved) = document.get(JOBS).and_then(|jobs| jobs.get(name)) {
-        let bytes = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string()))?;
-        return parse(&bytes, name);
-    }
-    let bytes = host.read_file(CAM_GRANT, &path)?;
-    parse(&bytes, &path)
+    let mut job = match document.get(JOBS).and_then(|jobs| jobs.get(name)) {
+        Some(saved) => {
+            let bytes = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string()))?;
+            parse(&bytes, name)?
+        }
+        None => {
+            let bytes = host.read_file(CAM_GRANT, &path)?;
+            parse(&bytes, &path)?
+        }
+    };
+    attach_machines(host, &mut job);
+    Ok(job)
 }
 
 /// FCam's main document in the open design; `Null` when the design has none. Read as its saved
@@ -211,11 +307,27 @@ pub(crate) fn load(host: &mut dyn Host, name: &str) -> Result<JobFile, EntryErro
 /// together may be up to the host's 16 MiB. A host without that call gives it in one
 /// `storage.get` reply, up to 1 MiB.
 pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
+    match document_bytes(host)? {
+        Document::Saved(bytes) if bytes.is_empty() => Ok(Value::Null),
+        Document::Saved(bytes) => serde_json::from_slice(&bytes).map_err(not_json),
+        Document::Reply(value) => Ok(value),
+    }
+}
+
+/// FCam's main document as [`read_document`] gets it: its saved JSON, or from a host without
+/// `get-document` the `storage.get` reply's value.
+pub(crate) enum Document {
+    Saved(Vec<u8>),
+    Reply(Value),
+}
+
+/// FCam's main document unparsed, for a reader that takes only some of it (the panel).
+pub(crate) fn document_bytes(host: &mut dyn Host) -> Result<Document, EntryError> {
     let mut bytes: Vec<u8> = Vec::new();
     loop {
         let offset = bytes.len() as u64;
         let Some(part) = host.document_part(offset, DOCUMENT_PART)? else {
-            return document_from_reply(host);
+            return document_from_reply(host).map(Document::Reply);
         };
         if part.is_empty() {
             break;
@@ -225,10 +337,11 @@ pub(crate) fn read_document(host: &mut dyn Host) -> Result<Value, EntryError> {
         }
         bytes.extend_from_slice(&part);
     }
-    if bytes.is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_slice(&bytes).map_err(|e| EntryError::host(GET_DOCUMENT, format!("FCam's data in this design is not JSON: {e}")))
+    Ok(Document::Saved(bytes))
+}
+
+pub(crate) fn not_json(e: serde_json::Error) -> EntryError {
+    EntryError::host(GET_DOCUMENT, format!("FCam's data in this design is not JSON: {e}"))
 }
 
 /// The host call that reads FCam's main document in parts.
@@ -273,13 +386,23 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             name: FIRST_SETUP.into(),
             zero: legacy_zero(old.setup.zero),
             post: old.setup.post,
+            machine: None,
             work_offset: old.setup.work_offset,
             coolant: old.setup.coolant,
             orientation: Orientation::PlusZ,
             stock: StockSetup::default(),
             operations: old.operations,
         };
-        JobFile { format: FORMAT.into(), version: VERSION, name: old.name, tools: old.tools, current: FIRST_SETUP.into(), setups: vec![setup] }
+        JobFile {
+            format: FORMAT.into(),
+            version: VERSION,
+            name: old.name,
+            tools: old.tools,
+            current: FIRST_SETUP.into(),
+            setups: vec![setup],
+            machine: None,
+            machines: Vec::new(),
+        }
     } else {
         let mut value = value;
         if version < 3 {
@@ -340,6 +463,11 @@ fn check(job: &JobFile) -> Result<(), EntryError> {
             return Err(refuse("name", format!("die Aufspannung `{}` steht zweimal im Job", setup.name)));
         }
         check_setup(setup)?;
+        if let Some(m) = &setup.machine
+            && (m.trim().is_empty() || m.trim() != m || m.chars().count() > MAX_NAME)
+        {
+            return Err(refuse("machine", format!("`{}`: der Name der Maschine hat 1 bis {MAX_NAME} Zeichen ohne Leerzeichen am Rand", setup.name)));
+        }
         for (n, op) in setup.operations.iter().enumerate() {
             if !crate::OPERATION_ENTRIES.contains(&op.entry.as_str()) {
                 return Err(refuse("operations", format!("{} Bearbeitung {}: FCam kennt `{}` nicht", setup.name, n + 1, op.entry)));
@@ -362,7 +490,7 @@ fn check_setup(setup: &Setup) -> Result<(), EntryError> {
     if setup.zero.at.iter().any(|c| !c.is_finite()) {
         return Err(refuse("zero_x", "der Nullpunkt muss aus endlichen Zahlen bestehen"));
     }
-    if setup.zero.follows && !is_box(setup.zero.mode) {
+    if setup.zero.follows && !setup.zero.uses_box() {
         return Err(refuse("follows", "nur ein Nullpunkt an einem Kasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
     }
     if Post::builtin(&setup.post).is_none() {
@@ -466,8 +594,9 @@ pub(crate) fn fill(
             v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| refuse("tool_number", "die Werkzeugnummer ist eine ganze Zahl ab 1"))?
         }
     };
-    let tool = job.tools.iter().find(|t| t.number == number).ok_or_else(|| {
-        refuse("tool_number", format!("T{number} ist weder im Job `{}` noch in der Werkzeugliste; lege es zuerst mit „Werkzeug“ an", job.name))
+    let tool = job.tool_in(setup, number).ok_or_else(|| {
+        let set = job.runs_on(setup).map(|m| format!(" noch im Werkzeugsatz der Maschine `{m}`")).unwrap_or_default();
+        refuse("tool_number", format!("T{number} ist weder im Job `{}`{set} noch in der Werkzeugliste; lege es zuerst mit „Werkzeug“ an", job.name))
     })?;
     let kinds = tool_kinds(entry, params);
     if !kinds.contains(&tool.kind) {
@@ -478,7 +607,13 @@ pub(crate) fn fill(
     // (the library's own, else the starting tables); only without either does the entry's
     // fallback apply.
     let material = &setup.stock.material;
-    let limit = if material.is_empty() || (tool.feed.is_some() && tool.spindle_rpm.is_some()) { None } else { crate::machines::spindle_limit(host) };
+    // On its machine the speed is held to that machine's spindle; else to every mill's of the list.
+    let own = job.machine_of(setup).filter(|m| m.machine.kind != fcam_core::MachineKind::Plasma).map(|m| m.machine.spindle_max);
+    let limit = if material.is_empty() || (tool.feed.is_some() && tool.spindle_rpm.is_some()) {
+        None
+    } else {
+        own.or_else(|| crate::machines::spindle_limit(host))
+    };
     let (feed, rpm) = speeds_for(tool, material, limit)?;
     let values = [
         ("tool_diameter", Some(tool.diameter)),
@@ -569,11 +704,37 @@ pub(crate) struct SetupInput {
     box_x: Option<BoxSide>,
     box_y: Option<BoxSide>,
     box_z: Option<BoxSide>,
+    /// For `per_axis`: where each axis comes from (`stock`, `model` or `value`); none: unchanged,
+    /// or `value` when a coordinate is given or picked for it.
+    zero_from_x: Option<AxisFrom>,
+    zero_from_y: Option<AxisFrom>,
+    zero_from_z: Option<AxisFrom>,
+    /// Which axes the picked `geometry` gave (set by the entry, not the form): a pick wins over
+    /// what `zero_from_*` says for its axis.
+    #[serde(default)]
+    zero_picked: [bool; 3],
     /// A box zero is found again from the model before each program; none: unchanged.
     follows: Option<bool>,
     /// The stock and its numbers; each none: unchanged (a new setup: the box round the model).
     stock_kind: Option<StockKind>,
     stock_margin: Option<f64>,
+    /// A margin per side (FCam 0.49.7): on takes the six below (an empty one: as it was, at
+    /// first the margin all round); off: the margin all round again. None: unchanged, or on
+    /// when a side is given.
+    #[serde(default)]
+    stock_margin_sides: Option<bool>,
+    #[serde(default)]
+    stock_margin_x_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_x_max: Option<f64>,
+    #[serde(default)]
+    stock_margin_y_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_y_max: Option<f64>,
+    #[serde(default)]
+    stock_margin_z_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_z_max: Option<f64>,
     stock_min_x: Option<f64>,
     stock_min_y: Option<f64>,
     stock_min_z: Option<f64>,
@@ -591,11 +752,16 @@ pub(crate) struct SetupInput {
     /// New setups default to LinuxCNC; an existing setup keeps its post when this is omitted.
     #[serde(default)]
     post: Option<String>,
-    /// 1 to 6 for G54 to G59; 0 removes the offset. Omitted: keep an existing setup's value.
+    /// 1 to 6 for G54 to G59; 0: none, the control's active one. Omitted: keep an existing
+    /// setup's value; a new setup gets G54.
     work_offset: Option<u8>,
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
     coolant: Option<bool>,
+    /// A new job: the job's machine, by its name in the machine list. Else the setup's own
+    /// machine: empty: unchanged; `job` (or `keine`): the job's. Its post becomes the setup's.
+    #[serde(default)]
+    machine: Option<String>,
     /// The model direction the tool comes from; none: unchanged (a new setup: `+z`, from above).
     /// A setup with operations keeps its orientation: their positions are in its frame.
     #[serde(default)]
@@ -610,8 +776,44 @@ fn is_model_box(stock: &StockSetup) -> bool {
     *stock == StockSetup::default()
 }
 
-fn is_box(mode: ZeroMode) -> bool {
-    matches!(mode, ZeroMode::ModelBox | ZeroMode::StockBox)
+/// The zero's mode and, for `per_axis`, where each axis comes from, as `input` asks given the
+/// zero the setup had (`was`). A pick in a box mode keeps the box for the other axes: the zero
+/// becomes `per_axis` with the picked axes at the picked coordinates.
+fn zero_plan(input: &SetupInput, was: Option<ZeroSetup>) -> (ZeroMode, [AxisFrom; 3]) {
+    let given = [input.zero_x, input.zero_y, input.zero_z];
+    let picked = input.zero_picked;
+    let numbers = given.iter().any(Option::is_some);
+    let was_mode = was.map(|z| z.mode);
+    let asked_mode = match input.zero {
+        Some(mode) => mode,
+        None if numbers && was_mode == Some(ZeroMode::PerAxis) => ZeroMode::PerAxis,
+        None if numbers => ZeroMode::Axes,
+        None => was_mode.unwrap_or_default(),
+    };
+    let mode =
+        if picked.iter().any(|p| *p) && matches!(asked_mode, ZeroMode::ModelBox | ZeroMode::StockBox) { ZeroMode::PerAxis } else { asked_mode };
+    // What an axis comes from when nothing in the call says: as it was, or what the mode it
+    // switches from gave.
+    let base = match (asked_mode, was) {
+        (ZeroMode::ModelBox, _) => [AxisFrom::Model; 3],
+        (ZeroMode::PerAxis, Some(z)) if z.mode == ZeroMode::PerAxis => z.from,
+        (ZeroMode::PerAxis, Some(z)) if matches!(z.mode, ZeroMode::Point | ZeroMode::Axes) => [AxisFrom::Value; 3],
+        (ZeroMode::PerAxis, Some(z)) if z.mode == ZeroMode::ModelBox => [AxisFrom::Model; 3],
+        _ => [AxisFrom::Stock; 3],
+    };
+    let asked = [input.zero_from_x, input.zero_from_y, input.zero_from_z];
+    let from = std::array::from_fn(|i| {
+        if picked[i] {
+            AxisFrom::Value
+        } else if let Some(f) = asked[i] {
+            f
+        } else if given[i].is_some() {
+            AxisFrom::Value
+        } else {
+            base[i]
+        }
+    });
+    (mode, from)
 }
 
 /// The zero `input` asks for, given the one the setup had (`was`, none for a new setup): what the
@@ -619,19 +821,19 @@ fn is_box(mode: ZeroMode) -> bool {
 /// point; one that follows is resolved again before each program.
 fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stock: Option<&StockShape>) -> Result<ZeroSetup, EntryError> {
     let given = [input.zero_x, input.zero_y, input.zero_z];
-    let numbers = given.iter().any(Option::is_some);
-    let mode = input.zero.or(numbers.then_some(ZeroMode::Axes)).or(was.map(|z| z.mode)).unwrap_or_default();
+    let (mode, from) = zero_plan(input, was);
     let old = was.unwrap_or_default();
     let corner =
         zero::BoxCorner { x: input.box_x.unwrap_or(old.corner.x), y: input.box_y.unwrap_or(old.corner.y), z: input.box_z.unwrap_or(old.corner.z) };
-    let follows = input.follows.unwrap_or(old.follows && is_box(mode));
-    if follows && !is_box(mode) {
+    let planned = ZeroSetup { mode, at: [0.0; 3], corner, follows: false, from };
+    let follows = input.follows.unwrap_or(old.follows && planned.uses_box());
+    if follows && !planned.uses_box() {
         return Err(refuse("follows", "nur ein Nullpunkt am Modell- oder Rohteilkasten folgt dem Modell; ein gewählter Punkt bleibt, wo er ist"));
     }
     let at = match mode {
         ZeroMode::ModelOrigin => {
             if given.iter().flatten().any(|v| *v != 0.0) {
-                return Err(refuse("zero", "der Modellursprung ist X0 Y0 Z0; für andere Koordinaten `axes` oder `point` wählen"));
+                return Err(refuse("zero", "der Modellursprung ist X0 Y0 Z0; für andere Koordinaten `axes`, `per_axis` oder `point` wählen"));
             }
             [0.0; 3]
         }
@@ -640,13 +842,27 @@ fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stoc
             if let Some(i) = given.iter().position(Option::is_some) {
                 return Err(refuse(
                     ["zero_x", "zero_y", "zero_z"][i],
-                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer und nichts ist gewählt; der Kasten gibt sie",
+                    "beim Nullpunkt am Kasten bleiben X, Y und Z leer; der Kasten gibt sie (für einzelne Achsen „je Achse wählbar“ wählen)",
                 ));
             }
-            zero::resolve(host, &ZeroSetup { mode, at: [0.0; 3], corner, follows }, stock)?
+            zero::resolve(host, &ZeroSetup { follows, ..planned }, stock)?
+        }
+        ZeroMode::PerAxis => {
+            let at = std::array::from_fn(|i| given[i].unwrap_or(old.at[i]));
+            zero::resolve(host, &ZeroSetup { at, follows, ..planned }, stock)?
         }
     };
-    Ok(ZeroSetup { mode, at, corner, follows })
+    let from = if mode == ZeroMode::PerAxis { from } else { [AxisFrom::Stock; 3] };
+    Ok(ZeroSetup { mode, at, corner, follows, from })
+}
+
+/// A new setup's zero when the call names none: the stock's corner where the machine's X and Y
+/// are lowest and the top the tool comes from (X min, Y min, Z max in the setup's frame),
+/// following the model.
+fn stock_zero(orientation: Orientation, shape: &StockShape) -> ZeroSetup {
+    let corner = orientation.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
+    let (min, max) = shape.min_max();
+    ZeroSetup { mode: ZeroMode::StockBox, at: corner.point(min, max), corner, follows: true, from: [AxisFrom::Stock; 3] }
 }
 
 pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, EntryError> {
@@ -661,7 +877,12 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             name: name.clone(),
             zero: ZeroSetup::default(),
             post: input.post.clone().unwrap_or_else(crate::linuxcnc),
-            work_offset: input.work_offset.filter(|n| *n != 0),
+            machine: None,
+            work_offset: match input.work_offset {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(NEW_WORK_OFFSET),
+            },
             coolant: input.coolant.unwrap_or(false),
             orientation: input.orientation.unwrap_or_default(),
             stock: stock_of(&input, None),
@@ -674,7 +895,12 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             tools: Vec::new(),
             current: name,
             setups: vec![setup],
+            machine: None,
+            machines: Vec::new(),
         };
+        if let Some(machine) = input.machine.as_deref().filter(|m| !m.trim().is_empty() && !machines::follows_job(m)) {
+            set_machine(host, &mut job, Some(machine))?;
+        }
         finish_setup(host, &mut job, 0, &input, None)?;
         save(host, &job)?;
         return Ok(summary(&job));
@@ -706,7 +932,9 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             return Err(refuse(
                 "orientation",
                 format!(
-                    "`{name}` hat Bearbeitungen in der Lage „{}“; entferne sie zuerst oder lege eine neue Aufspannung an",
+                    "gewählt ist „{}“, aber `{name}` hat Bearbeitungen in der Lage „{}“ und behält sie; im Formular „{}“ lassen, die Bearbeitungen zuerst entfernen oder eine neue Aufspannung anlegen",
+                    orientation.label(),
+                    job.setups[i].orientation.label(),
                     job.setups[i].orientation.label()
                 ),
             ));
@@ -718,13 +946,46 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             None if job.setups.len() >= MAX_SETUPS => return Err(refuse("name", format!("ein Job hat höchstens {MAX_SETUPS} Aufspannungen"))),
             None => Vec::new(),
         };
-        let post = input.post.clone().or_else(|| found.and_then(|i| job.setups.get(i).map(|s| s.post.clone()))).unwrap_or_else(crate::linuxcnc);
+        // The setup's own machine; none: the job's.
+        let asked = input.machine.as_deref().map(str::trim).filter(|m| !m.is_empty());
+        let machine = match asked {
+            None => found.and_then(|i| job.setups[i].machine.clone()),
+            Some(m) if machines::follows_job(m) => None,
+            Some(m) => Some(machine_named(host, m)?.machine.name),
+        };
+        let runs_on = machine.clone().or_else(|| job.machine.clone());
+        let machine_post = match &runs_on {
+            Some(m) => machine_named(host, m)?.machine.post,
+            None => None,
+        };
+        let post = match (&machine_post, &input.post) {
+            // Choosing the machine in this call takes its control, whatever the form's post says.
+            (Some(p), _) if asked.is_some() => p.clone(),
+            (Some(p), Some(given)) if given != p => {
+                let whose = if machine.is_some() { format!("`{name}`") } else { format!("der Job `{}`", job.name) };
+                return Err(refuse(
+                    "post",
+                    format!(
+                        "{whose} läuft auf der Maschine `{}` mit der Steuerung {}; eine andere Steuerung: erst die Maschine der Aufspannung oder des Jobs ändern",
+                        runs_on.as_deref().unwrap_or_default(),
+                        post_label(p)
+                    ),
+                ));
+            }
+            (Some(p), _) => p.clone(),
+            (None, _) => input.post.clone().or_else(|| found.and_then(|i| job.setups.get(i).map(|s| s.post.clone()))).unwrap_or_else(crate::linuxcnc),
+        };
         let work_offset = match input.work_offset {
             Some(0) => None,
             Some(n) => Some(n),
-            None => found.and_then(|i| job.setups.get(i).and_then(|s| s.work_offset)),
+            // Omitted: an existing setup keeps its own, a new one gets G54.
+            None => match found {
+                Some(i) => job.setups.get(i).and_then(|s| s.work_offset),
+                None => Some(NEW_WORK_OFFSET),
+            },
         };
-        let setup = Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, work_offset, coolant, orientation, stock, operations };
+        let setup =
+            Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, machine, work_offset, coolant, orientation, stock, operations };
         let i = match found {
             Some(i) => {
                 job.setups[i] = setup;
@@ -755,6 +1016,25 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
         stock.kind = kind;
     }
     set(&mut stock.margin, input.stock_margin);
+    let sides = [
+        input.stock_margin_x_min,
+        input.stock_margin_x_max,
+        input.stock_margin_y_min,
+        input.stock_margin_y_max,
+        input.stock_margin_z_min,
+        input.stock_margin_z_max,
+    ];
+    match input.stock_margin_sides {
+        Some(false) => stock.sides = None,
+        on if on == Some(true) || sides.iter().any(Option::is_some) => {
+            let mut each = stock.margins();
+            for (slot, side) in each.iter_mut().zip(sides) {
+                set(slot, side);
+            }
+            stock.sides = Some(each);
+        }
+        _ => {}
+    }
     let corners = [(input.stock_min_x, input.stock_max_x), (input.stock_min_y, input.stock_max_y), (input.stock_min_z, input.stock_max_z)];
     for (i, (lo, hi)) in corners.into_iter().enumerate() {
         set(&mut stock.min[i], lo);
@@ -770,20 +1050,37 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
         stock.body = body.trim().to_owned();
     }
     if let Some(material) = &input.stock_material {
-        stock.material = material.trim().to_owned();
+        // "none" is the dialog's "kein Werkstoff" (FCam 0.49.5): the same as an empty value.
+        let material = material.trim();
+        stock.material = if material == NO_MATERIAL { String::new() } else { material.to_owned() };
     }
     stock
 }
 
 /// Resolves setup `i`'s stock against the model (it must hold the part) and then its zero, which
-/// may sit on that stock, and checks the setup.
+/// may sit on that stock, and checks the setup. A new setup whose call names no zero gets the
+/// stock zero ([`stock_zero`]); without a body to take the stock from, the model origin.
 fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupInput, was: Option<ZeroSetup>) -> Result<(), EntryError> {
-    let mode = job.setups.get(i).map(|s| (s.stock.kind, input.zero.or(was.map(|z| z.mode))));
-    let shape = match mode {
-        Some((kind, zero)) if needs_stock(kind, zero.unwrap_or_default()) => Some(setup_stock(host, job, i)?),
-        _ => None,
+    let (kind, orientation) = job.setups.get(i).map(|s| (s.stock.kind, s.orientation)).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let named = input.zero.is_some() || [input.zero_x, input.zero_y, input.zero_z].iter().any(Option::is_some);
+    let default = was.is_none() && !named;
+    let (mode, from) = zero_plan(input, was);
+    let on_stock = ZeroSetup { mode, from, ..ZeroSetup::default() }.uses_stock();
+    let shape = if needs_stock(kind, on_stock) || default {
+        match setup_stock(host, job, i) {
+            Ok(shape) => Some(shape),
+            // The box round a model that has no body yet: the zero stays at the model origin.
+            Err(_) if default && kind == StockKind::ModelBox => None,
+            Err(e) => return Err(e),
+        }
+    } else {
+        None
     };
-    let zero = zero_of(host, input, was, shape.as_ref())?;
+    let zero = match (default, &shape) {
+        (true, Some(shape)) => stock_zero(orientation, shape),
+        (true, None) => ZeroSetup::default(),
+        (false, _) => zero_of(host, input, was, shape.as_ref())?,
+    };
     let setup = job.setups.get_mut(i).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     setup.zero = zero;
     check_setup(setup)
@@ -792,8 +1089,8 @@ fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupI
 /// Whether a setup's stock must be resolved: the box round the model holds the part by itself, so
 /// it is read only when the zero sits on it. A job without a model (shapes from numbers) keeps
 /// working with it.
-fn needs_stock(kind: StockKind, zero: ZeroMode) -> bool {
-    kind != StockKind::ModelBox || zero == ZeroMode::StockBox
+fn needs_stock(kind: StockKind, zero_on_stock: bool) -> bool {
+    kind != StockKind::ModelBox || zero_on_stock
 }
 
 /// Setup `s`'s stock as exact geometry now, checked to hold the whole model; `from_preceding`
@@ -808,6 +1105,12 @@ pub(crate) fn setup_stock(host: &mut dyn Host, job: &JobFile, s: usize) -> Resul
         let field = match e.field.as_str() {
             "kind" | "stock" => "stock_kind",
             "margin" => "stock_margin",
+            "margin_x_min" => "stock_margin_x_min",
+            "margin_x_max" => "stock_margin_x_max",
+            "margin_y_min" => "stock_margin_y_min",
+            "margin_y_max" => "stock_margin_y_max",
+            "margin_z_min" => "stock_margin_z_min",
+            "margin_z_max" => "stock_margin_z_max",
             "min" => "stock_min_x",
             "max" => "stock_max_x",
             "center" => "stock_center_x",
@@ -828,7 +1131,7 @@ pub(crate) fn setup_stock(host: &mut dyn Host, job: &JobFile, s: usize) -> Resul
 /// stock zero takes the stock's corner).
 pub(crate) fn setup_zero(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<[f64; 3], EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    if setup.zero.mode == ZeroMode::StockBox && setup.zero.follows {
+    if setup.zero.uses_stock() && setup.zero.follows {
         let shape = setup_stock(host, job, s)?;
         return zero::current_with(host, &setup.zero, Some(&shape));
     }
@@ -851,6 +1154,8 @@ pub(crate) struct ToolEntryInput {
     tip_diameter: Option<f64>,
     /// The corner radius of a corner-radius end mill (`bull_nose`), mm.
     corner_radius: Option<f64>,
+    /// The neck of a T-slot cutter (`t_slot`), thinner than its disc, mm.
+    shank_diameter: Option<f64>,
     pitch: Option<f64>,
     flutes: Option<u32>,
     feed: Option<f64>,
@@ -859,9 +1164,20 @@ pub(crate) struct ToolEntryInput {
     material: Option<String>,
     #[serde(default)]
     remove: bool,
-    /// Where the tool is defined: the job (default) or the personal library in the `cam` folder.
+    /// Where the tool is defined: the job (default), a machine's tool set (`machine`) or the
+    /// personal library in the `cam` folder.
     #[serde(default)]
     ziel: ToolTarget,
+    /// `ziel: machine`: the machine of the list whose tool set it is.
+    machine: Option<String>,
+    /// `action: copy`: the job the tools come from; neither this nor `from_machine`: the library.
+    from_job: Option<String>,
+    /// `action: copy`: the machine whose tool set they come from.
+    from_machine: Option<String>,
+    /// `action: copy`: only this tool; none: every one.
+    only: Option<u32>,
+    /// `action: renumber`: the number tool `number` gets.
+    to_number: Option<u32>,
     /// Copies tool `number` from the library into the job as it is there; the other tool fields
     /// stay empty.
     #[serde(default)]
@@ -878,8 +1194,16 @@ pub(crate) struct ToolEntryInput {
 pub(crate) enum ToolAction {
     #[default]
     Define,
+    /// Defines a new tool: as [`ToolAction::Define`], but a number already used in the target is
+    /// refused, naming the tool there and a free number, instead of replacing that tool.
+    Add,
     List,
     TakeSuitable,
+    /// Copies the tools of a job, a machine's tool set or the library into the target (`ziel`).
+    Copy,
+    /// Gives tool `number` of the job, of a machine's tool set or of the library (`ziel`) the
+    /// number `to_number`, and the operations that cut with it follow.
+    Renumber,
 }
 
 /// Where the `tool` entry acts.
@@ -888,6 +1212,15 @@ pub(crate) enum ToolAction {
 pub(crate) enum ToolTarget {
     #[default]
     Job,
+    Machine,
+    Library,
+}
+
+/// Whose tool a `tool` form changes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Owner<'a> {
+    Job(&'a str),
+    Machine(&'a str),
     Library,
 }
 
@@ -902,6 +1235,7 @@ fn tool_of(input: &ToolEntryInput) -> Result<Tool, EntryError> {
     tool.corner_radius = crate::corner_radius(input.kind, diameter, input.corner_radius)?;
     tool.tip_angle = input.tip_angle;
     tool.tip_diameter = input.tip_diameter;
+    tool.shank_diameter = input.shank_diameter;
     tool.pitch = input.pitch;
     if let Some(flutes) = input.flutes {
         tool.flutes = flutes;
@@ -926,6 +1260,25 @@ fn tool_of(input: &ToolEntryInput) -> Result<Tool, EntryError> {
     Ok(tool)
 }
 
+/// With `action: add`: refuses `number` when `tools` (of `place`, e.g. „in der
+/// Werkzeugbibliothek“) has it, naming that tool and the lowest free number.
+fn number_free(input: &ToolEntryInput, tools: &[Tool], place: &str) -> Result<(), EntryError> {
+    if input.action != ToolAction::Add {
+        return Ok(());
+    }
+    let Some(there) = tools.iter().find(|t| t.number == input.number) else { return Ok(()) };
+    let free = (1..=9999u32).find(|n| !tools.iter().any(|t| t.number == *n)).unwrap_or(9999);
+    Err(refuse(
+        "number",
+        format!(
+            "T{} gibt es {place} schon ({} Ø{}); eine freie Nummer ist T{free}. Zum Ersetzen „Anlegen / ändern“ wählen",
+            input.number,
+            kind_name(there.kind),
+            mm(there.diameter)
+        ),
+    ))
+}
+
 /// The `tool` entry on the personal library: defines, changes or removes one of its tools.
 fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
     if input.take {
@@ -935,6 +1288,7 @@ fn library_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, En
     if input.remove {
         library::remove(&mut lib, input.number)?;
     } else {
+        number_free(input, &lib.tools, "in der Werkzeugbibliothek")?;
         let old = lib.tools.iter().find(|t| t.number == input.number).cloned();
         library::define(&mut lib, keep_unshown(tool_of(input)?, old.as_ref()))?;
     }
@@ -954,10 +1308,14 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
     match input.action {
         ToolAction::List => return crate::toolpick::list(host, &input.job),
         ToolAction::TakeSuitable => return crate::toolpick::take_suitable(host, &input.job),
-        ToolAction::Define => {}
+        ToolAction::Copy => return copy_tools(host, &input),
+        ToolAction::Renumber => return renumber_tool(host, &input),
+        ToolAction::Define | ToolAction::Add => {}
     }
-    if input.ziel == ToolTarget::Library {
-        return library_tool(host, &input);
+    match input.ziel {
+        ToolTarget::Library => return library_tool(host, &input),
+        ToolTarget::Machine => return machine_tool(host, &input),
+        ToolTarget::Job => {}
     }
     let mut job = load(host, &input.job)?;
     let number = input.number;
@@ -988,6 +1346,7 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
             return Err(refuse("number", format!("T{number} ist nicht im Job")));
         }
     } else {
+        number_free(&input, &job.tools, &format!("im Job „{}“", job.name))?;
         let fresh = tool_of(&input)?;
         match job.tools.iter_mut().find(|t| t.number == number) {
             Some(slot) => *slot = keep_unshown(fresh, Some(slot)),
@@ -999,6 +1358,307 @@ pub(crate) fn tool(host: &mut dyn Host, input: ToolEntryInput) -> Result<Value, 
     Ok(summary(&job))
 }
 
+/// Puts `tool` into `tools` in place of one under its number, kept in order of numbers.
+fn put(tools: &mut Vec<Tool>, tool: Tool) {
+    match tools.iter_mut().find(|t| t.number == tool.number) {
+        Some(slot) => *slot = tool,
+        None => tools.push(tool),
+    }
+    tools.sort_by_key(|t| t.number);
+}
+
+/// The machine `ziel: machine` names.
+fn target_machine(input: &ToolEntryInput) -> Result<&str, EntryError> {
+    input
+        .machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| refuse("machine", "welche Maschine? Gib ihren Namen aus der Maschinenliste an"))
+}
+
+fn machine_index(list: &machines::MachineList, name: &str) -> Result<usize, EntryError> {
+    list.machines
+        .iter()
+        .position(|m| m.machine.name.eq_ignore_ascii_case(name.trim()))
+        .ok_or_else(|| refuse("machine", machines::missing(list, name)))
+}
+
+/// A machine's tool set in short, for the entry's reply.
+fn machine_set_reply(entry: &MachineEntry) -> Value {
+    let tools: Vec<Value> = entry
+        .tools
+        .iter()
+        .map(|t| json!({"number": t.number, "kind": kind_name(t.kind), "diameter": t.diameter, "flute_length": t.flute_length}))
+        .collect();
+    json!({"machine": entry.machine.name, "file": machines::MACHINES_FILE, "count": tools.len(), "tools": tools})
+}
+
+/// The `tool` entry on a machine's tool set: defines, changes or removes one of its tools, or
+/// takes one from the library.
+fn machine_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
+    let name = target_machine(input)?;
+    let mut list = machines::load(host)?;
+    let i = machine_index(&list, name)?;
+    let machine = list.machines[i].machine.name.clone();
+    let number = input.number;
+    if input.take {
+        if input.remove {
+            return Err(refuse("take", "übernehmen und entfernen gehen nicht zusammen"));
+        }
+        let tool = library::take(&library::load(host)?, number)?;
+        put(&mut list.machines[i].tools, tool);
+    } else if input.remove {
+        let users = machine_tool_users(host, &machine, number)?;
+        if !users.is_empty() {
+            return Err(refuse("remove", format!("T{number} von `{machine}` wird von Bearbeitung {} gebraucht", users.join(", "))));
+        }
+        let tools = &mut list.machines[i].tools;
+        let before = tools.len();
+        tools.retain(|t| t.number != number);
+        if tools.len() == before {
+            return Err(refuse("number", format!("T{number} ist nicht im Werkzeugsatz von `{machine}`")));
+        }
+    } else {
+        number_free(input, &list.machines[i].tools, &format!("im Werkzeugsatz von „{machine}“"))?;
+        let fresh = tool_of(input)?;
+        let old = list.machines[i].tools.iter().find(|t| t.number == number).cloned();
+        put(&mut list.machines[i].tools, keep_unshown(fresh, old.as_ref()));
+    }
+    machines::check_tools(&machine, &list.machines[i].tools)?;
+    machines::save(host, &list)?;
+    Ok(machine_set_reply(&list.machines[i]))
+}
+
+/// The operations of this design's jobs that cut with tool `number` of `machine`'s set: on a
+/// setup that runs on it, in a job without a tool of its own under that number.
+fn machine_tool_users(host: &mut dyn Host, machine: &str, number: u32) -> Result<Vec<String>, EntryError> {
+    let document = read_document(host)?;
+    let mut users = Vec::new();
+    for (name, saved) in document.get(JOBS).and_then(Value::as_object).into_iter().flatten() {
+        let Ok(bytes) = serde_json::to_vec(saved) else { continue };
+        let Ok(job) = parse(&bytes, name) else { continue };
+        if job.tools.iter().any(|t| t.number == number) {
+            continue;
+        }
+        for setup in job.setups.iter().filter(|s| job.runs_on(s).is_some_and(|m| m.eq_ignore_ascii_case(machine))) {
+            for (i, _) in setup.operations.iter().enumerate().filter(|(_, op)| op_tool(op) == u64::from(number)) {
+                users.push(format!("{} in „{}“ von Job „{}“", i + 1, setup.name, job.name));
+            }
+        }
+    }
+    Ok(users)
+}
+
+/// `tool` with `action: copy`: every tool (or tool `only`) of a job (`from_job`), of a machine's
+/// tool set (`from_machine`) or of the library (neither) into the target `ziel` names (the job
+/// `job`, the machine `machine` or the library). A tool under a number the target uses already
+/// takes its place there.
+fn copy_tools(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
+    let from_job = input.from_job.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let from_machine = input.from_machine.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (source, tools) = match (from_job, from_machine) {
+        (Some(_), Some(_)) => return Err(refuse("from_machine", "kopiere aus einem Job oder aus einer Maschine, nicht aus beiden")),
+        (Some(j), None) => {
+            let job = load(host, j)?;
+            (format!("Job „{}“", job.name), job.tools)
+        }
+        (None, Some(m)) => {
+            let list = machines::load(host)?;
+            let entry = machines::find(&list, m).ok_or_else(|| refuse("from_machine", machines::missing(&list, m)))?;
+            (format!("Maschine „{}“", entry.machine.name), entry.tools.clone())
+        }
+        (None, None) => ("Werkzeugbibliothek".to_owned(), library::load(host)?.tools),
+    };
+    let tools = match input.only {
+        Some(n) => vec![tools.into_iter().find(|t| t.number == n).ok_or_else(|| refuse("only", format!("{source} hat kein T{n}")))?],
+        None if tools.is_empty() => return Err(refuse("only", format!("{source} hat keine Werkzeuge"))),
+        None => tools,
+    };
+    let numbers: Vec<u32> = tools.iter().map(|t| t.number).collect();
+    let target = match input.ziel {
+        ToolTarget::Job => {
+            let mut job = load(host, &input.job)?;
+            if from_job == Some(job.name.as_str()) {
+                return Err(refuse("job", format!("„{}“ ist Quelle und Ziel", job.name)));
+            }
+            for t in tools {
+                put(&mut job.tools, t);
+            }
+            save(host, &job)?;
+            format!("Job „{}“", job.name)
+        }
+        ToolTarget::Machine => {
+            let name = target_machine(input)?;
+            let mut list = machines::load(host)?;
+            let i = machine_index(&list, name)?;
+            let machine = list.machines[i].machine.name.clone();
+            if from_machine.is_some_and(|m| m.eq_ignore_ascii_case(&machine)) {
+                return Err(refuse("machine", format!("„{machine}“ ist Quelle und Ziel")));
+            }
+            for t in tools {
+                put(&mut list.machines[i].tools, t);
+            }
+            machines::check_tools(&machine, &list.machines[i].tools)?;
+            machines::save(host, &list)?;
+            format!("Maschine „{machine}“")
+        }
+        ToolTarget::Library => {
+            if from_job.is_none() && from_machine.is_none() {
+                return Err(refuse("ziel", "die Werkzeugbibliothek ist Quelle und Ziel"));
+            }
+            let mut lib = library::load(host)?;
+            for t in tools {
+                library::define(&mut lib, t)?;
+            }
+            library::save(host, &lib)?;
+            "Werkzeugbibliothek".to_owned()
+        }
+    };
+    Ok(json!({"copied": numbers, "from": source, "to": target}))
+}
+
+/// The numbers `action: renumber` changes: tool `number` to `to_number`.
+fn renumber_numbers(input: &ToolEntryInput) -> Result<(u32, u32), EntryError> {
+    let from = input.number;
+    let to = input.to_number.ok_or_else(|| refuse("to_number", "welche neue Nummer? Gib sie unter „Neue Nummer“ an"))?;
+    if !(1..=9999).contains(&to) {
+        return Err(refuse("to_number", "die neue Nummer liegt zwischen 1 und 9999"));
+    }
+    if to == from {
+        return Err(refuse("to_number", format!("T{from} hat schon diese Nummer")));
+    }
+    Ok((from, to))
+}
+
+/// Gives operation `op` tool `to` when it cuts with `from`, and names it in `changed`.
+fn renumber_op(op: &mut OperationRecord, from: u32, to: u32, place: String, changed: &mut Vec<String>) {
+    if op_tool(op) == u64::from(from) {
+        op.params.insert("tool_number".into(), json!(to));
+        changed.push(place);
+    }
+}
+
+/// `tool` with `action: renumber`: tool `number` of the target `ziel` names gets the number
+/// `to_number`, a number free there; each operation that cuts with exactly that tool follows in
+/// the same change. The job's own tool: the operations of its setups that take it from the job
+/// (a setup whose machine has its own T`number` keeps that one). A machine's tool: the setups of
+/// this design's jobs that run on it. The library's: no operation, as jobs keep their own copies;
+/// and the library stays as it is when a job's or a machine's tool is renumbered.
+fn renumber_tool(host: &mut dyn Host, input: &ToolEntryInput) -> Result<Value, EntryError> {
+    let (from, to) = renumber_numbers(input)?;
+    match input.ziel {
+        ToolTarget::Job => {
+            let mut job = load(host, &input.job)?;
+            let Some(k) = job.tools.iter().position(|t| t.number == from) else {
+                let machine = job.setups.iter().find(|s| job.in_machine_set(s, from)).and_then(|s| job.runs_on(s));
+                return Err(refuse(
+                    "number",
+                    match machine {
+                        Some(m) => {
+                            format!("T{from} ist nicht im Job `{}`: es kommt aus dem Werkzeugsatz von `{m}`; dafür Ziel „Maschine“ wählen", job.name)
+                        }
+                        None => format!("T{from} ist nicht im Job `{}`", job.name),
+                    },
+                ));
+            };
+            if job.tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Job `{}`", job.name)));
+            }
+            if let Some(s) = job.setups.iter().find(|s| job.in_machine_set(s, to)) {
+                let machine = job.runs_on(s).unwrap_or_default();
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Werkzeugsatz von `{machine}`, auf der `{}` läuft", s.name)));
+            }
+            let mut changed = Vec::new();
+            let several = job.setups.len() > 1;
+            for s in 0..job.setups.len() {
+                if job.in_machine_set(&job.setups[s], from) {
+                    continue;
+                }
+                let setup = &mut job.setups[s];
+                for (i, op) in setup.operations.iter_mut().enumerate() {
+                    let place = if several { format!("{} {}", setup.name, i + 1) } else { (i + 1).to_string() };
+                    renumber_op(op, from, to, place, &mut changed);
+                }
+            }
+            job.tools[k].number = to;
+            job.tools.sort_by_key(|t| t.number);
+            save(host, &job)?;
+            let mut reply = summary(&job);
+            reply["renumbered"] = json!({"from": from, "to": to, "operations": changed});
+            Ok(reply)
+        }
+        ToolTarget::Machine => {
+            let name = target_machine(input)?;
+            let mut list = machines::load(host)?;
+            let i = machine_index(&list, name)?;
+            let machine = list.machines[i].machine.name.clone();
+            let tools = &list.machines[i].tools;
+            let k = tools
+                .iter()
+                .position(|t| t.number == from)
+                .ok_or_else(|| refuse("number", format!("T{from} ist nicht im Werkzeugsatz von `{machine}`")))?;
+            if tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon im Werkzeugsatz von `{machine}`")));
+            }
+            // The jobs of this design with a setup on the machine: T`to` must be free there too,
+            // or their operations with it would cut with the machine's tool from now on.
+            let document = read_document(host)?;
+            let names: Vec<String> = document.get(JOBS).and_then(Value::as_object).map(|jobs| jobs.keys().cloned().collect()).unwrap_or_default();
+            let mut changed_jobs = Vec::new();
+            let mut changed = Vec::new();
+            for name in names {
+                let Ok(mut job) = load(host, &name) else { continue };
+                let on: Vec<usize> =
+                    (0..job.setups.len()).filter(|&s| job.runs_on(&job.setups[s]).is_some_and(|m| m.eq_ignore_ascii_case(&machine))).collect();
+                if on.is_empty() {
+                    continue;
+                }
+                if job.tools.iter().any(|t| t.number == to) {
+                    return Err(refuse("to_number", format!("T{to} gibt es schon im Job `{}`, der auf `{machine}` läuft", job.name)));
+                }
+                let before = changed.len();
+                for s in on {
+                    let setup = &mut job.setups[s];
+                    for (n, op) in setup.operations.iter_mut().enumerate() {
+                        let place = format!("{} in „{}“ von Job „{}“", n + 1, setup.name, job.name);
+                        renumber_op(op, from, to, place, &mut changed);
+                    }
+                }
+                if changed.len() > before {
+                    changed_jobs.push(job);
+                }
+            }
+            let tools = &mut list.machines[i].tools;
+            tools[k].number = to;
+            tools.sort_by_key(|t| t.number);
+            machines::check_tools(&machine, &list.machines[i].tools)?;
+            machines::save(host, &list)?;
+            for job in &changed_jobs {
+                save(host, job)?;
+            }
+            let mut reply = machine_set_reply(&list.machines[i]);
+            reply["renumbered"] = json!({"from": from, "to": to, "operations": changed});
+            Ok(reply)
+        }
+        ToolTarget::Library => {
+            let mut lib = library::load(host)?;
+            let k = lib
+                .tools
+                .iter()
+                .position(|t| t.number == from)
+                .ok_or_else(|| refuse("number", format!("T{from} ist nicht in der Werkzeugbibliothek")))?;
+            if lib.tools.iter().any(|t| t.number == to) {
+                return Err(refuse("to_number", format!("T{to} gibt es schon in der Werkzeugbibliothek")));
+            }
+            lib.tools[k].number = to;
+            lib.tools.sort_by_key(|t| t.number);
+            library::save(host, &lib)?;
+            Ok(json!({"library": library::TOOLS_FILE, "renumbered": {"from": from, "to": to, "operations": []}}))
+        }
+    }
+}
+
 /// A tool changed through the `tool` entry keeps what the entry's fields do not set, so a form
 /// opened from the tree loses nothing it did not show: the description, shank, lengths, stick-out
 /// and holder always; the plunge feed, stepdown, stepover, the cutting data by material and a
@@ -1008,7 +1668,7 @@ fn keep_unshown(fresh: Tool, old: Option<&Tool>) -> Tool {
     let Some(old) = old else { return fresh };
     let mut kept = fresh.clone();
     kept.description.clone_from(&old.description);
-    kept.shank_diameter = old.shank_diameter;
+    kept.shank_diameter = fresh.shank_diameter.or(old.shank_diameter);
     kept.overall_length = old.overall_length;
     kept.stick_out = old.stick_out;
     kept.holder.clone_from(&old.holder);
@@ -1027,22 +1687,36 @@ fn keep_unshown(fresh: Tool, old: Option<&Tool>) -> Tool {
 /// The kinds the `tool` form offers (its `kind` field's choices in `plugin.json`); a tool of
 /// another kind is not opened in it, as the form could not show its kind.
 pub(crate) const TOOL_FORM_KINDS: &[&str] =
-    &["flat_endmill", "ball_endmill", "bull_nose", "drill", "centre_drill", "reamer", "tap", "thread_mill", "chamfer", "v_bit"];
+    &["flat_endmill", "ball_endmill", "bull_nose", "drill", "centre_drill", "reamer", "tap", "thread_mill", "chamfer", "v_bit", "t_slot"];
 
-/// The fields the `tool` form opens with to change tool `t` of job `job`, or of the library when
-/// `job` is `None`; `null` for a kind the form does not offer.
-pub(crate) fn tool_form(t: &Tool, job: Option<&str>) -> Value {
+/// Why tool `t` does not open in the `tool` form. Only a plasma torch is left out (FCam 0.50.4):
+/// its data belongs to the machine.
+pub(crate) fn no_tool_form(t: &Tool) -> EntryError {
+    if t.kind == ToolKind::Plasma {
+        refuse("row", "ein Plasmabrenner wird im Dialog „Maschine“ eingestellt (Fugenbreite, Einstech- und Schneidhöhe)")
+    } else {
+        refuse("row", "diese Werkzeugart hat kein Formular; im Menü „Werkzeug“ ändern")
+    }
+}
+
+/// The fields the `tool` form opens with to change tool `t` of `owner`; `null` for a kind the form
+/// does not offer.
+pub(crate) fn tool_form(t: &Tool, owner: Owner) -> Value {
     let kind = kind_name(t.kind);
     if !TOOL_FORM_KINDS.contains(&kind.as_str()) {
         return Value::Null;
     }
     let mut form = Map::new();
-    match job {
-        Some(job) => {
+    match owner {
+        Owner::Job(job) => {
             form.insert("job".into(), json!(job));
             form.insert("ziel".into(), json!("job"));
         }
-        None => {
+        Owner::Machine(machine) => {
+            form.insert("ziel".into(), json!("machine"));
+            form.insert("machine".into(), json!(machine));
+        }
+        Owner::Library => {
             form.insert("ziel".into(), json!("library"));
         }
     }
@@ -1055,6 +1729,7 @@ pub(crate) fn tool_form(t: &Tool, job: Option<&str>) -> Value {
         ("corner_radius", t.corner_radius),
         ("tip_angle", t.tip_angle),
         ("tip_diameter", t.tip_diameter),
+        ("shank_diameter", t.shank_diameter.filter(|_| t.kind == ToolKind::TSlot)),
         ("pitch", t.pitch),
         ("feed", t.feed),
         ("spindle_rpm", t.spindle_rpm),
@@ -1068,35 +1743,71 @@ pub(crate) fn tool_form(t: &Tool, job: Option<&str>) -> Value {
 }
 
 /// The tool number an operation cuts with (1 when it names none).
-fn op_tool(op: &OperationRecord) -> u64 {
+pub(crate) fn op_tool(op: &OperationRecord) -> u64 {
     op.params.get("tool_number").and_then(Value::as_u64).unwrap_or(1)
 }
 
 /// What the tree says of an operation besides its name and tool: its depth (or that it is picked
 /// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
-fn op_detail(op: &OperationRecord) -> String {
-    let number = |key: &str| op.params.get(key).and_then(Value::as_f64);
-    let mut parts = Vec::new();
-    if op.params.get("bottom_z").is_some_and(|v| !v.is_null()) {
-        parts.push("Tiefe bis Modell".to_owned());
-    } else if let Some(d) = number("depth").filter(|d| *d > 0.0) {
-        parts.push(format!("Tiefe {}", mm(d)));
+pub(crate) fn op_detail(op: &OperationRecord) -> String {
+    OpSummary::of(&op.params).detail()
+}
+
+/// The fields of an operation [`op_detail`] tells of; the panel reads them alone from the saved
+/// job ([`crate::panel`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct OpSummary {
+    pub(crate) top_picked: bool,
+    pub(crate) bottom_picked: bool,
+    pub(crate) depth: Option<f64>,
+    pub(crate) stepdown: Option<f64>,
+    pub(crate) stock_to_leave: Option<f64>,
+    pub(crate) floor_stock: Option<f64>,
+    pub(crate) finish: bool,
+}
+
+impl OpSummary {
+    pub(crate) fn of(params: &Map<String, Value>) -> Self {
+        let number = |key: &str| params.get(key).and_then(Value::as_f64);
+        let given = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        OpSummary {
+            top_picked: given("top_z"),
+            bottom_picked: given("bottom_z"),
+            depth: number("depth"),
+            stepdown: number("stepdown"),
+            stock_to_leave: number("stock_to_leave"),
+            floor_stock: number("floor_stock"),
+            finish: params.get("finish").and_then(Value::as_bool) == Some(true),
+        }
     }
-    if let Some(s) = number("stepdown") {
-        parts.push(format!("Zustellung {}", mm(s)));
+
+    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing.
+    pub(crate) fn detail(&self) -> String {
+        let mut parts = Vec::new();
+        if self.top_picked {
+            parts.push("Oberkante am Modell".to_owned());
+        }
+        if self.bottom_picked {
+            parts.push("Tiefe bis Modell".to_owned());
+        } else if let Some(d) = self.depth.filter(|d| *d > 0.0) {
+            parts.push(format!("Tiefe {}", mm(d)));
+        }
+        if let Some(s) = self.stepdown {
+            parts.push(format!("Zustellung {}", mm(s)));
+        }
+        let wall = self.stock_to_leave.filter(|v| *v > 0.0);
+        let floor = self.floor_stock.filter(|v| *v > 0.0);
+        match (wall, floor) {
+            (Some(w), Some(f)) => parts.push(format!("Aufmaß Wand {} Boden {}", mm(w), mm(f))),
+            (Some(w), None) => parts.push(format!("Aufmaß Wand {}", mm(w))),
+            (None, Some(f)) => parts.push(format!("Aufmaß Boden {}", mm(f))),
+            (None, None) => {}
+        }
+        if self.finish {
+            parts.push("Schlichtgang".to_owned());
+        }
+        parts.iter().map(|p| format!(" · {p}")).collect()
     }
-    let wall = number("stock_to_leave").filter(|v| *v > 0.0);
-    let floor = number("floor_stock").filter(|v| *v > 0.0);
-    match (wall, floor) {
-        (Some(w), Some(f)) => parts.push(format!("Aufmaß Wand {} Boden {}", mm(w), mm(f))),
-        (Some(w), None) => parts.push(format!("Aufmaß Wand {}", mm(w))),
-        (None, Some(f)) => parts.push(format!("Aufmaß Boden {}", mm(f))),
-        (None, None) => {}
-    }
-    if op.params.get("finish").and_then(Value::as_bool) == Some(true) {
-        parts.push("Schlichtgang".to_owned());
-    }
-    parts.iter().map(|p| format!(" · {p}")).collect()
 }
 
 /// `job` ("Job"): shows the job's tree, posts a setup, makes a setup the current one, or edits a
@@ -1114,8 +1825,13 @@ pub(crate) struct JobInput {
     number: Option<usize>,
     /// `move`: where it goes, counted from 1.
     to: Option<usize>,
-    /// `rename`: its new name.
+    /// `rename`: the operation's new name; `copy` and `rename_job`: the job's.
     name: Option<String>,
+    /// `tool`: the job's tool the operation cuts with from now on.
+    tool: Option<u32>,
+    /// `machine`: the job's machine, by its name in the machine list; empty: none.
+    /// `setup_machine`: the setup's own; empty or `job`: the job's.
+    machine: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -1134,9 +1850,31 @@ pub(crate) enum JobKind {
     /// Opens operation `number`'s form filled with its fields and picks (the app only), so it is
     /// changed in place; its setup becomes the current one.
     Edit,
+    /// Operation `number` cuts with the job's tool `tool` from now on, when that tool is of a
+    /// kind the operation cuts with and the operation plans with it.
+    Tool,
+    /// Deletes the whole job from the design (one undo step, as every change).
+    Delete,
+    /// The job runs on machine `machine` of the machine list from now on (empty: on none); every
+    /// setup without a machine of its own takes its control.
+    Machine,
+    /// Setup `setup` runs on machine `machine` of the list from now on (empty or `job`: on the
+    /// job's), and takes its control.
+    #[serde(rename = "setup_machine")]
+    SetupMachine,
+    /// Copies the whole job (setups, operations, tools, machine) as a new job named `name`.
+    Copy,
+    /// Gives the job the name `name`.
+    #[serde(rename = "rename_job")]
+    RenameJob,
 }
 
 pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryError> {
+    match input.kind {
+        JobKind::Delete => return delete(host, &input.job),
+        JobKind::Copy | JobKind::RenameJob => return copy_job(host, &input.job, input.name.as_deref(), input.kind == JobKind::RenameJob),
+        _ => {}
+    }
     let mut job = load(host, &input.job)?;
     let s = job.setup_index(input.setup.as_deref())?;
     let count = job.setups[s].operations.len();
@@ -1148,6 +1886,8 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
             None => Err(refuse(field, "welche Bearbeitung? Gib ihre Nummer an")),
         }
     };
+    // Warnings of the plan a change made (a drill that only pre-drills its holes).
+    let mut warnings: Option<Value> = None;
     match input.kind {
         JobKind::List => return Ok(summary(&job)),
         JobKind::Post => return post_job(host, &job, s),
@@ -1193,9 +1933,157 @@ pub(crate) fn job(host: &mut dyn Host, input: JobInput) -> Result<Value, EntryEr
                 op.name = name;
             }
         }
+        JobKind::Tool => {
+            let i = index(input.number, "number")?;
+            let (params, planned) = with_tool(host, &job, s, i, input.tool)?;
+            let op = &mut job.setups[s].operations[i];
+            op.params = params;
+            // Holes named as FCam names them follow the drill: "… holes D8" or "… predrill D6 for
+            // holes D8", so a pre-drill shows in the tree; a name the user gave stays.
+            if op.entry == "model-holes" && op.name.contains(" holes D") {
+                op.name = planned.program.name.clone();
+            }
+            if let Some(w) = planned.extra.get("warnings") {
+                warnings = Some(w.clone());
+            }
+        }
+        JobKind::Machine => set_machine(host, &mut job, input.machine.as_deref())?,
+        JobKind::SetupMachine => set_setup_machine(host, &mut job, s, input.machine.as_deref())?,
+        JobKind::Delete | JobKind::Copy | JobKind::RenameJob => unreachable!("handled before the job is read"),
     }
     save(host, &job)?;
-    Ok(summary(&job))
+    let mut out = summary(&job);
+    if let Some(w) = warnings {
+        out["warnings"] = w;
+    }
+    Ok(out)
+}
+
+/// The machine of the machine list named `name` (any case); refused naming the machines there.
+pub(crate) fn machine_named(host: &mut dyn Host, name: &str) -> Result<crate::machines::MachineEntry, EntryError> {
+    let list = machines::load(host)?;
+    machines::find(&list, name).cloned().ok_or_else(|| refuse("machine", machines::missing(&list, name)))
+}
+
+/// Lets `job` run on machine `name` (empty or `keine`: on none); every setup without a machine of
+/// its own takes its control.
+fn set_machine(host: &mut dyn Host, job: &mut JobFile, name: Option<&str>) -> Result<(), EntryError> {
+    match name.map(str::trim).filter(|n| !n.is_empty() && !n.eq_ignore_ascii_case("keine")) {
+        None => job.machine = None,
+        Some(name) => {
+            let entry = machine_named(host, name)?;
+            if let Some(post) = &entry.machine.post {
+                for setup in job.setups.iter_mut().filter(|s| s.machine.is_none()) {
+                    setup.post.clone_from(post);
+                }
+            }
+            job.machine = Some(entry.machine.name.clone());
+            remember(job, entry);
+        }
+    }
+    Ok(())
+}
+
+/// Lets setup `s` run on machine `name` of the list (empty, `job` or `keine`: on the job's); it
+/// takes the control of the machine it runs on then.
+fn set_setup_machine(host: &mut dyn Host, job: &mut JobFile, s: usize, name: Option<&str>) -> Result<(), EntryError> {
+    let own = match name.map(str::trim).filter(|n| !n.is_empty() && !machines::follows_job(n)) {
+        Some(n) => Some(machine_named(host, n)?),
+        None => None,
+    };
+    let runs_on = match (&own, &job.machine) {
+        (Some(entry), _) => Some(entry.clone()),
+        (None, Some(m)) => Some(machine_named(host, m)?),
+        (None, None) => None,
+    };
+    let setup = job.setups.get_mut(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    setup.machine = own.map(|e| e.machine.name);
+    if let Some(post) = runs_on.as_ref().and_then(|e| e.machine.post.clone()) {
+        setup.post = post;
+    }
+    if let Some(entry) = runs_on {
+        remember(job, entry);
+    }
+    Ok(())
+}
+
+/// Operation `i` of setup `s`'s fields with tool `tool` of the job: refused when the job lacks
+/// that tool, when it is not of a kind the operation cuts with, or when the operation does not
+/// plan with it (a drill of another size than the holes, say).
+fn with_tool(host: &mut dyn Host, job: &JobFile, s: usize, i: usize, tool: Option<u32>) -> Result<(Map<String, Value>, crate::Planned), EntryError> {
+    let number = tool.ok_or_else(|| refuse("tool", "welches Werkzeug? Gib seine Nummer an"))?;
+    let setup = &job.setups[s];
+    let op = &setup.operations[i];
+    let found = job.tool_in(setup, number).ok_or_else(|| {
+        let have: Vec<String> = job.tools_of(setup).iter().map(|t| format!("T{}", t.number)).collect();
+        let there = if have.is_empty() { "keine Werkzeuge".to_owned() } else { have.join(", ") };
+        match job.runs_on(setup) {
+            Some(m) => refuse("tool", format!("weder der Job `{}` noch die Maschine `{m}` hat T{number}; „{}“ hat {there}", job.name, setup.name)),
+            None => refuse("tool", format!("der Job `{}` hat kein T{number}; er hat {there}", job.name)),
+        }
+    })?;
+    let kinds = tool_kinds(&op.entry, &op.params);
+    if !kinds.contains(&found.kind) {
+        let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
+        return Err(refuse("tool", format!("T{number} ist ein {}; „{}“ braucht {}", kind_name(found.kind), op.name, wanted.join(" oder "))));
+    }
+    let mut params = op.params.clone();
+    params.insert("tool_number".into(), json!(number));
+    let zero = setup_zero(host, job, s)?;
+    let planned = crate::toolpick::planned(host, job, s, zero, &op.entry, &params)
+        .map_err(|e| refuse("tool", format!("„{}“ plant mit T{number} nicht: {}", op.name, e.reason)))?;
+    Ok((params, planned))
+}
+
+/// `job` with `kind: copy` (or `rename_job`, then the old one goes): job `from` as a new job named
+/// `to`, with all its setups, operations, tools and machines; one undo step. A name another job of
+/// the design has (in any case) is refused.
+fn copy_job(host: &mut dyn Host, from: &str, to: Option<&str>, rename: bool) -> Result<Value, EntryError> {
+    let to = to.map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| refuse("name", "der neue Name des Jobs fehlt"))?;
+    job_file(to).map_err(|e| EntryError { field: "name".into(), ..e })?;
+    let mut job = load(host, from)?;
+    let old = job.name.clone();
+    let document = read_document(host)?;
+    let taken = document
+        .get(JOBS)
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(k, _)| k)
+        .find(|k| k.eq_ignore_ascii_case(to) && !(rename && k.as_str() == old));
+    if let Some(taken) = taken {
+        return Err(refuse("name", format!("diese Konstruktion hat schon einen Job `{taken}`")));
+    }
+    if to == old {
+        return Err(refuse("name", format!("der Job heißt schon `{old}`")));
+    }
+    job.name = to.to_owned();
+    if rename {
+        host.run(STORAGE_PATCH, json!({"patch": {JOBS: {old.as_str(): null}}}))?;
+    }
+    save(host, &job)?;
+    let mut reply = summary(&job);
+    reply[if rename { "renamed_from" } else { "copied_from" }] = json!(old);
+    Ok(reply)
+}
+
+/// `job` with `kind: delete`: the job `name` leaves the design, with all its setups, operations
+/// and tools. The design's other jobs, the tool library and the machines stay. A job FCam up to
+/// 0.13 kept as a file in the `cam` folder is not in the design; that file is deleted by hand.
+fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
+    let path = job_file(name)?;
+    let name = name.trim();
+    let document = read_document(host)?;
+    let jobs = document.get(JOBS).and_then(Value::as_object);
+    if !jobs.is_some_and(|jobs| jobs.contains_key(name)) {
+        return Err(refuse(
+            "job",
+            format!("diese Konstruktion hat keinen Job `{name}`; ein Job aus FCam bis 0.13 liegt als `cam/{path}` im Ordner und wird dort gelöscht"),
+        ));
+    }
+    host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: null}}}))?;
+    let rest: Vec<&String> = jobs.into_iter().flat_map(|jobs| jobs.keys()).filter(|k| k.as_str() != name).collect();
+    Ok(json!({"deleted": name, "jobs": rest}))
 }
 
 /// What operation `number`'s form opens with: its fields, its picks in place of the fields filled
@@ -1211,6 +2099,7 @@ pub(crate) fn form_params(job: &str, setup: &str, number: usize, op: &OperationR
             params.insert(key.clone(), value.clone());
         }
     }
+    crate::toolchoice::with_choice(&op.entry, &mut params);
     params.insert("job".into(), json!(job));
     params.insert("setup".into(), json!(setup));
     params.insert("add".into(), json!(true));
@@ -1242,7 +2131,20 @@ pub(crate) fn suggested_speeds(values: &Map<String, Value>) -> Option<(f64, f64,
 /// Job `name` from FCam's main document, checked; `None` when the document has none of that name.
 pub(crate) fn from_document(document: &Value, name: &str) -> Option<Result<JobFile, EntryError>> {
     let saved = document.get(JOBS)?.get(name)?;
-    Some(serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name)))
+    Some(from_saved(saved, name))
+}
+
+/// A job as the design keeps it. One of this version is read straight from the value (the
+/// panel's design-changed listener has 1,000,000 fuel for everything); an older one goes the
+/// long way through [`parse`], which upgrades it.
+pub(crate) fn from_saved(saved: &Value, name: &str) -> Result<JobFile, EntryError> {
+    let current =
+        saved.get("format").and_then(Value::as_str) == Some(FORMAT) && saved.get("version").and_then(Value::as_u64) == Some(u64::from(VERSION));
+    if current && let Ok(job) = JobFile::deserialize(saved) {
+        check(&job)?;
+        return Ok(job);
+    }
+    serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name))
 }
 
 /// The program name of setup `s`: the job's name, with the setup's when the job has several.
@@ -1287,7 +2189,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     let mut listed = Vec::new();
     let mut canned: Option<(bool, usize)> = None;
     // The stock is checked against the model as it is now, and gives a stock zero its corner.
-    let shape = if needs_stock(setup.stock.kind, setup.zero.mode) { Some(setup_stock(host, job, s)?) } else { None };
+    let shape = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
     let zero = zero::current_with(host, &setup.zero, shape.as_ref())?;
     // What the setup sheet lists beside the program: every operation, the skipped ones too.
     let mut sheet_operations = Vec::new();
@@ -1331,7 +2233,8 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
                 None => canned = Some((c, number)),
             }
         }
-        let alone = Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset };
+        let alone =
+            Program { name: op.name.clone(), operations: planned.program.operations.clone(), work_offset: setup.work_offset, ..Default::default() };
         let seconds = estimate(&alone, &TimeModel::default()).map_err(|e| at(e.into()))?.total;
         let tools: Vec<u32> = planned.program.operations.iter().map(|o| o.tool.number).collect();
         let mut lowest: Option<f64> = None;
@@ -1372,16 +2275,60 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     if operations.is_empty() {
         return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
-    let program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset };
+    let mut program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset, ..Default::default() };
+    // On the setup's machine: within its travel, spindle and feed, in its ending and folder.
+    let machine = match job.runs_on(setup) {
+        Some(name) => {
+            let whose = if setup.machine.is_some() { format!("`{}`", setup.name) } else { format!("der Job `{}`", job.name) };
+            let entry = machine_named(host, name).map_err(|e| EntryError { reason: format!("{whose} läuft auf `{name}`: {}", e.reason), ..e })?;
+            crate::machines::check_program(&entry, &program)?;
+            // Its own moves out of the work: before each tool change and the park position at the
+            // end, written in its control's language (FCam 0.49.0).
+            if !(entry.machine.tool_change_macro.is_empty() && entry.machine.park_macro.is_empty()) {
+                let language = |p: Option<&str>| p.and_then(Post::builtin).map(|p| p.language);
+                if language(entry.machine.post.as_deref()) != language(Some(&setup.post)) {
+                    return Err(refuse(
+                        "post",
+                        format!(
+                            "{whose} schreibt für {}, die Makros der Maschine `{}` sind für {}; stelle die Steuerung der Aufspannung auf die der Maschine",
+                            setup.post,
+                            entry.machine.name,
+                            entry.machine.post.as_deref().unwrap_or_default()
+                        ),
+                    ));
+                }
+                program.tool_change_macro = entry.machine.tool_change_macro.clone();
+                program.park_macro = entry.machine.park_macro.clone();
+            }
+            Some(entry)
+        }
+        None => None,
+    };
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
-    let file = program_file(job, s);
+    let mut file = program_file(job, s);
+    if let Some(ending) = machine.as_ref().and_then(|m| m.program_ending.as_deref()) {
+        let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
+        file = format!("{stem}.{ending}");
+    }
+    if let Some(entry) = &machine {
+        result["machine"] = json!(entry.machine.name);
+        if let Ok(folder) = crate::machines::program_folder(entry) {
+            result["machine_folder"] = json!(folder);
+        }
+        // Taken out again before the reply: where the program and its sheet are also written.
+        match crate::machines::copy_to(entry) {
+            Some(crate::machines::CopyTo::Cam(folder)) => result[COPY_TO] = json!({"cam": folder}),
+            Some(crate::machines::CopyTo::Path(folder)) => result[COPY_TO] = json!({"path": folder}),
+            None => {}
+        }
+    }
     // The sheet: the tools in the order the program first uses them, the stock as it resolves now
     // (a job without a model has none to show).
     let mut used: Vec<&Tool> = Vec::new();
     for o in sheet_operations.iter().filter(|o| !o.skip) {
         for n in &o.tools {
             if !used.iter().any(|t| t.number == *n)
-                && let Some(t) = job.tools.iter().find(|t| t.number == *n)
+                && let Some(t) = job.tool_in(setup, *n)
             {
                 used.push(t);
             }
@@ -1422,11 +2369,14 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
 
 /// The key a posted job's setup sheet travels under from [`post_job`] to the file it is written to.
 pub(crate) const SHEET_HTML: &str = "sheet_html";
+/// The key the machine's own program folder travels under from [`post_job`] to the writes:
+/// `{"cam": folder}` or `{"path": folder}` (see [`crate::machines::CopyTo`]).
+pub(crate) const COPY_TO: &str = "copy_to";
 /// Chord error for arcs when the sheet looks for the lowest point and the travel (mm).
 const SHEET_TOLERANCE: f64 = 0.05;
 
 /// A post's name as the controller spells it.
-fn post_label(post: &str) -> &str {
+pub(crate) fn post_label(post: &str) -> &str {
     match post {
         "centroid" => "Centroid",
         "fanuc" => "Fanuc",
@@ -1442,7 +2392,37 @@ fn post_label(post: &str) -> &str {
 }
 
 /// A length for the tree: at most three decimals, no trailing zeros, a decimal comma.
+///
+/// Written with whole numbers: Rust's `{:.3}` takes about 10,000 fuel a number in WebAssembly,
+/// and the panel's design-changed listener has 1,000,000 for all its rows. Rounds as `{:.3}` does
+/// (to the nearest thousandth); `mm_matches_the_formatter` checks it.
 pub(crate) fn mm(v: f64) -> String {
+    let scaled = v * 1000.0;
+    // A product that lands on a half may come from a number just above or below it: the
+    // formatter, which rounds the number itself, decides those (rare) ones.
+    if !scaled.is_finite() || scaled.abs() >= 1.0e15 || (scaled - scaled.trunc()).abs() == 0.5 {
+        return mm_formatted(v);
+    }
+    let milli = scaled.round();
+    // Exact below 2^53; the bound above keeps it there.
+    #[allow(clippy::cast_possible_truncation)]
+    let milli = milli as i64;
+    let (whole, frac) = (milli.unsigned_abs() / 1000, milli.unsigned_abs() % 1000);
+    let mut text = String::with_capacity(12);
+    if milli < 0 {
+        text.push('-');
+    }
+    text.push_str(&whole.to_string());
+    if frac > 0 {
+        text.push(',');
+        let digits = format!("{frac:03}");
+        text.push_str(digits.trim_end_matches('0'));
+    }
+    text
+}
+
+/// [`mm`] through Rust's formatter, for numbers too large for whole thousandths.
+pub(crate) fn mm_formatted(v: f64) -> String {
     let text = format!("{:.3}", v);
     let text = text.trim_end_matches('0').trim_end_matches('.');
     let text = if text == "-0" { "0" } else { text };
@@ -1452,6 +2432,10 @@ pub(crate) fn mm(v: f64) -> String {
 /// A setup's stock in one line, for the tree.
 fn stock_label(stock: &StockSetup) -> String {
     let shape = match stock.kind {
+        StockKind::ModelBox if stock.sides.is_some() => {
+            let each: Vec<String> = crate::stock::SIDE_LABELS.iter().zip(stock.margins()).map(|(side, m)| format!("{side} {}", mm(m))).collect();
+            format!("Kasten um das Modell + Zugabe je Seite ({} mm)", each.join(", "))
+        }
         StockKind::ModelBox if stock.margin > 0.0 => format!("Kasten um das Modell + {} mm", mm(stock.margin)),
         StockKind::ModelBox => "Kasten um das Modell".to_owned(),
         StockKind::Box => {
@@ -1474,6 +2458,7 @@ fn zero_note(zero: &ZeroSetup) -> String {
     let which = match zero.mode {
         ZeroMode::ModelBox => "Modellkasten",
         ZeroMode::StockBox => "Rohteilkasten",
+        ZeroMode::PerAxis => "je Achse",
         ZeroMode::ModelOrigin | ZeroMode::Point | ZeroMode::Axes => return String::new(),
     };
     let side = |s: BoxSide| match s {
@@ -1482,6 +2467,15 @@ fn zero_note(zero: &ZeroSetup) -> String {
         BoxSide::Max => "max",
     };
     let c = zero.corner;
+    if zero.mode == ZeroMode::PerAxis {
+        let axis = |i: usize, s: BoxSide| match zero.from[i] {
+            AxisFrom::Stock => format!("Rohteil {}", side(s)),
+            AxisFrom::Model => format!("Modell {}", side(s)),
+            AxisFrom::Value => "gewählt".to_owned(),
+        };
+        let follows = if zero.follows && zero.uses_box() { ", folgt" } else { "" };
+        return format!(" ({which}: X {}, Y {}, Z {}{follows})", axis(0, c.x), axis(1, c.y), axis(2, c.z));
+    }
     let follows = match (zero.follows, zero.mode) {
         (false, _) => "",
         (true, ZeroMode::StockBox) => ", folgt dem Rohteil",
@@ -1494,13 +2488,17 @@ fn zero_note(zero: &ZeroSetup) -> String {
 /// controller, work offset and zero, the tools its operations use and its operations in order,
 /// then the job's tools.
 pub(crate) fn tree(job: &JobFile) -> Vec<String> {
-    let mut lines = vec![format!("Job „{}“", job.name)];
+    let mut lines = vec![match &job.machine {
+        Some(m) => format!("Job „{}“ · Maschine {m}", job.name),
+        None => format!("Job „{}“", job.name),
+    }];
     for (i, setup) in job.setups.iter().enumerate() {
         let last = i + 1 == job.setups.len() && job.tools.is_empty();
         let (branch, stem) = if last { ("└─", "   ") } else { ("├─", "│  ") };
         let current = if setup.name == job.current { " (aktuell)" } else { "" };
         let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
-        lines.push(format!("{branch} {}{current} · {} · {offset}", setup.name, post_label(&setup.post)));
+        let machine = setup.machine.as_ref().map(|m| format!(" · Maschine {m}")).unwrap_or_default();
+        lines.push(format!("{branch} {}{current} · {}{machine} · {offset}", setup.name, post_label(&setup.post)));
         let [x, y, z] = setup.zero.at;
         lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)));
         if !setup.orientation.is_default() {
@@ -1557,6 +2555,7 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
     // The token first: the data below is what the design was at this revision.
     let design = if input.data { host.design_token() } else { None };
     let document = read_document(host)?;
+    let machine_list = machines::load(host);
     let jobs = document.get(JOBS).and_then(Value::as_object).filter(|jobs| !jobs.is_empty());
     let mut lines = Vec::new();
     let mut job_data = Vec::new();
@@ -1569,7 +2568,10 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
                 }
                 let parsed = serde_json::to_vec(saved).map_err(|e| refuse("job", e.to_string())).and_then(|bytes| parse(&bytes, name));
                 match parsed {
-                    Ok(job) => {
+                    Ok(mut job) => {
+                        if let Ok(list) = &machine_list {
+                            attach(&mut job, list);
+                        }
                         lines.extend(tree(&job));
                         job_data.push(job_data_of(&job));
                     }
@@ -1592,7 +2594,7 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
             for (i, t) in lib.tools.iter().enumerate() {
                 lines.push(format!("{} {}", if i + 1 == lib.tools.len() { "└─" } else { "├─" }, tool_line(t)));
             }
-            json!({"tools": lib.tools.iter().map(|t| tool_data(t, None)).collect::<Vec<_>>()})
+            json!({"tools": lib.tools.iter().map(|t| tool_data(t, Owner::Library)).collect::<Vec<_>>()})
         }
         Err(e) => {
             lines.push(format!("└─ nicht lesbar: {}", e.reason));
@@ -1601,17 +2603,28 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
     };
     lines.push(String::new());
     lines.push(format!("Maschinen (`cam/{}`)", crate::machines::MACHINES_FILE));
-    let machines = match crate::machines::load(host) {
+    let machines = match &machine_list {
         Ok(list) if list.machines.is_empty() => {
             lines.push("└─ keine Maschinen".to_owned());
             json!({"machines": []})
         }
         Ok(list) => {
             for (i, m) in list.machines.iter().enumerate() {
-                lines.push(format!("{} {}", if i + 1 == list.machines.len() { "└─" } else { "├─" }, machine_line(m)));
+                let last = i + 1 == list.machines.len();
+                lines.push(format!("{} {}", if last { "└─" } else { "├─" }, machine_line(m)));
+                let stem = if last { "   " } else { "│  " };
+                for (k, t) in m.tools.iter().enumerate() {
+                    lines.push(format!("{stem}{} {}", if k + 1 == m.tools.len() { "└─" } else { "├─" }, tool_line(t)));
+                }
             }
-            let rows: Vec<Value> =
-                list.machines.iter().map(|m| json!({"name": m.machine.name, "line": machine_line(m), "form": crate::machines::form(m)})).collect();
+            let rows: Vec<Value> = list
+                .machines
+                .iter()
+                .map(|m| {
+                    let tools: Vec<Value> = m.tools.iter().map(|t| tool_data(t, Owner::Machine(&m.machine.name))).collect();
+                    json!({"name": m.machine.name, "line": machine_line(m), "form": machines::form(m), "tools": tools})
+                })
+                .collect();
             json!({"machines": rows})
         }
         Err(e) => {
@@ -1622,7 +2635,8 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
     if !input.data {
         return Ok(json!({"Übersicht": lines}));
     }
-    let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines});
+    let mut data = json!({"format": OVERVIEW_DATA, "version": 1, "design": design, "jobs": job_data, "library": library, "machines": machines,
+        "new_operations": new_operation_tools(), "sketches": sketch_rows(host)});
     if let Some(request) = &input.paths {
         data["paths"] = crate::preview::paths_data(host, request);
     }
@@ -1632,15 +2646,55 @@ pub(crate) fn overview(host: &mut dyn Host, input: OverviewInput) -> Result<Valu
 /// The name of the overview's data, for the FCam window, which checks it before reading on.
 pub(crate) const OVERVIEW_DATA: &str = "fcam-overview";
 
+/// The design's sketches, each with its name and how many curves and closed profiles it has, for
+/// the FCam window to offer as the sketch of a new operation. A design FCam cannot read them from
+/// gives none, not an error.
+fn sketch_rows(host: &mut dyn Host) -> Value {
+    let Ok(reply) = host.run("document.inspect", json!({"bodies": "names", "timeline": false})) else { return json!([]) };
+    let rows: Vec<Value> = reply
+        .get("sketches")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let name = s.get("name").and_then(Value::as_str).filter(|n| !n.is_empty())?;
+            let count = |key: &str| s.get(key).and_then(Value::as_u64).unwrap_or(0);
+            Some(json!({"name": name, "curves": count("curves"), "profiles": count("profiles")}))
+        })
+        .collect();
+    Value::Array(rows)
+}
+
+/// The bore kinds of `model-bore` (its `kind` field), each cut with its own tool kind.
+const BORE_KINDS: &[&str] = &["helix", "thread", "tap"];
+
+/// For each operation entry, the tool kinds a new operation of it cuts with, each with the
+/// fields its form opens with for a tool of that kind (`model-bore`: the bore kind), so the FCam
+/// window offers the job's tools that suit and greys the others.
+fn new_operation_tools() -> Value {
+    let mut out = Map::new();
+    for entry in crate::OPERATION_ENTRIES {
+        let variants: Vec<Map<String, Value>> = if *entry == "model-bore" {
+            BORE_KINDS.iter().map(|k| Map::from_iter([("kind".to_owned(), json!(k))])).collect()
+        } else {
+            vec![Map::new()]
+        };
+        let rows: Vec<Value> =
+            variants.iter().flat_map(|set| tool_kinds(entry, set).iter().map(move |k| json!({"kind": kind_name(*k), "set": set}))).collect();
+        out.insert((*entry).to_owned(), Value::Array(rows));
+    }
+    Value::Object(out)
+}
+
 /// One tool as the overview's data: its number and kind, the line the tree shows, and the fields
-/// the `tool` form opens with to change it (of job `job`, or of the library).
-fn tool_data(t: &Tool, job: Option<&str>) -> Value {
-    json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t), "form": tool_form(t, job)})
+/// the `tool` form opens with to change it where it is kept (`owner`).
+fn tool_data(t: &Tool, owner: Owner) -> Value {
+    json!({"number": t.number, "kind": kind_name(t.kind), "line": tool_line(t), "form": tool_form(t, owner)})
 }
 
 /// A setup as a fully prefilled `setup` form. Unlike the manifest defaults, these values are the
 /// existing job's state, so applying an unrelated edit cannot reset its control or work offset.
-fn setup_form(job: &str, setup: &Setup) -> Value {
+pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     let mut form = Map::new();
     form.insert("job".into(), json!(job));
     form.insert("name".into(), json!(setup.name.clone()));
@@ -1650,19 +2704,34 @@ fn setup_form(job: &str, setup: &Setup) -> Value {
         form.insert("zero_y".into(), json!(setup.zero.at[1]));
         form.insert("zero_z".into(), json!(setup.zero.at[2]));
     }
-    if is_box(setup.zero.mode) {
+    if setup.zero.mode == ZeroMode::PerAxis {
+        for (i, (from, at)) in ["zero_from_x", "zero_from_y", "zero_from_z"].into_iter().zip(["zero_x", "zero_y", "zero_z"]).enumerate() {
+            form.insert(from.into(), json!(setup.zero.from[i]));
+            if setup.zero.from[i] == AxisFrom::Value {
+                form.insert(at.into(), json!(setup.zero.at[i]));
+            }
+        }
+    }
+    if setup.zero.uses_box() {
         form.insert("box_x".into(), json!(setup.zero.corner.x));
         form.insert("box_y".into(), json!(setup.zero.corner.y));
         form.insert("box_z".into(), json!(setup.zero.corner.z));
     }
     form.insert("follows".into(), json!(setup.zero.follows));
     form.insert("post".into(), json!(setup.post.clone()));
+    if let Some(machine) = &setup.machine {
+        form.insert("machine".into(), json!(machine));
+    }
     form.insert("work_offset".into(), json!(setup.work_offset.unwrap_or(0)));
     form.insert("coolant".into(), json!(setup.coolant));
     form.insert("orientation".into(), json!(setup.orientation));
     let stock = &setup.stock;
     form.insert("stock_kind".into(), json!(stock.kind));
     form.insert("stock_margin".into(), json!(stock.margin));
+    form.insert("stock_margin_sides".into(), json!(stock.sides.is_some()));
+    for (field, value) in STOCK_SIDE_FIELDS.iter().zip(stock.margins()) {
+        form.insert((*field).into(), json!(value));
+    }
     form.insert("stock_min_x".into(), json!(stock.min[0]));
     form.insert("stock_min_y".into(), json!(stock.min[1]));
     form.insert("stock_min_z".into(), json!(stock.min[2]));
@@ -1676,7 +2745,13 @@ fn setup_form(job: &str, setup: &Setup) -> Value {
     form.insert("stock_base".into(), json!(stock.base));
     form.insert("stock_height".into(), json!(stock.height));
     form.insert("stock_body".into(), json!(stock.body.clone()));
-    form.insert("stock_material".into(), json!(stock.material.clone()));
+    // The form offers the standard groups and "kein Werkstoff" only (FCam 0.49.4); a library's own
+    // group is left out, so the field stays empty and the stored material stays as it is.
+    if stock.material.is_empty() {
+        form.insert("stock_material".into(), json!(NO_MATERIAL));
+    } else if fcam_core::MATERIALS.contains(&stock.material.as_str()) {
+        form.insert("stock_material".into(), json!(stock.material.clone()));
+    }
     // An empty field is left out ("leer: wie bisher"): the app's form takes no null for a number.
     form.retain(|_, v| !v.is_null());
     Value::Object(form)
@@ -1691,8 +2766,17 @@ fn job_data_of(job: &JobFile) -> Value {
         .map(|setup| {
             let [x, y, z] = setup.zero.at;
             let offset = setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n)));
-            let mut about =
-                vec![post_label(&setup.post).to_owned(), offset, format!("Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero))];
+            let mut about = Vec::new();
+            match (&setup.machine, &job.machine) {
+                (Some(m), _) => about.push(format!("Maschine {m}")),
+                (None, Some(m)) => about.push(format!("Maschine {m} (vom Job)")),
+                (None, None) => {}
+            }
+            about.extend([
+                post_label(&setup.post).to_owned(),
+                offset,
+                format!("Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)),
+            ]);
             if !setup.orientation.is_default() {
                 about.push(setup.orientation.label().to_owned());
             }
@@ -1709,16 +2793,33 @@ fn job_data_of(job: &JobFile) -> Value {
                         "name": op.name,
                         "entry": op.entry,
                         "tool": op_tool(op),
+                        "kinds": tool_kinds(&op.entry, &op.params).iter().map(|k| kind_name(*k)).collect::<Vec<_>>(),
                         "skip": op.skip,
                         "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
                         "form": form_params(&job.name, &setup.name, n + 1, op),
                     })
                 })
                 .collect();
-            json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup), "operations": operations})
+            // The tools it cuts with, each where it is kept: its machine's tool set or the job.
+            let machine = job.machine_of(setup).map(|m| m.machine.name.as_str());
+            let tools: Vec<Value> = job
+                .tools_of(setup)
+                .into_iter()
+                .map(|t| {
+                    let from = match machine {
+                        Some(m) if job.in_machine_set(setup, t.number) => Owner::Machine(m),
+                        _ => Owner::Job(&job.name),
+                    };
+                    let mut row = tool_data(t, from);
+                    row["from"] = json!(if matches!(from, Owner::Machine(_)) { "machine" } else { "job" });
+                    row
+                })
+                .collect();
+            json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup),
+                "machine": setup.machine, "runs_on": job.runs_on(setup), "tools": tools, "operations": operations})
         })
         .collect();
-    json!({"name": job.name, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Some(&job.name))).collect::<Vec<_>>()})
+    json!({"name": job.name, "machine": job.machine, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Owner::Job(&job.name))).collect::<Vec<_>>()})
 }
 
 /// One machine of the list in the overview: kind, travel, spindle, feed and post.
@@ -1753,13 +2854,18 @@ pub(crate) fn summary(job: &JobFile) -> Value {
         .map(|(i, op)| json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": op_tool(op), "skip": op.skip}))
         .collect();
     let setup = current.map(
-        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "stock": s.stock}),
+        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "stock": s.stock}),
     );
-    let setups: Vec<Value> = job.setups.iter().map(|s| json!({"name": s.name, "post": s.post, "operations": s.operations.len()})).collect();
+    let setups: Vec<Value> = job
+        .setups
+        .iter()
+        .map(|s| json!({"name": s.name, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "operations": s.operations.len()}))
+        .collect();
     json!({
         "tree": tree(job),
         "job": job.name,
         "current": job.current,
+        "machine": job.machine,
         "setup": setup,
         "operations": operations,
         "setups": setups,

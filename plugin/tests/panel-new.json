@@ -1,0 +1,7 @@
+{
+  "entry": "panel-new",
+  "description": "Ein neuer Job öffnet sein Formular nur in der App; ein Skript bekommt die Absage.",
+  "design": "fixtures/platte-job.sc",
+  "params": {"panel": "jobs", "event": "press", "path": "panel-new"},
+  "expect": {"error": "interactive_required"}
+}

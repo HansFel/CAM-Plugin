@@ -5,11 +5,15 @@
 //! fastest feed, power, post, the plasma torch data and the folder its programs go to. A missing
 //! file is an empty list, so the first `machine` call creates it.
 //!
+//! Each machine also keeps its tool set (FCam 0.39 on): the tools in its magazine by number. A
+//! setup that runs on the machine cuts with them; a tool of the job's own stands in for a number
+//! the machine has no tool for.
+//!
 //! A program is checked against its machine before it is written ([`check_program`]): the spindle
 //! speed and every feed through [`Machine::overload`], and how far an operation reaches through
 //! [`fcam_core::reach`]. Refusals name the operation, what it asks for and the machine's limit.
 
-use fcam_core::{MAX_MACHINE_NAME, Machine, MachineKind, Move, Overload, Post, Program, ToolKind, reach};
+use fcam_core::{MAX_MACHINE_NAME, Machine, MachineKind, Move, Overload, Post, Program, Tool, ToolKind, reach};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -22,12 +26,17 @@ pub(crate) const MACHINES_FILE: &str = "maschinen.fcam-machines.json";
 pub(crate) const MAX_MACHINES: usize = 100;
 
 const FORMAT: &str = "fcam-machines";
-/// 1: one row per machine, the machine as `fcam_core::Machine`.
-const VERSION: u32 = 1;
+/// 1: one row per machine, the machine as `fcam_core::Machine`; 2: a machine may keep its tool
+/// set (`tools`). A list without tool sets is still written as version 1.
+const VERSION: u32 = 2;
+/// Most tools in one machine's tool set.
+pub(crate) const MAX_MACHINE_TOOLS: usize = 100;
 /// The host writes at most 1 MiB per call.
 const MAX_BYTES: usize = 1024 * 1024;
 /// Longest program folder name.
 const MAX_FOLDER: usize = 64;
+/// The longest whole program folder path.
+const MAX_PATH: usize = 240;
 /// Longest program ending.
 const MAX_ENDING: usize = 16;
 /// Largest travel, speed or feed (mm, 1/min, mm/min); `Machine::validate`'s own limit.
@@ -50,25 +59,38 @@ pub(crate) const MACHINE_KEYS: &[&str] = &[
     "post",
     "folder",
     "program_ending",
+    "tool_change_macro",
+    "park_macro",
     "kerf",
     "torch_feed",
     "pierce_height",
     "cut_height",
     "pierce_delay",
+    "copy_from",
     "remove",
 ];
+
+/// What a setup's or the `setup` form's machine field says to follow the job's machine.
+pub(crate) fn follows_job(name: &str) -> bool {
+    let name = name.trim();
+    ["job", "wie job", "keine", "-"].iter().any(|n| name.eq_ignore_ascii_case(n))
+}
 
 /// One row of the list: the machine and where its programs go.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MachineEntry {
     pub(crate) machine: Machine,
-    /// The sub-folder of `cam/programme/` its programs are written to; default: its name.
+    /// Its own program folder: a folder in `cam` (each program and its sheet are also written
+    /// there) or a whole path (FCam-Fenster writes them there); none: only `cam` itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) folder: Option<String>,
     /// The ending its programs get; default: the post's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) program_ending: Option<String>,
+    /// Its tool set: the tools in its magazine, by number (FCam 0.39 on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tools: Vec<Tool>,
 }
 
 /// The machine list as it is saved.
@@ -102,10 +124,14 @@ pub(crate) struct MachineInput {
     power: Option<f64>,
     /// A built-in post; empty: `plasma` for a plasma table, else `linuxcnc`.
     post: Option<String>,
-    /// The sub-folder of `cam/programme/` its programs go to; empty: its name.
+    /// Its own program folder, a folder in `cam` or a whole path; empty: none.
     folder: Option<String>,
     /// The ending its programs get; empty: the post's.
     program_ending: Option<String>,
+    /// Lines before each tool change, separated by `|` (`G53 G0 Z0`); empty: none.
+    tool_change_macro: Option<String>,
+    /// Lines at the end of the program, separated by `|`: its park position; empty: none.
+    park_macro: Option<String>,
     /// Plasma only: the kerf width (mm).
     kerf: Option<f64>,
     /// Plasma only: the cutting feed (mm/min).
@@ -116,6 +142,8 @@ pub(crate) struct MachineInput {
     cut_height: Option<f64>,
     /// Plasma only: the wait at the pierce height (s).
     pierce_delay: Option<f64>,
+    /// Adds `name` as a copy of this machine, with its tool set; the other fields stay unused.
+    copy_from: Option<String>,
     #[serde(default)]
     remove: bool,
 }
@@ -134,17 +162,20 @@ pub(crate) fn load(host: &mut dyn Host) -> Result<MachineList, EntryError> {
         Ok(bytes) => bytes,
         // SolidCraft answers a read of a missing file with "no such file" on `path`; only that
         // answer means "no list yet". Any other read error stays an error.
-        Err(e) if is_missing(&e) => return Ok(MachineList { format: FORMAT.into(), version: VERSION, machines: Vec::new() }),
+        Err(e) if is_missing(&e) => return Ok(MachineList { format: FORMAT.into(), version: 1, machines: Vec::new() }),
         Err(e) => return Err(e),
     };
     parse(&bytes)
 }
 
-/// Writes the list as pretty JSON with LF; a list that does not pass [`check`] is not written.
+/// Writes the list as pretty JSON with LF; a list that does not pass [`check`] is not written. A
+/// list without tool sets is written as version 1, so an FCam before 0.39 still reads it.
 pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryError> {
     check(list)?;
+    let mut list = list.clone();
+    list.version = if list.machines.iter().any(|m| !m.tools.is_empty()) { VERSION } else { 1 };
     let mut text =
-        serde_json::to_string_pretty(list).map_err(|e| refuse("machine", format!("die Maschinenliste lässt sich nicht schreiben: {e}")))?;
+        serde_json::to_string_pretty(&list).map_err(|e| refuse("machine", format!("die Maschinenliste lässt sich nicht schreiben: {e}")))?;
     text.push('\n');
     if text.len() > MAX_BYTES {
         return Err(refuse("machine", "die Maschinenliste wäre größer als 1 MiB"));
@@ -156,6 +187,12 @@ pub(crate) fn save(host: &mut dyn Host, list: &MachineList) -> Result<(), EntryE
 pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value, EntryError> {
     let mut list = load(host)?;
     let name = checked_name(&input.name)?;
+    if let Some(source) = input.copy_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if input.remove {
+            return Err(refuse("copy_from", "kopieren und entfernen gehen nicht zusammen"));
+        }
+        return copy(host, list, source, name);
+    }
     if input.remove {
         let before = list.machines.len();
         list.machines.retain(|entry| entry.machine.name != name);
@@ -168,13 +205,18 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
         if existing.is_none() && list.machines.len() >= MAX_MACHINES {
             return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
         }
+        if existing.is_none() {
+            check_new_name(&list, &entry.machine.name)?;
+        }
         match existing {
             Some(i) => {
-                // The entry has no fields for a rotary axis: a changed machine of the same kind keeps its own.
+                // The entry has no fields for a rotary axis or the tool set: a changed machine
+                // keeps its own (the axis only while it stays of the same kind).
                 let mut entry = entry;
                 if list.machines[i].machine.kind == entry.machine.kind {
                     entry.machine.a = list.machines[i].machine.a;
                 }
+                entry.tools = std::mem::take(&mut list.machines[i].tools);
                 list.machines[i] = entry;
             }
             None => list.machines.push(entry),
@@ -183,6 +225,83 @@ pub(crate) fn machine(host: &mut dyn Host, input: MachineInput) -> Result<Value,
     }
     save(host, &list)?;
     Ok(summary(&list))
+}
+
+/// A name a new machine may take: none of the list's in any case, and none of the words a setup's
+/// machine field takes for "as the job".
+fn check_new_name(list: &MachineList, name: &str) -> Result<(), EntryError> {
+    if follows_job(name) {
+        return Err(refuse("name", format!("`{name}` heißt im Feld „Maschine“ einer Aufspannung „wie der Job“; wähle einen anderen Namen")));
+    }
+    if let Some(m) = list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name)) {
+        return Err(refuse("name", format!("die Maschinenliste hat schon `{}`", m.machine.name)));
+    }
+    Ok(())
+}
+
+/// Adds `name` as a copy of machine `source` with its tool set, its folder and its ending.
+fn copy(host: &mut dyn Host, mut list: MachineList, source: &str, name: String) -> Result<Value, EntryError> {
+    let from = find(&list, source).cloned().ok_or_else(|| refuse("copy_from", missing(&list, source)))?;
+    if list.machines.len() >= MAX_MACHINES {
+        return Err(refuse("name", format!("die Maschinenliste hält höchstens {MAX_MACHINES} Maschinen")));
+    }
+    check_new_name(&list, &name)?;
+    let mut entry = from;
+    entry.machine.name = name;
+    program_folder(&entry)?;
+    list.machines.push(entry);
+    list.machines.sort_by(|a, b| a.machine.name.cmp(&b.machine.name));
+    save(host, &list)?;
+    Ok(summary(&list))
+}
+
+/// The machine of the list named `name`, in any case.
+pub(crate) fn find<'a>(list: &'a MachineList, name: &str) -> Option<&'a MachineEntry> {
+    list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(name.trim()))
+}
+
+/// That the list has no machine `name`, naming those it has.
+pub(crate) fn missing(list: &MachineList, name: &str) -> String {
+    let names: Vec<String> = list.machines.iter().map(|m| format!("`{}`", m.machine.name)).collect();
+    let there =
+        if names.is_empty() { "sie ist leer; lege Maschinen mit „Maschine“ an".to_owned() } else { format!("sie hat {}", names.join(", ")) };
+    format!("die Maschinenliste hat keine Maschine `{}`; {there}", name.trim())
+}
+
+/// The `machine` dialog's hook: on `name`, the machines there are and whether the name is one of
+/// them (Run changes it) or new (Run adds it). A name of the list also gives that machine's values
+/// as the other fields' defaults, so typing it loads the machine; the app keeps a field the user
+/// edited. A list FCam can't read gives nothing.
+pub(crate) fn dialog_fields(host: &mut dyn Host, values: &serde_json::Map<String, Value>) -> serde_json::Map<String, Value> {
+    let mut reply = serde_json::Map::new();
+    let Ok(list) = load(host) else { return reply };
+    let names: Vec<&str> = list.machines.iter().map(|m| m.machine.name.as_str()).collect();
+    let there = if names.is_empty() { "noch keine Maschine angelegt".to_owned() } else { format!("vorhanden: {}", names.join(", ")) };
+    let typed = values.get("name").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    let found = list.machines.iter().find(|m| m.machine.name.eq_ignore_ascii_case(typed));
+    let text = match (typed.is_empty(), found) {
+        (true, _) => format!("{there}; ein neuer Name legt eine neue Maschine an"),
+        (false, Some(m)) if values.get("remove") == Some(&Value::Bool(true)) => format!("entfernt „{}“; {there}", m.machine.name),
+        (false, Some(m)) => format!("„{}“ gibt es: Ausführen ändert sie; {there}", m.machine.name),
+        (false, None) => format!("neue Maschine „{typed}“; {there}"),
+    };
+    let mut text = text;
+    if text.len() > 1000 {
+        let mut end = 1000;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    reply.insert("name".into(), json!({"hint": text}));
+    if let Some(Value::Object(form)) = found.map(form) {
+        for (key, value) in form {
+            if key != "name" {
+                reply.insert(key, json!({"default": value}));
+            }
+        }
+    }
+    reply
 }
 
 /// The fields the `machine` form opens with to change `entry`; `null` for a lathe, which the form
@@ -209,6 +328,8 @@ pub(crate) fn form(entry: &MachineEntry) -> Value {
         ("post", m.post.as_ref().map(|p| json!(p))),
         ("folder", entry.folder.as_ref().map(|f| json!(f))),
         ("program_ending", entry.program_ending.as_ref().map(|e| json!(e))),
+        ("tool_change_macro", (!m.tool_change_macro.is_empty()).then(|| json!(m.tool_change_macro.join(" | ")))),
+        ("park_macro", (!m.park_macro.is_empty()).then(|| json!(m.park_macro.join(" | ")))),
     ];
     for (key, value) in optional {
         if let Some(v) = value {
@@ -233,6 +354,7 @@ pub(crate) fn form(entry: &MachineEntry) -> Value {
 /// The checked folder a machine's programs are written to: its own, else its name.
 pub(crate) fn program_folder(entry: &MachineEntry) -> Result<String, EntryError> {
     match &entry.folder {
+        Some(folder) if is_full_path(folder) => checked_path(folder),
         Some(folder) => checked_folder(folder, "folder", "der Programmordner"),
         None => checked_folder(&entry.machine.name, "name", "der Name der Maschine (der Programmordner)"),
     }
@@ -241,7 +363,6 @@ pub(crate) fn program_folder(entry: &MachineEntry) -> Result<String, EntryError>
 /// Checks a setup's `program` against its machine before the program is written: the kind fits,
 /// the spindle speed and every feed are within the machine's, and each operation stays inside
 /// the travel. The refusals name the operation (number and name), the value wanted and the limit.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn check_program(entry: &MachineEntry, program: &Program) -> Result<(), EntryError> {
     let machine = &entry.machine;
     machine.validate().map_err(|e| refuse("machine", format!("die Maschine `{}` ist so nicht gültig: {e}", machine.name)))?;
@@ -374,10 +495,14 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
             None
         }
     };
+    machine.tool_change_macro = input.tool_change_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
+    machine.park_macro = input.park_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
     check_limits(&machine)?;
     check_torch(&machine)?;
+    check_macros(&machine)?;
     machine.validate().map_err(|e| refuse("name", format!("die Maschine ist so nicht gültig: {e}")))?;
     let folder = match input.folder.as_deref() {
+        Some(folder) if is_full_path(folder.trim()) => Some(checked_path(folder)?),
         Some(folder) if !folder.trim().is_empty() => Some(checked_folder(folder, "folder", "der Programmordner")?),
         _ => None,
     };
@@ -385,10 +510,29 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
         Some(ending) => Some(checked_ending(ending)?),
         None => None,
     };
-    let entry = MachineEntry { machine, folder, program_ending };
+    let entry = MachineEntry { machine, folder, program_ending, tools: Vec::new() };
     // The folder a program is written to is checked now, not only when it is written.
     program_folder(&entry)?;
     Ok(entry)
+}
+
+/// A machine's macros, in its post's language: only moves FCam can vouch for (see
+/// `fcam_core::check_macro`). The refusal names the field.
+fn check_macros(machine: &Machine) -> Result<(), EntryError> {
+    let Some(post) = machine.post.as_deref().and_then(Post::builtin) else { return Ok(()) };
+    for (field, title, lines) in
+        [("tool_change_macro", "Vor Werkzeugwechsel", &machine.tool_change_macro), ("park_macro", "Parken am Ende", &machine.park_macro)]
+    {
+        if lines.is_empty() {
+            continue;
+        }
+        if machine.kind == MachineKind::Plasma {
+            return Err(refuse(field, format!("„{title}“ gibt es nur für Fräsen")));
+        }
+        fcam_core::check_macro(title, lines, post.language)
+            .map_err(|e| refuse(field, format!("Maschine `{}`: {}", machine.name, e.to_string().trim_start_matches("invalid value: "))))?;
+    }
+    Ok(())
 }
 
 /// The whole list as it is read and before it is written.
@@ -414,6 +558,7 @@ fn check(list: &MachineList) -> Result<(), EntryError> {
         }
         check_limits(&entry.machine)?;
         check_torch(&entry.machine)?;
+        check_macros(&entry.machine)?;
         entry.machine.validate().map_err(|e| refuse("name", format!("die Maschine `{}` ist so nicht gültig: {e}", entry.machine.name)))?;
         if let Some(expected) = &entry.machine.post {
             let post = checked_post(Some(expected.as_str()), entry.machine.kind)?;
@@ -424,6 +569,21 @@ fn check(list: &MachineList) -> Result<(), EntryError> {
         program_folder(entry)?;
         if let Some(ending) = &entry.program_ending {
             checked_ending(ending)?;
+        }
+        check_tools(&entry.machine.name, &entry.tools)?;
+    }
+    Ok(())
+}
+
+/// A machine's tool set: at most [`MAX_MACHINE_TOOLS`] sound tools, each number once.
+pub(crate) fn check_tools(machine: &str, tools: &[Tool]) -> Result<(), EntryError> {
+    if tools.len() > MAX_MACHINE_TOOLS {
+        return Err(refuse("tools", format!("der Werkzeugsatz von `{machine}` hat höchstens {MAX_MACHINE_TOOLS} Werkzeuge")));
+    }
+    for (i, tool) in tools.iter().enumerate() {
+        tool.validate().map_err(|e| refuse("tools", format!("`{machine}` T{}: {e}", tool.number)))?;
+        if tools[..i].iter().any(|t| t.number == tool.number) {
+            return Err(refuse("tools", format!("T{} steht zweimal im Werkzeugsatz von `{machine}`", tool.number)));
         }
     }
     Ok(())
@@ -564,7 +724,7 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
         return Err(refuse(
             field,
             format!(
-                "{what} muss ein einfacher Name aus höchstens {MAX_FOLDER} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein, ohne Ordner und ohne `..`"
+                "{what} muss ein einfacher Name aus höchstens {MAX_FOLDER} Buchstaben, Ziffern, Leerzeichen, `-`, `_` und `+` sein (ein Ordner im cam-Ordner), ohne `..`, oder ein ganzer Pfad wie `C:\\CNC\\Fräse`"
             ),
         ));
     }
@@ -572,6 +732,49 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
         return Err(refuse(field, format!("`{name}` ist unter Windows ein Gerätename; wähle einen anderen {what}")));
     }
     Ok(name.to_owned())
+}
+
+/// Where a machine's programs go besides the `cam` folder: only a machine whose program folder is
+/// given has one. A folder name is written by the plugin as `cam/<folder>/`; a whole path is for
+/// FCam-Fenster, which the plugin cannot reach outside its grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CopyTo {
+    Cam(String),
+    Path(String),
+}
+
+/// The machine's own program folder, when it has one ([`CopyTo`]).
+pub(crate) fn copy_to(entry: &MachineEntry) -> Option<CopyTo> {
+    let given = entry.folder.as_deref()?;
+    let folder = program_folder(entry).ok()?;
+    Some(if is_full_path(given) { CopyTo::Path(folder) } else { CopyTo::Cam(folder) })
+}
+
+/// Whether a program folder is a whole path (`C:\CNC\Fräse`, `\\nas\cnc`, `/home/cnc`) rather
+/// than a folder in the `cam` folder.
+pub(crate) fn is_full_path(value: &str) -> bool {
+    let b = value.as_bytes();
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    drive || value.starts_with(r"\\") || value.starts_with('/')
+}
+
+/// A whole program folder path: FCam-Fenster writes programs there itself; the plugin writes only
+/// into the `cam` folder. At most [`MAX_PATH`] characters, no surrounding spaces, no control
+/// characters, none of `<>"|?*`, no colon but a drive's, and no `..`.
+fn checked_path(value: &str) -> Result<String, EntryError> {
+    let path = value.trim();
+    let bad = |c: char| c.is_control() || matches!(c, '<' | '>' | '"' | '|' | '?' | '*');
+    let colon = path.char_indices().any(|(i, c)| c == ':' && i != 1);
+    let up = path.split(['\\', '/']).any(|part| part.trim() == "..");
+    if path != value || path.chars().count() > MAX_PATH || path.chars().any(bad) || colon || up {
+        return Err(refuse(
+            "folder",
+            format!(
+                "ein ganzer Programmordner ist ein Pfad wie `C:\\CNC\\Fräse` aus höchstens {MAX_PATH} Zeichen, ohne `..`, ohne Leerzeichen am Rand und ohne `<>\"|?*`"
+            ),
+        ));
+    }
+    Ok(path.to_owned())
 }
 
 /// A program ending: letters and digits, no dot.

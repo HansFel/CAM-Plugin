@@ -1,0 +1,6 @@
+{
+  "entry": "rect",
+  "description": "Eine Rechteckkontur mit T1 auf der Platte.",
+  "design": "fixtures/platte-werkzeug.sc",
+  "params": {"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": 5, "stepdown": 2.5, "tool_number": 1}
+}

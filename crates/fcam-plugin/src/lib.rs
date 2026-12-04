@@ -1,8 +1,9 @@
 //! FCam as a SolidCraft command plugin.
 //!
 //! The entries are plain functions from JSON to JSON ([`execute`]), so they are tested natively.
-//! On `wasm32` the same functions are exported through the `craft:plugin@0.1.0` world
-//! (`wit/plugin.wit`, `craft:plugin@0.2.0`, taken unchanged from SolidCraft), for the app's plugin host to call.
+//! On `wasm32` the same functions are exported through the `panel-dialog-plugin` world of
+//! `craft:plugin@0.2.0` (`wit/plugin.wit`, taken unchanged from SolidCraft 0.53.0), for the app's
+//! plugin host to call; [`panel`] declares FCam's docked panels.
 //!
 //! Most entries read only their parameters. The `model-*` and `sketch` entries ([`model`]) read
 //! the open design through the host's read-only commands, behind the [`Host`] trait.
@@ -17,6 +18,9 @@ mod job;
 mod library;
 mod machines;
 mod model;
+mod open_start;
+mod panel;
+pub use panel::Cell as PanelCell;
 mod preview;
 mod selection;
 mod sheet;
@@ -24,6 +28,7 @@ mod slot;
 mod stock;
 #[cfg(test)]
 mod testhost;
+mod toolchoice;
 mod toolpick;
 mod turn;
 mod view;
@@ -60,10 +65,35 @@ pub const ENTRIES: &[&str] = &[
     "overview",
     "job",
     "preview",
+    "panel",
+    "panel-new",
+    "panel-open",
+    "panel-up",
+    "panel-down",
+    "panel-skip",
+    "panel-remove",
+    "panel-add-sketch",
+    "panel-add-holes",
+    "panel-add-pattern",
+    "panel-add-bore",
+    "panel-add-face",
+    "panel-add-slot",
+    "panel-add-edge",
+    "panel-machines-tool",
+    "tools-filter",
+    "panels",
 ];
 /// The entries that plan one operation, and so can be added to a job.
 pub(crate) const OPERATION_ENTRIES: &[&str] =
     &["rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
+/// The operation entries the app offers for a new operation (menu, ribbon, FCam-Fenster): only
+/// those made from the model or its sketches (FCam 0.46.0). `rect` takes only typed numbers; it
+/// stays for operations already in a job and for scripts, but has no menu or ribbon place.
+#[cfg(test)]
+pub(crate) const OFFERED_ENTRIES: &[&str] = &["hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
+/// The fields of a hole pattern typed as a grid. The dialog no longer has them (FCam 0.46.0); a
+/// script and an operation already in a job still give them.
+const PATTERN_GRID_KEYS: &[&str] = &["x", "y", "columns", "rows", "spacing_x", "spacing_y"];
 /// Most points of one polygon, most regions in one call, and most islands of one polygon.
 const MAX_POINTS: usize = 100_000;
 const MAX_REGIONS: usize = 1_000;
@@ -149,6 +179,62 @@ pub trait Host {
     fn design_token(&mut self) -> Option<Value> {
         None
     }
+
+    /// Sets cells of FCam's docked panel `panel` (`ui@0.1`, SolidCraft 0.53):
+    /// `craft:plugin/ui.set-data` on `wasm32`. Each cell is a slash path such as `/jobs/0/name`
+    /// with a typed scalar; the host merges them into the open panel once the run succeeds. A
+    /// host without panels (a script, an agent, an older app) has nothing to show and ignores it.
+    fn set_panel_data(&mut self, panel: &str, cells: &[(String, PanelCell)]) -> Result<(), EntryError> {
+        let _ = (panel, cells);
+        Ok(())
+    }
+
+    /// [`Host::set_panel_data`] with cells it may keep, so a host that hands them on as they are
+    /// need not copy them.
+    fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, PanelCell)>) -> Result<(), EntryError> {
+        self.set_panel_data(panel, &cells)
+    }
+
+    /// Writes FCam's cache file `name` in the open design (`storage.put-blob` with `cache`, part
+    /// of the run's undo step). A host without design files keeps nothing.
+    fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), EntryError> {
+        let _ = (name, data);
+        Ok(())
+    }
+
+    /// Up to `len` bytes of FCam's file `name` from `offset` (`storage.get-blob`); empty past its
+    /// end. `None`: this host keeps no files.
+    fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        let _ = (name, offset, len);
+        Ok(None)
+    }
+
+    /// Empties panel `panel`: `craft:plugin/ui.clear-data` on `wasm32`.
+    fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        let _ = panel;
+        Ok(())
+    }
+
+    /// Shows or hides panel `panel` in the current workspace: `craft:plugin/ui.show-panel` on
+    /// `wasm32`.
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        let _ = (panel, visible);
+        Ok(())
+    }
+
+    /// FCam's per-user setting `key` as JSON text (`user-storage@0.1`, `user-storage.get` on
+    /// `wasm32`); `None` when it is not there or the host keeps no settings.
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        let _ = key;
+        Ok(None)
+    }
+
+    /// Saves FCam's per-user setting `key` (`user-storage.set`). SolidCraft refuses it from read
+    /// entries and the dialog hook. A host without settings keeps nothing.
+    fn user_set(&mut self, key: &str, json: &str) -> Result<(), EntryError> {
+        let _ = (key, json);
+        Ok(())
+    }
 }
 
 /// FCam's plugin id, as its manifest gives it: the wasm host calls name their data by it.
@@ -161,7 +247,7 @@ pub(crate) const OPEN_FORM: &str = "forms.open";
 /// (what `job`'s `edit` form sends back).
 pub(crate) const REPLACE: &str = "replace";
 /// The selection fields an operation keeps with its record.
-const PICK_FIELDS: &[&str] = &[selection::PICKS, selection::DEPTH_AT];
+const PICK_FIELDS: &[&str] = &[selection::PICKS, selection::DEPTH_AT, selection::START_AT];
 
 /// The host call that writes into the granted folder (`job::CAM_GRANT`).
 const WRITE_FILE: &str = "files.write-file";
@@ -251,8 +337,145 @@ pub fn explain(entry: &str, e: &EntryError) -> String {
     dialog::explain(entry, e)
 }
 
-/// Runs `entry` with `params` (a JSON object), reading the design through `host`.
+/// Runs `entry` with `params` (a JSON object), reading the design through `host`. An entry that
+/// changed FCam's document then shows the jobs in FCam's panel and keeps its rows for the
+/// panel's listener ([`panel::jobs::after_change`]).
 pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
+    let mut tracked = Tracked { host, wrote: false, preview: None, files: Vec::new(), edits: dialog::edits(entry) };
+    let reply = execute_entry(&mut tracked, entry, params)?;
+    if tracked.wrote {
+        // The change itself succeeded; a panel that cannot be shown or kept leaves it standing,
+        // and the listener then builds the rows itself.
+        let _ = panel::jobs::after_change(tracked.host);
+    }
+    // The tool library or the machine list written: their panels show them again (FCam 0.45.0).
+    for path in std::mem::take(&mut tracked.files) {
+        let _ = panel::lists::after_write(tracked.host, &path);
+    }
+    Ok(reply)
+}
+
+/// The command that tells a run whether it is the form's live preview (SolidCraft 0.53).
+pub(crate) const PREVIEW: &str = "plugin.preview";
+/// How a file read in the form's preview fails (the preview has no folder grants).
+pub(crate) const PREVIEW_READS: &str = "die Vorschau im Formular hat keine Ordnerfreigabe und liest nicht ";
+
+/// A host that notes whether a run wrote FCam's document (`storage.patch`), and keeps the form's
+/// live preview away from files.
+///
+/// SolidCraft 0.53 previews an edit entry while its form is open: a dry run on a scratch copy of
+/// the design, with none of the plugin's folder grants. A file read or write there fails the whole
+/// preview ("Vorschau: … permission denied: files.read:cam"), even when FCam takes the error. So
+/// the first file access asks `plugin.preview` once; in a preview no file is asked for. A read
+/// fails with [`PREVIEW_READS`], not as a missing file, so the preview never refuses for an empty
+/// machine list or tool library that is really there; a write is dropped with the rest of the
+/// scratch run. Run itself runs with the grants and is not touched.
+struct Tracked<'a> {
+    host: &'a mut dyn Host,
+    wrote: bool,
+    /// Whether this run is the form's preview; asked at the first file access.
+    preview: Option<bool>,
+    /// The files of the `cam` folder this run wrote, each once.
+    files: Vec<String>,
+    /// Whether the entry is an edit entry: SolidCraft fails a read entry that saves a per-user
+    /// setting ("read entry may not use the host import user-storage.set"), even when FCam takes
+    /// the error, so a read entry never asks.
+    edits: bool,
+}
+
+impl Tracked<'_> {
+    fn previewing(&mut self) -> bool {
+        let host = &mut self.host;
+        *self
+            .preview
+            .get_or_insert_with(|| host.run(PREVIEW, json!({})).ok().and_then(|r| r.get("preview").and_then(Value::as_bool)).unwrap_or(false))
+    }
+}
+
+impl Host for Tracked<'_> {
+    fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+        let reply = self.host.run(command, args)?;
+        if command == "storage.patch" {
+            self.wrote = true;
+        }
+        Ok(reply)
+    }
+
+    fn write_file(&mut self, grant: &str, path: &str, data: &[u8]) -> Result<(), EntryError> {
+        if self.previewing() {
+            return Ok(());
+        }
+        self.host.write_file(grant, path, data)?;
+        if !self.files.iter().any(|f| f == path) {
+            self.files.push(path.to_owned());
+        }
+        Ok(())
+    }
+
+    fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        if self.previewing() {
+            return Err(EntryError::host(job::READ_FILE, format!("{PREVIEW_READS}`{grant}/{path}`; „Ausführen“ liest sie")));
+        }
+        self.host.read_file(grant, path)
+    }
+
+    fn document_part(&mut self, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.document_part(offset, len)
+    }
+
+    fn open_form(&mut self, entry: &str, params: Value) -> Result<(), EntryError> {
+        self.host.open_form(entry, params)
+    }
+
+    fn progress(&mut self, fraction: f32, message: &str) {
+        self.host.progress(fraction, message);
+    }
+
+    fn cancelled(&mut self) -> bool {
+        self.host.cancelled()
+    }
+
+    fn design_token(&mut self) -> Option<Value> {
+        self.host.design_token()
+    }
+
+    fn set_panel_data(&mut self, panel: &str, cells: &[(String, PanelCell)]) -> Result<(), EntryError> {
+        self.host.set_panel_data(panel, cells)
+    }
+
+    fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, PanelCell)>) -> Result<(), EntryError> {
+        self.host.set_panel_cells(panel, cells)
+    }
+
+    fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), EntryError> {
+        self.host.put_blob(name, data)
+    }
+
+    fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, EntryError> {
+        self.host.get_blob(name, offset, len)
+    }
+
+    fn clear_panel(&mut self, panel: &str) -> Result<(), EntryError> {
+        self.host.clear_panel(panel)
+    }
+
+    fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), EntryError> {
+        self.host.show_panel(panel, visible)
+    }
+
+    fn user_get(&mut self, key: &str) -> Result<Option<String>, EntryError> {
+        self.host.user_get(key)
+    }
+
+    fn user_set(&mut self, key: &str, json: &str) -> Result<(), EntryError> {
+        if !self.edits || self.previewing() {
+            return Ok(());
+        }
+        self.host.user_set(key, json)
+    }
+}
+
+fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
     let mut save = true;
     let mut replace: Option<usize> = None;
@@ -269,6 +492,8 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             }
             let (job_name, add) = if OPERATION_ENTRIES.contains(&entry) { (fields.remove("job"), fields.remove("add")) } else { (None, None) };
             if OPERATION_ENTRIES.contains(&entry) {
+                // The dialog's tool dropdown names the tool number (FCam 0.48.0).
+                toolchoice::apply(fields)?;
                 replace = replace_number(fields.remove(REPLACE))?;
                 // The picks as the app sent them, before they are turned and read, and the fields
                 // there were before, so the job's record knows which fields came from them.
@@ -280,23 +505,66 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
                 picks_before = Some((raw, before));
                 // In a job the current setup's orientation turns the picked geometry and every
                 // model reply into the setup's frame (`turn`).
-                let turn = match job_name.as_ref().and_then(Value::as_str) {
-                    Some(name) => job::load(host, name)?.current()?.orientation,
-                    None => turn::Orientation::PlusZ,
+                let (turn, setup_name) = match job_name.as_ref().and_then(Value::as_str) {
+                    Some(name) => {
+                        let job = job::load(host, name)?;
+                        let setup = job.current()?;
+                        (setup.orientation, setup.name.clone())
+                    }
+                    None => (turn::Orientation::PlusZ, String::new()),
                 };
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
                 }
-                if let Some(depth_at) = fields.get_mut(selection::DEPTH_AT) {
-                    turn.turn_value(depth_at);
+                for key in [selection::DEPTH_AT, selection::TOP_AT, selection::START_AT] {
+                    if let Some(picked) = fields.get_mut(key) {
+                        turn.turn_value(picked);
+                    }
                 }
+                // The dialog sends its selection field even when nothing is picked; a script that
+                // gives no `geometry` keeps its own positions, grid or single hole.
+                let dialog_without_picks = fields.get("geometry").is_some_and(|g| g.is_null() || g.as_array().is_some_and(Vec::is_empty));
                 selection::fill(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?;
+                // A new hole pattern from the dialog comes from the sketch: its points or circles
+                // picked. Without them it would be one hole at the zero.
+                if entry == "hole-pattern"
+                    && dialog_without_picks
+                    && replace.is_none()
+                    && fields.get("at").and_then(Value::as_str).is_none_or(|a| a.trim().is_empty())
+                    && !PATTERN_GRID_KEYS.iter().any(|k| fields.contains_key(*k))
+                {
+                    return Err(refuse("geometry", "Skizzenpunkte oder Kreise anklicken: das Bohrbild entsteht aus der Skizze"));
+                }
                 // The depth picked on the model is kept as the bottom's model Z, so a job plans
-                // the operation again without the pick.
+                // the operation again without the pick. A refused pick in a turned setup names the
+                // setup's tool direction.
                 if DEPTH_PICK_ENTRIES.contains(&entry)
-                    && let Some(z) = selection::depth_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?
+                    && let Some(z) = selection::depth_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields).map_err(|mut e| {
+                        if e.field == selection::DEPTH_AT && e.command.is_none() {
+                            e.reason = dialog::depth_note(&e.reason, &setup_name, turn);
+                        }
+                        e
+                    })?
                 {
                     fields.insert("bottom_z".into(), json!(z));
+                }
+                // The top picked on the model likewise, as the top's model Z.
+                if TOP_PICK_ENTRIES.contains(&entry)
+                    && let Some(z) = selection::top_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields).map_err(|mut e| {
+                        if e.field == selection::TOP_AT && e.command.is_none() {
+                            e.reason = dialog::depth_note(&e.reason, &setup_name, turn);
+                        }
+                        e
+                    })?
+                {
+                    fields.insert("top_z".into(), json!(z));
+                }
+                // Where an open contour begins, likewise as model X and Y.
+                if TOP_PICK_ENTRIES.contains(&entry)
+                    && let Some([x, y]) = selection::start_pick(&mut turn::Turned { host: &mut *host, turn }, entry, fields)?
+                {
+                    fields.insert("start_x".into(), json!(x));
+                    fields.insert("start_y".into(), json!(y));
                 }
             }
             if entry == "setup" {
@@ -324,10 +592,21 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
     };
     // A posted job's setup sheet is written beside its program, never shown in the reply.
     let sheet_page = result.as_object_mut().and_then(|fields| fields.remove(job::SHEET_HTML)).and_then(|v| v.as_str().map(str::to_owned));
+    let copy_to = result.as_object_mut().and_then(|fields| fields.remove(job::COPY_TO));
+    let in_cam = copy_to.as_ref().and_then(|c| c.get("cam")).and_then(Value::as_str).map(str::to_owned);
+    // A whole machine folder is outside the plugin's grant: the reply carries the sheet, and
+    // FCam-Fenster writes the program and the sheet there.
+    if copy_to.as_ref().is_some_and(|c| c.get("path").is_some())
+        && let (Some(page), Some(program)) = (&sheet_page, result.get("program_file").and_then(Value::as_str))
+    {
+        result["sheet_file"] = json!(sheet::file_name(program));
+        result[job::SHEET_HTML] = json!(page);
+    }
     if let Some(name) = file.filter(|_| save) {
         let text = program_text(&result).ok_or_else(|| refuse("file", format!("`{entry}` makes no program to write")))?;
         host.write_file(job::CAM_GRANT, &name, text.as_bytes())?;
         write_sheet(host, &mut result, &name, sheet_page.as_deref());
+        write_machine_copy(host, &mut result, in_cam.as_deref(), &name, &text, sheet_page.as_deref());
         result["file"] = Value::String(name);
     } else if let Some(name) = result.get("program_file").and_then(Value::as_str).map(str::to_owned)
         && let Some(text) = program_text(&result)
@@ -340,6 +619,7 @@ pub fn execute_with(host: &mut dyn Host, entry: &str, params: &str) -> Result<St
             match host.write_file(job::CAM_GRANT, &name, text.as_bytes()) {
                 Ok(()) => {
                     write_sheet(host, &mut result, &name, sheet_page.as_deref());
+                    write_machine_copy(host, &mut result, in_cam.as_deref(), &name, &text, sheet_page.as_deref());
                     result["file"] = Value::String(name);
                 }
                 Err(e) => result["file_note"] = json!(format!("nicht gespeichert ({}): {}", name, e.reason)),
@@ -360,6 +640,26 @@ fn write_sheet(host: &mut dyn Host, result: &mut Value, program: &str, page: Opt
     }
 }
 
+/// Writes the program and its sheet also into the machine's own folder in `cam` (`folder/name`),
+/// and says so in the reply (`machine_file`, `machine_sheet`) or why not (`machine_note`); what is
+/// written in `cam` itself stays either way.
+fn write_machine_copy(host: &mut dyn Host, result: &mut Value, folder: Option<&str>, name: &str, text: &str, page: Option<&str>) {
+    let Some(folder) = folder else { return };
+    let file = format!("{folder}/{name}");
+    if let Err(e) = host.write_file(job::CAM_GRANT, &file, text.as_bytes()) {
+        result["machine_note"] = json!(format!("nicht in den Maschinenordner geschrieben ({file}): {}", e.reason));
+        return;
+    }
+    result["machine_file"] = Value::String(file.clone());
+    if let Some(page) = page {
+        let sheet = sheet::file_name(&file);
+        match host.write_file(job::CAM_GRANT, &sheet, page.as_bytes()) {
+            Ok(()) => result["machine_sheet"] = Value::String(sheet),
+            Err(e) => result["machine_note"] = json!(format!("Einrichteblatt nicht in den Maschinenordner geschrieben ({sheet}): {}", e.reason)),
+        }
+    }
+}
+
 /// `setup`'s selection field: each axis of the work zero a pick gives (see [`selection::zero_pick`]).
 /// SolidCraft 0.44 refuses `selection.get` from a read entry, so the old `zero_from_selection`
 /// option is refused with what to do instead.
@@ -367,10 +667,17 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
     if fields.remove("zero_from_selection").is_some_and(|v| v != Value::Bool(false) && !v.is_null()) {
         return Err(refuse("zero_from_selection", "den Nullpunkt im Feld „Nullpunkt“ anklicken (Flächen, Kanten, Skizzenpunkt oder Kreis)"));
     }
-    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(selection::zero_pick(host, fields)?) {
+    if let Some(orientation) = selection::orientation_pick(host, fields)? {
+        fields.insert("orientation".into(), json!(orientation));
+    }
+    let picked = selection::zero_pick(host, fields)?;
+    for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(picked) {
         if let Some(v) = value {
             fields.insert(key.into(), json!(v));
         }
+    }
+    if picked.iter().any(Option::is_some) {
+        fields.insert("zero_picked".into(), json!(picked.map(|v| v.is_some())));
     }
     Ok(())
 }
@@ -496,11 +803,18 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
 /// instead of a sketch.
 const SKETCH_ENTRY_KEYS: &[&str] = &[
     "sketch",
+    "dogbone",
     "body",
     "edges",
     "edge_names",
     "face",
     "profiles",
+    "curves",
+    "complete",
+    "close_open",
+    "open_side",
+    "start_x",
+    "start_y",
     "stepdown",
     "stepover",
     "side",
@@ -515,6 +829,7 @@ const SKETCH_ENTRY_KEYS: &[&str] = &[
     "tabs",
     "tab_width",
     "tab_height",
+    "overmill_bores",
 ];
 
 /// Which way the `sketch` entry goes: model edges or a model face when `edges` or `face` is given
@@ -528,19 +843,21 @@ fn sketch_route(params: Value) -> (Value, bool) {
         Some(_) => true,
     };
     let model = (given(&map, "edges") || given(&map, "face")) && !given(&map, "sketch");
-    let other: &[&str] = if model { &["sketch"] } else { &["body", "edges", "edge_names", "face"] };
+    let other: &[&str] = if model { &["sketch", "curves"] } else { &["body", "edges", "edge_names", "face"] };
     for key in other {
         if !given(&map, key) {
             map.remove(*key);
         }
     }
+
     (Value::Object(map), model)
 }
 
 /// Runs an entry on its own, without a job.
 fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, EntryError> {
     Ok(match entry {
-        "about" => about(),
+        "about" => panel::help::show(host, about())?,
+        panel::SHOW => panel::show_all(host)?,
         "setup" => {
             let mut params = params;
             let turn = view::wanted(&mut params)?;
@@ -555,6 +872,15 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "job" => job::job(host, input(params)?)?,
         "overview" => job::overview(host, input(params)?)?,
         "preview" => preview::preview(host, input(params)?)?,
+        panel::jobs::REFRESH
+        | panel::jobs::NEW
+        | panel::jobs::OPEN
+        | panel::jobs::UP
+        | panel::jobs::DOWN
+        | panel::jobs::SKIP
+        | panel::jobs::REMOVE => panel::jobs::run(host, entry, params)?,
+        e if panel::jobs::ADD.iter().any(|(name, ..)| *name == e) => panel::jobs::run(host, entry, params)?,
+        e if panel::lists::ENTRIES.contains(&e) => panel::lists::run(host, entry, params)?,
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
@@ -699,6 +1025,80 @@ pub(crate) fn finish_name(name: String, finish: bool) -> String {
     if finish { format!("{name} finish") } else { name }
 }
 
+/// An open contour: each of `paths` followed with the tool on `side` of it, seen in the direction
+/// the path is drawn, through the depth passes of `input` (its regions are not used). Climb
+/// milling has the tool on the left of its way (G41), so with `climb` a path whose side is right
+/// is cut backwards, and without it a path whose side is left.
+pub(crate) fn contour_open_plan(
+    input: ContourInput,
+    paths: &[fcam_core::OpenPath],
+    side: fcam_core::OpenSide,
+    leads: &fcam_core::Leads,
+    from_start: bool,
+) -> Result<Planned, EntryError> {
+    use fcam_core::OpenSide;
+    let tool = input.tool.tool(ToolKind::FlatEndmill)?;
+    let bottom = rough_bottom(input.top, input.bottom, input.floor_stock, input.finish)?;
+    let cut = Cut {
+        heights: heights(input.top, bottom, input.clearance, input.retract),
+        feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
+        stepdown: input.stepdown,
+    };
+    // From a start point ("Start bei") the cut runs along the chain as turned to begin there, the
+    // side seen that way; otherwise "Gleichlauf" picks the way (left forward is climb).
+    let reverse = match side {
+        _ if from_start => false,
+        OpenSide::On => false,
+        OpenSide::Left => !input.climb,
+        OpenSide::Right => input.climb,
+    };
+    // The core's side is seen along the way it cuts: a path cut backwards has its sides swapped.
+    let along = match (side, reverse) {
+        (OpenSide::Left, true) => OpenSide::Right,
+        (OpenSide::Right, true) => OpenSide::Left,
+        (s, _) => s,
+    };
+    let params = fcam_core::OpenContourParams {
+        side: along,
+        reverse,
+        stock_to_leave: input.stock_to_leave,
+        tolerance: TOLERANCE,
+        extend_start: 0.0,
+        extend_end: 0.0,
+    };
+    let path = fcam_core::contour_open(paths, &tool, &params, leads, &cut)?;
+    let name = finish_name(input.name.unwrap_or_else(|| "Open contour".into()), input.finish);
+    let side_name = match side {
+        OpenSide::Left => "left",
+        OpenSide::Right => "right",
+        OpenSide::On => "on",
+    };
+    // Whether the cut climbs, as it comes out: from a start point it follows from the side.
+    let climb = match side {
+        OpenSide::On => None,
+        _ if from_start => Some(side == OpenSide::Left),
+        _ => Some(input.climb),
+    };
+    let job = Job {
+        name,
+        tool,
+        spindle_rpm: input.spindle_rpm,
+        coolant: input.coolant,
+        post: &input.post,
+        canned_cycles: None,
+        work_offset: input.work_offset,
+    };
+    let mut planned = plan_one(job, path, &cut.heights)?;
+    planned.extra.insert("open_side".into(), json!(side_name));
+    if let Some(climb) = climb {
+        planned.extra.insert("climb".into(), json!(climb));
+    }
+    if from_start {
+        planned.extra.insert("from_start".into(), json!(true));
+    }
+    Ok(planned)
+}
+
 /// A contour in work coordinates (mm): the part's outline as a polygon or as regions.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -736,6 +1136,9 @@ pub(crate) struct ContourInput {
     /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
     #[serde(default)]
     finish: bool,
+    /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
+    #[serde(default)]
+    dogbone: bool,
 }
 
 /// A pocket in work coordinates (mm): the area to clear as a polygon with islands, or as regions.
@@ -781,6 +1184,9 @@ pub(crate) struct PocketInput {
     /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
     #[serde(default)]
     finish: bool,
+    /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
+    #[serde(default)]
+    dogbone: bool,
 }
 
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
@@ -908,7 +1314,7 @@ pub(crate) fn plan_one(job: Job<'_>, path: Toolpath, heights: &Heights) -> Resul
     verify(&path, heights)?;
     let operation = Operation { name: job.name.clone(), tool: job.tool, spindle_rpm: job.spindle_rpm, coolant: job.coolant, path };
     Ok(Planned {
-        program: Program { name: job.name, operations: vec![operation], work_offset: job.work_offset },
+        program: Program { name: job.name, operations: vec![operation], work_offset: job.work_offset, ..Default::default() },
         post: job.post.to_owned(),
         canned_cycles: job.canned_cycles,
         extra: serde_json::Map::new(),
@@ -944,7 +1350,14 @@ pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
-    let params = ContourParams { side: input.side, climb: input.climb, stock_to_leave: input.stock_to_leave, tolerance: TOLERANCE, ramp_angle: 0.0 };
+    let params = ContourParams {
+        side: input.side,
+        climb: input.climb,
+        stock_to_leave: input.stock_to_leave,
+        tolerance: TOLERANCE,
+        ramp_angle: 0.0,
+        dogbone: input.dogbone,
+    };
     let path = contour(&regions, &tool, &params, &cut)?;
     let name = finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
     let job = Job {
@@ -972,6 +1385,7 @@ fn pocket_finish(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &
         stock_to_leave: params.stock_to_leave,
         tolerance: params.tolerance,
         ramp_angle: 0.0,
+        dogbone: params.dogbone,
     };
     path.append(contour(regions, tool, &walls, cut)?);
     Ok(path)
@@ -1000,6 +1414,7 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         stock_to_leave: input.stock_to_leave,
         tolerance: TOLERANCE,
         ramp_angle: input.ramp_angle.to_radians(),
+        dogbone: input.dogbone,
     };
     let path = if input.finish { pocket_finish(&regions, &tool, &params, &cut)? } else { pocket(&regions, &tool, &params, &cut)? };
     let name = finish_name(input.name.unwrap_or_else(|| "Pocket".into()), input.finish);
@@ -1053,10 +1468,13 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
 pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
 
+/// The entries whose dialog has the `top_at` selection field (the cut's top picked on the model).
+pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch"];
+
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
 const FLAT_KEYS: &[&str] =
-    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
+    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "top_z", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
 const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
@@ -1083,6 +1501,10 @@ struct Flat {
     corner_radius: Option<f64>,
     /// The top of the cut (mm); by default 0, or the entry's own (a sketch's plane).
     top: Option<f64>,
+    /// The cut's top as a model Z (mm, in the setup's turned frame), from the entry's `top_at`
+    /// pick; it wins over `top` ([`Flat::resolve_top`]).
+    #[serde(default)]
+    top_z: Option<f64>,
     /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
     #[serde(default)]
     depth: f64,
@@ -1112,15 +1534,50 @@ impl Flat {
     /// else `default_top` (both work Z), with the work zero at model Z `zero_z`. A bottom that is
     /// not below the top is refused on `depth_at`, the field it was picked in.
     pub(crate) fn resolve_bottom(&mut self, default_top: f64, zero_z: f64) -> Result<(), EntryError> {
+        self.resolve_top(zero_z)?;
         let Some(z) = self.bottom_z.take() else { return Ok(()) };
         let depth = self.top.unwrap_or(default_top) - (z - zero_z);
         if !(depth.is_finite() && depth > 1e-9) {
+            // Both heights as model Z, and whether the top was left empty (then the entry's own
+            // top holds: the sketch plane, or the work zero), so that case is told apart from a
+            // top picked or typed too low.
+            let top_z = self.top.unwrap_or(default_top) + zero_z;
+            let (whence, then) =
+                if self.top.is_some() { ("der Oberkante", "") } else { ("der vorgegebenen Oberkante", " („Oberkante bei“ ist leer)") };
             return Err(refuse(
                 selection::DEPTH_AT,
-                "die gewählte Tiefe liegt nicht unter der Oberkante; eine tiefere Fläche, Kante oder einen Punkt wählen",
+                format!(
+                    "die gewählte Tiefe Z {} liegt nicht unter {whence} Z {}{then}; eine tiefere Fläche, Kante oder einen Punkt wählen oder die Oberkante höher wählen",
+                    job::mm(z),
+                    job::mm(top_z)
+                ),
             ));
         }
         self.depth = depth;
+        Ok(())
+    }
+
+    /// The top a cut on `plane` (work Z: the sketch plane, or the height of the picked edges or
+    /// faces) runs from when "Oberkante bei" and "Oberkante Z" are empty: `plane`, unless "Tiefe
+    /// bis" was picked on that plane itself (within 0.001 mm), as on the floor beside a boss whose
+    /// base edges were picked. Then the plane is the floor and the cut runs from `part_top` (work
+    /// Z, the highest point of the design) down to it. Such a pick was refused before, so no kept
+    /// operation changes. Resolves a picked top first.
+    pub(crate) fn top_over(&mut self, plane: f64, part_top: f64, zero_z: f64) -> Result<f64, EntryError> {
+        self.resolve_top(zero_z)?;
+        let floor = self.top.is_none() && self.bottom_z.is_some_and(|z| ((z - zero_z) - plane).abs() <= 0.001);
+        Ok(if floor && part_top > plane + 1e-9 { part_top } else { plane })
+    }
+
+    /// Turns a picked top (`top_z`, model Z) into `top` (work Z), the work zero at model Z
+    /// `zero_z`. [`Flat::resolve_bottom`] calls it first, as it reads the top.
+    pub(crate) fn resolve_top(&mut self, zero_z: f64) -> Result<(), EntryError> {
+        let Some(z) = self.top_z.take() else { return Ok(()) };
+        let top = z - zero_z;
+        if !top.is_finite() {
+            return Err(refuse(selection::TOP_AT, "die gewählte Oberkante ist keine Zahl"));
+        }
+        self.top = Some(top);
         Ok(())
     }
 
@@ -1133,6 +1590,10 @@ impl Flat {
     fn common_at(&self, default_top: f64, default_feed: f64, default_rpm: f64) -> Result<serde_json::Map<String, Value>, EntryError> {
         if !(self.depth.is_finite() && self.depth > 0.0) {
             return Err(refuse("depth", "the depth must be above 0 mm"));
+        }
+        // A picked top is never dropped: an entry that does not resolve it refuses it.
+        if self.top_z.is_some() {
+            return Err(refuse(selection::TOP_AT, "diese Bearbeitung nimmt keine am Modell gewählte Oberkante; „Oberkante Z“ eingeben"));
         }
         let top = self.top.unwrap_or(default_top);
         let bottom = top - self.depth;
@@ -1338,12 +1799,15 @@ pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, Entr
 #[cfg(target_arch = "wasm32")]
 #[allow(unsafe_code)]
 mod guest {
-    wit_bindgen::generate!({ path: "wit", world: "command-dialog-plugin" });
+    wit_bindgen::generate!({ path: "wit", world: "panel-dialog-plugin" });
 
     use craft::plugin::types::{CommandFailure, FieldFailure, PluginError};
     use exports::craft::plugin::dialog_provider::Guest as DialogGuest;
     use exports::craft::plugin::entry::Guest;
+    use exports::craft::plugin::ui_provider::Guest as UiGuest;
     use serde_json::Value;
+
+    use super::panel;
 
     struct Fcam;
 
@@ -1416,6 +1880,227 @@ mod guest {
         fn design_token(&mut self) -> Option<Value> {
             let text = craft::plugin::design_state::get_token().ok()?;
             serde_json::from_str::<Value>(&text).ok().filter(Value::is_object)
+        }
+
+        fn set_panel_data(&mut self, panel: &str, cells: &[(String, panel::Cell)]) -> Result<(), super::EntryError> {
+            let updates: Vec<Datum> = cells.iter().map(|(path, cell)| Datum { path: path.clone(), value: value(cell) }).collect();
+            ui::set_data(panel, &updates).map_err(|e| super::EntryError::host("ui.set-data", describe(&e)))
+        }
+
+        fn set_panel_cells(&mut self, panel: &str, cells: Vec<(String, panel::Cell)>) -> Result<(), super::EntryError> {
+            let updates: Vec<Datum> = cells.into_iter().map(|(path, cell)| Datum { path, value: owned(cell) }).collect();
+            ui::set_data(panel, &updates).map_err(|e| super::EntryError::host("ui.set-data", describe(&e)))
+        }
+
+        fn put_blob(&mut self, name: &str, data: &[u8]) -> Result<(), super::EntryError> {
+            craft::plugin::storage::put_blob(name, data, true, false)
+                .map(|_| ())
+                .map_err(|e| super::EntryError::host("storage.put-blob", describe(&e)))
+        }
+
+        fn get_blob(&mut self, name: &str, offset: u64, len: u32) -> Result<Option<Vec<u8>>, super::EntryError> {
+            craft::plugin::storage::get_blob(Some(super::PLUGIN_ID), name, offset, len)
+                .map(Some)
+                .map_err(|e| super::EntryError::host("storage.get-blob", describe(&e)))
+        }
+
+        fn clear_panel(&mut self, panel: &str) -> Result<(), super::EntryError> {
+            ui::clear_data(panel).map_err(|e| super::EntryError::host("ui.clear-data", describe(&e)))
+        }
+
+        fn show_panel(&mut self, panel: &str, visible: bool) -> Result<(), super::EntryError> {
+            ui::show_panel(panel, visible).map_err(|e| super::EntryError::host("ui.show-panel", describe(&e)))
+        }
+
+        fn user_get(&mut self, key: &str) -> Result<Option<String>, super::EntryError> {
+            craft::plugin::user_storage::get(key).map_err(|e| super::EntryError::host("user-storage.get", describe(&e)))
+        }
+
+        fn user_set(&mut self, key: &str, json: &str) -> Result<(), super::EntryError> {
+            craft::plugin::user_storage::set(key, json).map_err(|e| super::EntryError::host("user-storage.set", describe(&e)))
+        }
+    }
+
+    use craft::plugin::types::{ColorRole, Datum, Value as Cell};
+    use craft::plugin::ui;
+
+    fn value(cell: &panel::Cell) -> Cell {
+        match cell {
+            panel::Cell::None => Cell::None,
+            panel::Cell::Flag(b) => Cell::Flag(*b),
+            panel::Cell::Integer(i) => Cell::Integer(*i),
+            panel::Cell::Number(x) => Cell::Number(*x),
+            panel::Cell::Text(t) => Cell::Text(t.clone()),
+            panel::Cell::GeometryRef(r) => Cell::GeometryRef(r.clone()),
+        }
+    }
+
+    fn owned(cell: panel::Cell) -> Cell {
+        match cell {
+            panel::Cell::None => Cell::None,
+            panel::Cell::Flag(b) => Cell::Flag(b),
+            panel::Cell::Integer(i) => Cell::Integer(i),
+            panel::Cell::Number(x) => Cell::Number(x),
+            panel::Cell::Text(t) => Cell::Text(t),
+            panel::Cell::GeometryRef(r) => Cell::GeometryRef(r),
+        }
+    }
+
+    fn zone(z: panel::DockZone) -> ui::DockZone {
+        match z {
+            panel::DockZone::Left => ui::DockZone::Left,
+            panel::DockZone::Right => ui::DockZone::Right,
+            panel::DockZone::Bottom => ui::DockZone::Bottom,
+        }
+    }
+
+    fn button(b: &panel::ButtonSpec) -> ui::ButtonSpec {
+        ui::ButtonSpec { label: b.label.clone(), icon: b.icon.clone(), entry: b.entry.clone() }
+    }
+
+    fn role(r: panel::ColorRole) -> ColorRole {
+        use panel::ColorRole as R;
+        match r {
+            R::Accent => ColorRole::Accent,
+            R::Ok => ColorRole::Ok,
+            R::Warn => ColorRole::Warn,
+            R::Danger => ColorRole::Danger,
+            R::Dim => ColorRole::Dim,
+            R::Series1 => ColorRole::Series1,
+            R::Series2 => ColorRole::Series2,
+            R::Series3 => ColorRole::Series3,
+            R::Series4 => ColorRole::Series4,
+            R::Series5 => ColorRole::Series5,
+            R::Series6 => ColorRole::Series6,
+            R::Series7 => ColorRole::Series7,
+            R::Series8 => ColorRole::Series8,
+        }
+    }
+
+    fn field(f: &panel::Field) -> ui::Field {
+        let kind = match f.kind {
+            panel::FieldKind::Number => ui::FieldKind::Number,
+            panel::FieldKind::Length => ui::FieldKind::Length,
+            panel::FieldKind::Angle => ui::FieldKind::Angle,
+            panel::FieldKind::Text => ui::FieldKind::Text,
+            panel::FieldKind::Toggle => ui::FieldKind::Toggle,
+            panel::FieldKind::Choice => ui::FieldKind::Choice,
+            panel::FieldKind::Selection => ui::FieldKind::Selection,
+        };
+        ui::Field { key: f.key.clone(), label: f.label.clone(), kind, choices: f.choices.clone(), on_change: f.on_change.clone() }
+    }
+
+    fn table(t: &panel::TableSpec) -> ui::TableSpec {
+        let select = match t.select {
+            panel::SelectionMode::None => ui::SelectionMode::None,
+            panel::SelectionMode::Single => ui::SelectionMode::Single,
+            panel::SelectionMode::Multi => ui::SelectionMode::Multi,
+        };
+        ui::TableSpec {
+            bind: t.bind.clone(),
+            row_id: t.row_id.clone(),
+            columns: t.columns.iter().map(|c| ui::Column { key: c.key.clone(), label: c.label.clone(), unit: c.unit.clone() }).collect(),
+            select,
+            on_select: t.on_select.clone(),
+            on_edit: t.on_edit.clone(),
+        }
+    }
+
+    fn chart(c: &panel::ChartSpec) -> ui::ChartSpec {
+        let kind = match c.kind {
+            panel::ChartKind::Line => ui::ChartKind::Line,
+            panel::ChartKind::Bar => ui::ChartKind::Bar,
+            panel::ChartKind::Scatter => ui::ChartKind::Scatter,
+        };
+        let series =
+            c.series.iter().map(|s| ui::ChartSeries { label: s.label.clone(), role: role(s.role), x: s.x.clone(), y: s.y.clone() }).collect();
+        ui::ChartSpec { kind, series }
+    }
+
+    fn widget(w: &panel::Widget) -> ui::Widget {
+        use panel::Widget as W;
+        match w {
+            W::Group(children) => ui::Widget::Group(children.clone()),
+            W::Tabs(tabs) => ui::Widget::Tabs(tabs.iter().map(|t| ui::Tab { label: t.label.clone(), child: t.child }).collect()),
+            W::Split(s) => ui::Widget::Split(ui::SplitSpec { vertical: s.vertical, first: s.first, second: s.second }),
+            W::Toolbar(buttons) => ui::Widget::Toolbar(buttons.iter().map(button).collect()),
+            W::Button(b) => ui::Widget::Button(button(b)),
+            W::Form(f) => ui::Widget::Form(ui::FormSpec { bind: f.bind.clone(), fields: f.fields.iter().map(field).collect() }),
+            W::ItemList(l) => ui::Widget::ItemList(ui::ListSpec { bind: l.bind.clone(), on_select: l.on_select.clone() }),
+            W::ItemTree(l) => ui::Widget::ItemTree(ui::TreeSpec { bind: l.bind.clone(), on_select: l.on_select.clone() }),
+            W::Table(t) => ui::Widget::Table(table(t)),
+            W::Chart(c) => ui::Widget::Chart(chart(c)),
+            W::Text(t) => ui::Widget::Text(t.clone()),
+            W::Progress(t) => ui::Widget::Progress(t.clone()),
+            W::EmptyState(t) => ui::Widget::EmptyState(t.clone()),
+        }
+    }
+
+    fn design_kind(k: panel::DesignKind) -> ui::DesignKind {
+        match k {
+            panel::DesignKind::Part => ui::DesignKind::Part,
+            panel::DesignKind::Assembly => ui::DesignKind::Assembly,
+            panel::DesignKind::Sketch => ui::DesignKind::Sketch,
+            panel::DesignKind::Drawing => ui::DesignKind::Drawing,
+        }
+    }
+
+    fn panel_spec(p: &panel::PanelSpec) -> ui::PanelSpec {
+        let nodes = p.layout.nodes.iter().map(|n| ui::Node { widget: widget(&n.widget) }).collect();
+        ui::PanelSpec {
+            id: p.id.clone(),
+            title: p.title.clone(),
+            zones: p.zones.iter().copied().map(zone).collect(),
+            layout: ui::Layout { root: p.layout.root, nodes },
+        }
+    }
+
+    fn workspace(w: &panel::WorkspaceSpec) -> ui::WorkspaceSpec {
+        let ribbon = w
+            .ribbon
+            .iter()
+            .map(|t| ui::RibbonTab {
+                name: t.name.clone(),
+                groups: t.groups.iter().map(|g| ui::RibbonGroup { name: g.name.clone(), entries: g.entries.clone() }).collect(),
+            })
+            .collect();
+        ui::WorkspaceSpec {
+            id: w.id.clone(),
+            name: w.name.clone(),
+            icon: w.icon.clone(),
+            applies_to: w.applies_to.iter().copied().map(design_kind).collect(),
+            ribbon,
+            panels: w.panels.iter().map(|(z, ids)| (zone(*z), ids.clone())).collect(),
+            builtin_panels: w.builtin_panels.clone(),
+            on_enter: w.on_enter.clone(),
+            on_exit: w.on_exit.clone(),
+        }
+    }
+
+    impl UiGuest for Fcam {
+        /// The panels and workspaces of `plugin.json`, which the host compares with its manifest.
+        fn describe() -> ui::Declarations {
+            let d = panel::declarations();
+            ui::Declarations {
+                ui_version: d.ui_version,
+                panels: d.panels.iter().map(panel_spec).collect(),
+                workspaces: d.workspaces.iter().map(workspace).collect(),
+            }
+        }
+
+        /// Panel actions run as ordinary `fcam.<entry>` commands with the event as their
+        /// parameters, in the same transaction; FCam does its work there, not here.
+        fn on_event(_event: ui::UiEvent) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        /// Reserved: the host runs a workspace's `on_enter`/`on_exit` read entries instead.
+        fn on_enter(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
+        }
+
+        fn on_exit(_workspace: String) -> Result<(), PluginError> {
+            Ok(())
         }
     }
 
@@ -1739,6 +2424,20 @@ mod tests {
         assert_eq!(one(json!({"depth": 8, "tool_diameter": 4, "length": 3})), "params");
     }
 
+    /// FCam 0.46.0: the dialog has no typed grid, so its Run without picked points or circles is
+    /// refused on the pick field instead of drilling one hole at the zero. A script that sends no
+    /// `geometry` still drills its own grid or single hole.
+    #[test]
+    fn a_hole_pattern_from_the_dialog_needs_picked_points() {
+        for nothing in [json!([]), Value::Null] {
+            let e = run("hole-pattern", json!({"geometry": nothing, "depth": 8, "tool_diameter": 4})).unwrap_err();
+            assert_eq!(e.field, "geometry", "{}", e.reason);
+            assert!(e.reason.contains("Skizzenpunkte"), "{}", e.reason);
+        }
+        let out = run("hole-pattern", json!({"depth": 8, "tool_diameter": 4})).unwrap();
+        assert!(out["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("Z-8")), "{out}");
+    }
+
     #[test]
     fn a_hole_pattern_drills_at_picked_positions_less_the_work_zero() {
         // Model (30, 10) and (5, 5) with the work zero at model (10, 0): work X20 Y10 and X-5 Y5.
@@ -1767,6 +2466,12 @@ mod tests {
         assert!(description.chars().count() <= 240, "the description has {} characters", description.chars().count());
         let names: Vec<&str> = manifest["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, ENTRIES);
+        // `dialog::edits` knows each entry's effect without reading the manifest.
+        for entry in manifest["runtime"]["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            assert_eq!(dialog::edits(name), entry["effect"] == "edit", "{name}: effect");
+        }
+        assert!(!dialog::edits("rect-contour"), "no entry of the manifest");
         for name in ENTRIES {
             let ok =
                 name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !name.starts_with('-') && !name.ends_with('-');
@@ -1786,9 +2491,12 @@ mod tests {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // FCam needs SolidCraft 0.45 (plugin data), which takes a plugin.json of up to 64 KiB
         // (upstream #18682, checked with the 0.45.0-rc.4 CLI; 0.44 refused over 16 KiB). A
-        // quarter stays free for the next entries.
+        // quarter stayed free for the next entries (the panels' layouts are files of their own
+        // since FCam 0.49.2). FCam has the host's 32 entries since 0.48.0, so what is left only
+        // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7), 13 KiB
+        // since facing picked faces and the dog bone (FCam 0.50.0).
         let free = 64 * 1024 - MANIFEST.len();
-        assert!(free >= 16 * 1024, "plugin.json leaves only {free} bytes free");
+        assert!(free >= 13 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
@@ -1797,14 +2505,16 @@ mod tests {
     fn the_plugin_dialog_can_draw_every_entry() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // `x-solidcraft-section`: a heading above the field (SolidCraft 0.50).
-        const NOTES: &[&str] = &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-section"];
+        // `x-solidcraft-enabled-when`: greyed, but kept and sent (SolidCraft 0.53).
+        const NOTES: &[&str] =
+            &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-enabled-when", "x-solidcraft-section"];
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         for entry in manifest["runtime"]["entries"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
             // A dialog hook (SolidCraft 0.46, `dialog@0.1`) only on an entry FCam's hook answers.
             if entry.get("dialog_hook").is_some() {
                 assert!(
-                    entry["dialog_hook"] == true && (name == "tool" || name == "setup" || OPERATION_ENTRIES.contains(&name)),
+                    entry["dialog_hook"] == true && (matches!(name, "tool" | "setup" | "machine") || OPERATION_ENTRIES.contains(&name)),
                     "{name}: dialog_hook"
                 );
                 assert!(manifest["capabilities"].as_array().unwrap().contains(&json!("dialog@0.1")), "{name}: dialog_hook needs dialog@0.1");
@@ -1813,6 +2523,8 @@ mod tests {
             let Some(schema) = entry.get("input_schema").and_then(Value::as_object) else { continue };
             assert!(
                 schema.keys().all(|k| [
+                    "title",
+                    "description",
                     "type",
                     "additionalProperties",
                     "properties",
@@ -1824,6 +2536,15 @@ mod tests {
                 .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // SolidCraft 0.54 titles the dialog, grouped menus and workspace buttons with the
+            // schema's title and shows its description above the fields (the plugin's own
+            // description no longer). A command with a menu place has both; the title is its menu
+            // name, so 0.53, which reads the menu name, shows the same.
+            if let Some(menu) = entry["slots"].as_array().into_iter().flatten().find(|s| s["kind"] == "menu") {
+                assert_eq!(schema.get("title"), Some(&menu["name"]), "{name}: title");
+                let text = schema.get("description").and_then(Value::as_str).unwrap_or_default();
+                assert!(!text.is_empty() && text.chars().count() <= 160 && text.ends_with('.'), "{name}: description `{text}`");
+            }
             // Folding sections (SolidCraft 0.50): the only style there is.
             if let Some(style) = schema.get("x-solidcraft-sections") {
                 assert_eq!(style, "collapsible", "{name}");
@@ -1857,7 +2578,20 @@ mod tests {
                 let svg = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{name}: {}: {e}", file.display()));
                 assert!(svg.len() <= 64 * 1024 && svg.contains("viewBox=\"0 0 64 64\""), "{name}: {icon}");
             }
-            let properties = schema["properties"].as_object().unwrap();
+            // A shared field (`$ref` into the manifest's `$defs`) as the app inlines it on loading.
+            let properties: serde_json::Map<String, Value> = schema["properties"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(key, p)| {
+                    let Some(r) = p.get("$ref").and_then(Value::as_str) else { return (key.clone(), p.clone()) };
+                    let def = r.strip_prefix("#/$defs/").and_then(|d| manifest["$defs"].get(d)).unwrap_or_else(|| panic!("{name}.{key}: `{r}`"));
+                    let mut field = def.as_object().unwrap().clone();
+                    field.extend(p.as_object().unwrap().iter().filter(|(k, _)| k.as_str() != "$ref").map(|(k, v)| (k.clone(), v.clone())));
+                    (key.clone(), Value::Object(field))
+                })
+                .collect();
+            let properties = &properties;
             for required in schema.get("required").and_then(Value::as_array).into_iter().flatten() {
                 assert!(properties.contains_key(required.as_str().unwrap()), "{name}: {required} is required but no field");
             }
@@ -1867,7 +2601,8 @@ mod tests {
                     ("number", false) => &["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"],
                     ("integer", false) => &["minimum", "maximum"],
                     ("boolean", false) => &[],
-                    ("string", true) => &["enum"],
+                    // A bare `enum` shows its English values; FCam 0.49.3 titles every choice in German.
+                    ("string", true) => panic!("{name}.{key}: a choice needs `oneOf` with a title per value"),
                     // A choice with shown titles (SolidCraft 0.45): each option a value and a title.
                     ("string", false) if p.get("oneOf").is_some() => {
                         for option in p["oneOf"].as_array().unwrap() {
@@ -1886,12 +2621,19 @@ mod tests {
                             let known = ["profile", "edge", "face", "body", "sketch_point", "sketch_curve"];
                             assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
                         }
-                        assert!(
-                            key == selection::PICKS || key == selection::DEPTH_AT,
-                            "{name}: the selection fields are `{}` and `{}`",
-                            selection::PICKS,
-                            selection::DEPTH_AT
-                        );
+                        let fields = [selection::PICKS, selection::DEPTH_AT, selection::TOP_AT, selection::START_AT, selection::ORIENTATION_FACE]
+                            .into_iter()
+                            .chain(selection::ZERO_AXIS_PICKS)
+                            .collect::<Vec<_>>();
+                        assert!(fields.contains(&key.as_str()), "{name}: the selection fields are {fields:?}");
+                        // Only `setup` resolves the face that sets its orientation.
+                        if key == selection::ORIENTATION_FACE || selection::ZERO_AXIS_PICKS.contains(&key.as_str()) {
+                            assert_eq!(name, "setup", "`{key}` is the setup entry's");
+                        }
+                        // Only the `sketch` entry resolves the top and the start.
+                        if key == selection::TOP_AT || key == selection::START_AT {
+                            assert!(TOP_PICK_ENTRIES.contains(&name), "{name}: `{key}` is the sketch entry's");
+                        }
                         &["minItems", "maxItems", "x-solidcraft-selection"]
                     }
                     _ => panic!("{name}.{key}: the dialog draws no {kind} field"),
@@ -1901,8 +2643,10 @@ mod tests {
                 }
                 // A shown-when condition (SolidCraft 0.46) names another field of this entry that
                 // is a choice, and only values it offers.
-                if let Some(condition) = p.get("x-solidcraft-visible-when") {
-                    check_condition(name, key, condition, properties);
+                for when in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+                    if let Some(condition) = p.get(when) {
+                        check_condition(name, key, condition, properties);
+                    }
                 }
             }
         }
@@ -1975,6 +2719,10 @@ mod tests {
         let choices: Vec<Value> = properties
             .get(field)
             .and_then(|f| {
+                if f["type"] == "boolean" {
+                    // A switch steers too (the stock's "Zugabe je Seite", FCam 0.49.7).
+                    return Some(vec![Value::Bool(true), Value::Bool(false)]);
+                }
                 f["enum"].as_array().cloned().or_else(|| f["oneOf"].as_array().map(|options| options.iter().map(|o| o["const"].clone()).collect()))
             })
             .unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
@@ -1999,7 +2747,10 @@ mod tests {
                 "post" => json!("linuxcnc"),
                 "at" => json!("1, 2"),
                 "kind" => json!("helix"),
-                "canned_cycles" | "coolant" | "climb" | "left_hand" => json!(true),
+                "strategy" => json!("one-way"),
+                "direction" => json!("angle"),
+                "canned_cycles" | "coolant" | "climb" | "left_hand" | "finish_edges" => json!(true),
+                "faces" => json!(["F1:top"]),
                 "tool_number" => json!(1),
                 _ => json!(1.0),
             }

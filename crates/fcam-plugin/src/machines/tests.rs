@@ -104,7 +104,7 @@ fn op(name: &str, tool: Tool, rpm: f64, path: Toolpath) -> Operation {
 }
 
 fn program(operations: Vec<Operation>) -> Program {
-    Program { name: "Prüfung".into(), operations, work_offset: None }
+    Program { name: "Prüfung".into(), operations, work_offset: None, ..Default::default() }
 }
 
 #[test]
@@ -177,7 +177,7 @@ fn the_list_holds_at_most_a_hundred_machines() {
     for i in 0..MAX_MACHINES {
         let mut machine = Machine::new(format!("M{i}"));
         machine.post = Some("linuxcnc".into());
-        list.machines.push(MachineEntry { machine, folder: None, program_ending: None });
+        list.machines.push(MachineEntry { machine, folder: None, program_ending: None, tools: Vec::new() });
     }
     save(&mut folder, &list).expect("a full list is saved");
     let e = run(&mut folder, mill()).unwrap_err();
@@ -278,6 +278,17 @@ fn the_program_folder_is_one_plain_name() {
     let mut folder = Folder::default();
     run(&mut folder, changed(changed(mill(), "folder", json!("")), "name", json!("Ohne Ordner"))).expect("no folder");
     assert_eq!(program_folder(&only(&mut folder)).unwrap(), "Ohne Ordner");
+    // A whole path is a folder FCam-Fenster writes to, kept as given.
+    for path in [r"C:\Users\cnc\Nextcloud\CNC\Routron", r"\\nas\cnc\Fräse", "D:/CNC/Fräse 2", "/home/cnc/nc"] {
+        let mut folder = Folder::default();
+        run(&mut folder, changed(mill(), "folder", json!(path))).unwrap_or_else(|e| panic!("{path}: {e:?}"));
+        assert_eq!(program_folder(&only(&mut folder)).unwrap(), path);
+    }
+    for bad in [r"C:\CNC\..\Windows", r"C:\CNC\a?b", r"C:\CNC\a:b", "C:\\CNC\n", r"C:\CNC "] {
+        let mut folder = Folder::default();
+        let e = run(&mut folder, changed(mill(), "folder", json!(bad))).unwrap_err();
+        assert_eq!(e.field, "folder", "{bad:?}: {e:?}");
+    }
     // The ending is letters and digits, no dot.
     let mut folder = Folder::default();
     let e = run(&mut folder, changed(mill(), "program_ending", json!("n.c"))).unwrap_err();
@@ -343,7 +354,7 @@ fn a_torch_belongs_to_a_plasma_table_only() {
 #[test]
 fn a_file_of_another_format_a_newer_version_or_a_broken_list_is_refused() {
     let cases: &[(&str, &str)] = &[
-        (r#"{"format":"fcam-machines","version":2,"machines":[]}"#, "neueren FCam"),
+        (r#"{"format":"fcam-machines","version":3,"machines":[]}"#, "neueren FCam"),
         (r#"{"format":"fcam-machines","version":1,"machines":[],"extra":1}"#, "beschädigt"),
         (r#"{"format":"other","version":1,"machines":[]}"#, "keine FCam-Maschinenliste"),
         (r#"{"format":"fcam-machines","machines":[]}"#, "keine Version"),
@@ -363,7 +374,7 @@ fn a_duplicate_name_is_refused() {
     let mut folder = Folder::default();
     let mut machine = Machine::new("Doppelt");
     machine.post = Some("linuxcnc".into());
-    let entry = MachineEntry { machine, folder: None, program_ending: None };
+    let entry = MachineEntry { machine, folder: None, program_ending: None, tools: Vec::new() };
     let list = MachineList { format: "fcam-machines".into(), version: 1, machines: vec![entry.clone(), entry] };
     let e = save(&mut folder, &list).unwrap_err();
     assert_eq!(e.field, "name");
@@ -435,4 +446,55 @@ fn a_machine_opened_in_its_form_comes_back_unchanged_with_its_rotary_axis() {
     let mut lathe = before.machines[1].clone();
     lathe.machine.kind = MachineKind::Lathe;
     assert_eq!(super::form(&lathe), Value::Null);
+}
+
+#[test]
+fn the_machine_dialog_names_the_machines_there_and_loads_one_by_its_name() {
+    let mut folder = Folder::default();
+    let hook = |folder: &mut Folder, values: Value| super::dialog_fields(folder, values.as_object().unwrap());
+    let empty = hook(&mut folder, json!({}));
+    assert!(empty["name"]["hint"].as_str().unwrap().contains("noch keine Maschine"), "{empty:?}");
+    run(&mut folder, mill()).expect("Fräse 1");
+    run(&mut folder, changed(mill(), "name", json!("Routron"))).expect("Routron");
+    let blank = hook(&mut folder, json!({"name": ""}));
+    assert!(blank["name"]["hint"].as_str().unwrap().starts_with("vorhanden: Fräse 1, Routron"), "{blank:?}");
+    let known = hook(&mut folder, json!({"name": "routron"}));
+    assert!(known["name"]["hint"].as_str().unwrap().starts_with("„Routron“ gibt es"), "{known:?}");
+    assert_eq!(known["max_feed"]["default"], json!(5000.0), "its values as defaults");
+    assert!(!known.contains_key("name") || known["name"].get("default").is_none(), "the name stays as typed");
+    let new = hook(&mut folder, json!({"name": "Laser"}));
+    assert!(new["name"]["hint"].as_str().unwrap().starts_with("neue Maschine „Laser“"), "{new:?}");
+    assert_eq!(new.len(), 1, "nothing loaded for a new name");
+}
+
+/// FCam 0.49.0: a mill's macros before each tool change and at the end, lines separated by `|`,
+/// checked in its control's language; the form gives them back as typed.
+#[test]
+fn a_mill_keeps_its_tool_change_and_park_macros_checked_in_its_controls_language() {
+    let mut folder = Folder::default();
+    let with = changed(changed(mill(), "tool_change_macro", json!("G53 G0 Z0")), "park_macro", json!(" G53 G0 Z0 | G0 X500 Y-200 |"));
+    run(&mut folder, with).unwrap();
+    let entry = only(&mut folder);
+    assert_eq!(entry.machine.tool_change_macro, ["G53 G0 Z0"]);
+    assert_eq!(entry.machine.park_macro, ["G53 G0 Z0", "G0 X500 Y-200"]);
+    let form = super::form(&entry);
+    assert_eq!((form["tool_change_macro"].as_str(), form["park_macro"].as_str()), (Some("G53 G0 Z0"), Some("G53 G0 Z0 | G0 X500 Y-200")));
+    run(&mut folder, form).unwrap();
+    assert_eq!(only(&mut folder), entry, "back unchanged through the form");
+    // Across before Z is up, Z in the work offset, a Klartext line for a G-code control: refused on the field.
+    for (field, text) in [("park_macro", "G0 X500 Y-200"), ("tool_change_macro", "G0 Z50"), ("tool_change_macro", "L Z+0 R0 FMAX M91")] {
+        let e = run(&mut folder, changed(mill(), field, json!(text))).unwrap_err();
+        assert_eq!(e.field, field, "{text}: {}", e.reason);
+        assert!(e.reason.contains("Fräse 1"), "{}", e.reason);
+    }
+    // Heidenhain takes its own lines.
+    let heidenhain = changed(changed(mill(), "post", json!("heidenhain")), "tool_change_macro", json!("L Z+0 R0 FMAX M91"));
+    run(&mut folder, heidenhain).unwrap();
+    assert_eq!(only(&mut folder).machine.tool_change_macro, ["L Z+0 R0 FMAX M91"]);
+    // A plasma table has none; leaving the field out removes the macro.
+    let e = run(&mut folder, changed(plasma(), "park_macro", json!("G53 G0 Z0"))).unwrap_err();
+    assert_eq!(e.field, "park_macro");
+    run(&mut folder, mill()).unwrap();
+    assert!(only(&mut folder).machine.tool_change_macro.is_empty());
+    assert!(!folder.text().contains("macro"), "not written when empty: {}", folder.text());
 }

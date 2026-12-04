@@ -1,4 +1,13 @@
-//! `model-face`: face the stock over one body's exact bounding box.
+//! `model-face`: face the stock over one body's exact bounding box, or only picked faces.
+//!
+//! With `faces` (level faces picked on the model) only those are faced, by
+//! [`fcam_core::face_area`], the faces at one height together and the heights from the highest
+//! down, each `stock_top` above to `depth` below its own faces: the tool runs past an edge where the part drops away there, stays
+//! inside where a wall rises beside the face, and keeps clear of the part's higher material and
+//! of every other body standing above the face (`keep_clear` from those, 1 mm by default),
+//! shortening its overrun there; the reply names those places (`shortened`, `warnings`).
+//! `finish_edges` adds one round along the outline. Clamps that are not modelled as bodies
+//! are unknown to FCam.
 //!
 //! The outline is the body's exact `bbox` from `document.inspect`, grown by `margin`. The cut
 //! starts `stock_top` above the body's top and runs down to `depth` below it. The clearance is
@@ -6,11 +15,12 @@
 //! hit between lanes. Work coordinates are model coordinates less the work zero (`zero_x`,
 //! `zero_y`, `zero_z`); the tool axis is Z.
 
-use fcam_core::{Cut, FaceParams, Feeds, Heights, ToolKind, face};
+use fcam_core::{Cut, FaceArea, FaceParams, FaceStrategy, Feeds, Heights, Keepout, ToolKind, Toolpath, face, face_area};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
+use solidcore_record::{Loop2, Region2, Seg2, Vec2};
 
+use super::edges::{FaceNames, face_outlines};
 use super::model::highest_point;
 use super::{EntryError, Host, Job, Planned, linuxcnc, one, plan_one, post_planned, refuse};
 
@@ -18,6 +28,10 @@ use super::{EntryError, Host, Job, Planned, linuxcnc, one, plan_one, post_planne
 const CLEARANCE_GAP: f64 = 10.0;
 /// Above the start height, where each pass retracts (mm).
 const RETRACT_GAP: f64 = 2.0;
+/// Room the tool keeps from other bodies above picked faces, by default (mm).
+const KEEP_CLEAR: f64 = 1.0;
+/// A body reaching this little above the faces does not stand above them (mm).
+const ABOVE: f64 = 0.001;
 
 #[derive(Deserialize)]
 struct Inspected {
@@ -33,7 +47,7 @@ struct InspectedBody {
 }
 
 #[derive(Clone, Deserialize)]
-struct BBox {
+pub(crate) struct BBox {
     min: [f64; 3],
     max: [f64; 3],
 }
@@ -54,6 +68,9 @@ fn body_bbox(host: &mut dyn Host, name: &str) -> Result<BBox, EntryError> {
 /// then it is unused outside the tests.
 pub(crate) const FACE_KEYS: &[&str] = &[
     "body",
+    "faces",
+    "finish_edges",
+    "keep_clear",
     "stock_top",
     "depth",
     "margin",
@@ -63,6 +80,9 @@ pub(crate) const FACE_KEYS: &[&str] = &[
     "corner_radius",
     "stepover",
     "overrun",
+    "strategy",
+    "direction",
+    "angle",
     "stepdown",
     "feed",
     "spindle_rpm",
@@ -79,6 +99,16 @@ pub(crate) const FACE_KEYS: &[&str] = &[
 pub(crate) struct FaceInput {
     /// The body whose top is faced, by name.
     body: String,
+    /// Planar faces of `body` (names from `model.faces`), all at one height: only they are
+    /// faced, not the body's box.
+    #[serde(default)]
+    faces: Option<FaceNames>,
+    /// With `faces`: one round along their outline after the passes, the tool inside it.
+    #[serde(default)]
+    finish_edges: bool,
+    /// With `faces`: room between the tool and other bodies above the faces (mm); default 1.
+    #[serde(default)]
+    keep_clear: Option<f64>,
     /// How far above the body's top the stock starts (mm); default 1.
     #[serde(default = "one_mm")]
     stock_top: f64,
@@ -102,6 +132,15 @@ pub(crate) struct FaceInput {
     stepover: Option<f64>,
     /// How far the tool's edge clears the stock's edge (mm); default half the tool diameter.
     overrun: Option<f64>,
+    /// How the passes lie: zigzag lanes (default), one-way lanes, or rings in or out.
+    #[serde(default)]
+    strategy: FaceStrategy,
+    /// The lanes' direction: along X (default), along Y, or at `angle`.
+    #[serde(default)]
+    direction: Direction,
+    /// The lanes' angle from +X (degrees, counter-clockwise), with `direction` `angle`.
+    #[serde(default)]
+    angle: f64,
     /// Depth of each pass (mm); default the tool diameter.
     stepdown: Option<f64>,
     #[serde(default)]
@@ -118,6 +157,28 @@ pub(crate) struct FaceInput {
     zero_y: f64,
     #[serde(default)]
     zero_z: f64,
+}
+
+/// Which way facing lanes run.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    #[default]
+    X,
+    Y,
+    Angle,
+}
+
+impl Direction {
+    /// The lanes' angle from +X in radians, `degrees` for [`Direction::Angle`].
+    fn radians(self, degrees: f64) -> Result<f64, EntryError> {
+        match self {
+            Direction::X => Ok(0.0),
+            Direction::Y => Ok(std::f64::consts::FRAC_PI_2),
+            Direction::Angle if degrees.is_finite() && degrees.abs() <= 360.0 => Ok(degrees.to_radians()),
+            Direction::Angle => Err(refuse("angle", "must be a number of degrees from -360 to 360")),
+        }
+    }
 }
 
 fn one_mm() -> f64 {
@@ -180,6 +241,14 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     if !highest.is_finite() {
         return Err(EntryError::host("document.inspect", "it gave no body with a bounding box, so FCam can't tell how high to travel"));
     }
+    let names = input.faces.as_ref().map(FaceNames::names).unwrap_or_default();
+    if !names.is_empty() {
+        let settings = Settings { stock_top, depth, stepover, overrun, stepdown, feed, rpm, highest };
+        return area_plan(host, &input, &names, settings);
+    }
+    if input.finish_edges {
+        return Err(refuse("finish_edges", "der Schlichtumlauf geht nur an angeklickten Flächen, nicht am ganzen Körper"));
+    }
     let bbox = body_bbox(host, &input.body)?;
     if !bbox.min.iter().chain(&bbox.max).all(|v| v.is_finite()) {
         return Err(EntryError::host("document.inspect", format!("the box of `{}` is not finite", input.body)));
@@ -202,7 +271,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
     let stepover = crate::area_stepover(&tool, input.stepover.map(|_| stepover), 0.7)?;
     let cut = Cut { heights: Heights { clearance, retract, top, bottom }, feeds: Feeds { cut: feed, plunge: feed / 3.0 }, stepdown };
-    let params = FaceParams { stepover, overrun };
+    let params = FaceParams { stepover, overrun, angle: input.direction.radians(input.angle)?, strategy: input.strategy };
     let path = face(lo, hi, &tool, &params, &cut)?;
     let job = Job { name: "Face".into(), tool, spindle_rpm: rpm, coolant: input.coolant, post: &input.post, canned_cycles: None, work_offset: None };
     let mut planned = plan_one(job, path, &cut.heights)?;
@@ -211,6 +280,126 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     planned.extra.insert("top".into(), json!(top));
     planned.extra.insert("bottom".into(), json!(bottom));
     planned.extra.insert("clearance".into(), json!(clearance));
+    Ok(planned)
+}
+
+/// The checked numbers [`face_plan`] hands [`area_plan`].
+struct Settings {
+    stock_top: f64,
+    depth: f64,
+    stepover: f64,
+    overrun: f64,
+    stepdown: f64,
+    feed: f64,
+    rpm: f64,
+    /// The highest point of the design (model Z).
+    highest: f64,
+}
+
+/// Faces only the picked faces `names` of `input.body` (see the module documentation): the faces
+/// at one height together, the heights one after the other from the highest down.
+fn area_plan(host: &mut dyn Host, input: &FaceInput, names: &[String], s: Settings) -> Result<Planned, EntryError> {
+    let keep_clear = at_least_zero("keep_clear", input.keep_clear, KEEP_CLEAR)?;
+    let outlines = face_outlines(host, &input.body, names)?;
+    let zero = Vec2 { x: input.zero_x, y: input.zero_y };
+    let work = |seg: Seg2| -> Seg2 {
+        let sub = |v: Vec2| Vec2 { x: v.x - zero.x, y: v.y - zero.y };
+        match seg {
+            Seg2::Line { a, b } => Seg2::Line { a: sub(a), b: sub(b) },
+            Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: sub(center), radius, start, sweep },
+            other => other,
+        }
+    };
+    let inspected: Inspected =
+        host_reply("document.inspect", host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false}))?)?;
+    // The cut's height is the same at every level: one tool for all.
+    let flute_length = input.flute_length.unwrap_or_else(|| (s.stock_top + s.depth).max(1.0) + 5.0);
+    let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
+    let stepover = crate::area_stepover(&tool, input.stepover.map(|_| s.stepover), 0.7)?;
+    let params = FaceParams { stepover, overrun: s.overrun, angle: input.direction.radians(input.angle)?, strategy: input.strategy };
+    let highest_top = outlines.first().map_or(0.0, |o| o.z - input.zero_z) + s.stock_top;
+    let clearance = (s.highest - input.zero_z + CLEARANCE_GAP).max(highest_top + RETRACT_GAP + 8.0);
+    let mut moves = Vec::new();
+    let mut others: Vec<String> = Vec::new();
+    let mut shortened: Vec<Vec2> = Vec::new();
+    let mut levels: Vec<Value> = Vec::new();
+    let mut last: Option<Heights> = None;
+    for outline in outlines {
+        let regions: Vec<Region2> = outline
+            .regions
+            .into_iter()
+            .map(|r| Region2 {
+                outer: Loop2 { segs: r.outer.segs.into_iter().map(work).collect() },
+                holes: r.holes.into_iter().map(|h| Loop2 { segs: h.segs.into_iter().map(work).collect() }).collect(),
+            })
+            .collect();
+        let mut keepouts: Vec<Keepout> = outline.above.into_iter().map(|seg| Keepout { seg: work(seg), gap: 0.0 }).collect();
+        // Every other body reaching above the faces, as its box seen from above.
+        for body in inspected.bodies.iter().filter(|b| b.name != input.body) {
+            let Some(bbox) = &body.bbox else { continue };
+            if !(bbox.max[2] > outline.z + ABOVE) || !bbox.min.iter().chain(&bbox.max).all(|v| v.is_finite()) {
+                continue;
+            }
+            let (lo, hi) = (Vec2 { x: bbox.min[0], y: bbox.min[1] }, Vec2 { x: bbox.max[0], y: bbox.max[1] });
+            let corners = [lo, Vec2 { x: hi.x, y: lo.y }, hi, Vec2 { x: lo.x, y: hi.y }];
+            for k in 0..4 {
+                keepouts.push(Keepout { seg: work(Seg2::Line { a: corners[k], b: corners[(k + 1) % 4] }), gap: keep_clear });
+            }
+            if !others.contains(&body.name) {
+                others.push(body.name.clone());
+            }
+        }
+        let face_z = outline.z - input.zero_z;
+        let (top, bottom) = (face_z + s.stock_top, face_z - s.depth);
+        let heights = Heights { clearance, retract: top + RETRACT_GAP, top, bottom };
+        let cut = Cut { heights, feeds: Feeds { cut: s.feed, plunge: s.feed / 3.0 }, stepdown: s.stepdown };
+        let area = FaceArea { regions, walls: outline.walls.into_iter().map(work).collect(), keepouts, finish_edges: input.finish_edges };
+        let faced = face_area(&area, &tool, &params, &cut).map_err(|e| {
+            let e = EntryError::from(e);
+            if e.reason.contains("round along the edges") {
+                refuse("finish_edges", format!("der Schlichtumlauf passt nicht: {}", e.reason))
+            } else {
+                refuse("faces", e.reason)
+            }
+        })?;
+        // Each level starts and ends at the clearance height, so the next follows from there.
+        moves.extend(faced.path.moves);
+        shortened.extend(faced.shortened);
+        levels.push(json!({"z": outline.z, "top": top, "bottom": bottom}));
+        last = Some(heights);
+    }
+    let Some(lowest) = last else { return Err(refuse("faces", "keine Fläche ausgewählt")) };
+    let path = Toolpath::new(moves);
+    let job =
+        Job { name: "Face area".into(), tool, spindle_rpm: s.rpm, coolant: input.coolant, post: &input.post, canned_cycles: None, work_offset: None };
+    // Checked against the lowest level's heights: every level was checked against its own.
+    let mut planned = plan_one(job, path, &lowest)?;
+    planned.extra.insert("body".into(), json!(input.body));
+    planned.extra.insert("faces".into(), json!(names));
+    planned.extra.insert("top".into(), json!(highest_top));
+    planned.extra.insert("bottom".into(), json!(lowest.bottom));
+    planned.extra.insert("clearance".into(), json!(clearance));
+    if levels.len() > 1 {
+        planned.extra.insert("levels".into(), json!(levels));
+    }
+    if !others.is_empty() {
+        planned.extra.insert("keep_clear_of".into(), json!(others));
+    }
+    if !shortened.is_empty() {
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        let places: Vec<[f64; 2]> = shortened.iter().map(|p| [round(p.x), round(p.y)]).collect();
+        let first = places[0];
+        planned.extra.insert(
+            "warnings".into(),
+            json!([format!(
+                "Überlauf an {} Stelle(n) gekürzt: dort steht etwas über der Fläche (z. B. bei X {} Y {}); die Fläche kann dort nicht ganz bis zum Rand fertig sein",
+                places.len(),
+                first[0],
+                first[1]
+            )]),
+        );
+        planned.extra.insert("shortened".into(), json!(places));
+    }
     Ok(planned)
 }
 
