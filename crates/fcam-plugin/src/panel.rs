@@ -375,7 +375,7 @@ pub(crate) fn declarations() -> Declarations {
             label: (*label).into(),
             kind: match *kind {
                 "choice" => FieldKind::Choice,
-                "length" => FieldKind::Length,
+                // A length is typed as text (`lists::FILTER_FIELDS`).
                 _ => FieldKind::Text,
             },
             choices: if *kind == "choice" { lists::kind_choices() } else { Vec::new() },

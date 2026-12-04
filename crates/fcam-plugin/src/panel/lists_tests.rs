@@ -230,11 +230,19 @@ fn the_tools_panel_filters_by_kind_diameter_length_and_text() {
     assert_eq!(reply["of"], 4);
     assert_eq!(names(&app), ["T1", "T2", "T4", "3 von 4 Werkzeugen; „Filter leeren“ zeigt alle"]);
     assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/kind"), Some(&Cell::Text("Schaftfräser".into())));
-    // Diameter from and to, in mm; the form shows them again.
-    change(&mut app, "d_min", json!(5.0)).unwrap();
+    // Diameter from and to, in mm, typed as text (a comma too); the form shows them again as text,
+    // empty for no limit, so a typed digit never lands beside a "0".
+    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_min"), Some(&Cell::Text(String::new())));
+    change(&mut app, "d_min", json!("5")).unwrap();
+    change(&mut app, "d_max", json!("8,5")).unwrap();
+    assert_eq!(names(&app)[..1], ["T1"]);
+    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_min"), Some(&Cell::Text("5".into())));
+    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_max"), Some(&Cell::Text("8.5".into())));
+    // Emptied: no limit again; a script may still send a number.
+    change(&mut app, "d_max", json!("")).unwrap();
+    assert_eq!(names(&app)[..2], ["T1", "T2"]);
     change(&mut app, "d_max", json!(8.0)).unwrap();
     assert_eq!(names(&app)[..1], ["T1"]);
-    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_min"), Some(&Cell::Number(5.0)));
     // "Aktualisieren" keeps the filter: it is a setting, not panel state.
     press(&mut app, TOOLS_PANEL, TOOLS_REFRESH, "").unwrap();
     assert_eq!(names(&app)[..1], ["T1"]);

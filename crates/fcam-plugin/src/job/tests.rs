@@ -712,7 +712,7 @@ fn the_list_shows_the_job_as_a_tree() {
         tree,
         [
             "Job „Platte“",
-            "├─ Aufspannung 1 · LinuxCNC · Nullpunktspeicher der Steuerung",
+            "├─ Aufspannung 1 · LinuxCNC · G54",
             "│  ├─ Nullpunkt X0 Y0 Z0",
             "│  ├─ Werkzeuge: T1",
             "│  └─ Bearbeitungen",
@@ -1033,6 +1033,58 @@ fn a_zero_per_axis_takes_each_axis_from_the_stock_the_model_or_a_number() {
     let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
     assert_eq!(words(&program, 'X'), [102.0]);
     assert!(words(&program, 'Y').contains(&3.0), "{program:?}");
+}
+
+/// FCam 0.49.7: the box round the model may grow by its own margin on each side; the zero at the
+/// stock (X min, Y min, top) and so every coordinate of the program follow it.
+#[test]
+fn a_margin_per_side_moves_the_stock_and_its_zero() {
+    // Model X −60..60, Y −40..40, Z 0..25; all round 2 mm, but X− 5, Y− 3, Z+ 2 and the rest 1.
+    let sides = json!({"stock_margin": 2, "stock_margin_sides": true, "stock_margin_x_min": 5, "stock_margin_x_max": 1,
+        "stock_margin_y_min": 3, "stock_margin_y_max": 1, "stock_margin_z_min": 1, "stock_margin_z_max": 2});
+    let mut plate = plate_job(sides);
+    let setup = plate.folder.job("Platte")["setups"][0].clone();
+    assert_eq!(setup["stock"]["sides"], json!([5.0, 1.0, 3.0, 1.0, 1.0, 2.0]));
+    assert_eq!(setup["zero"]["at"], json!([-65.0, -43.0, 27.0]));
+    // The hole at model X30 Y10, from the zero X−65 Y−43: X95 Y53.
+    let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
+    assert_eq!(words(&program, 'X'), [95.0]);
+    assert!(words(&program, 'Y').contains(&53.0), "{program:?}");
+    let listed = run_plate(&mut plate, "job", json!({"job": "Platte"})).unwrap();
+    let tree = listed["tree"].to_string();
+    assert!(tree.contains("Zugabe je Seite (X− 5, X+ 1, Y− 3, Y+ 1, Z− (unten) 1, Z+ (oben) 2 mm)"), "{tree}");
+    // One side changed alone keeps the others.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "stock_margin_x_min": 10})).unwrap();
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["stock"]["sides"], json!([10.0, 1.0, 3.0, 1.0, 1.0, 2.0]));
+    // Off: the margin all round again, 2 mm.
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "stock_margin_sides": false})).unwrap();
+    let setup = plate.folder.job("Platte")["setups"][0].clone();
+    assert!(setup["stock"].get("sides").is_none(), "{setup}");
+    let program = lines(&run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap());
+    assert_eq!(words(&program, 'X'), [92.0]);
+    // A side over the limit is refused at its field.
+    let e = run_plate(&mut plate, "setup", json!({"job": "Platte", "stock_margin_z_max": 1.0e5})).unwrap_err();
+    assert_eq!(e.field, "stock_margin_z_max");
+}
+
+/// FCam 0.49.7: a new setup that names no work offset gets G54; one stored without keeps none,
+/// and 0 still means the control's active one.
+#[test]
+fn a_new_setup_gets_g54_and_an_old_one_keeps_its_work_offset() {
+    let mut folder = platte();
+    assert_eq!(folder.job("Platte")["setups"][0]["work_offset"], 1);
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B"})).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][1]["work_offset"], 1);
+    let shown = run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    assert!(shown["gcode"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().contains("G54")), "{shown}");
+    // A setup saved by an older FCam without a work offset keeps none.
+    let mut job = folder.job("Platte");
+    job["setups"][0].as_object_mut().unwrap().remove("work_offset");
+    folder.storage.put_job("Platte", job);
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "coolant": true})).unwrap();
+    assert!(folder.job("Platte")["setups"][0].get("work_offset").is_none(), "{}", folder.job("Platte"));
+    run(&mut folder, "setup", json!({"job": "Platte", "name": "B", "work_offset": 0})).unwrap();
+    assert!(folder.job("Platte")["setups"][1].get("work_offset").is_none());
 }
 
 /// A pick while the zero sits on a box keeps the box for the other axes.
@@ -1433,7 +1485,8 @@ fn a_changed_tool_keeps_what_its_form_does_not_show_while_it_stays_that_cutter()
 fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
     let manifest: Value = serde_json::from_str(include_str!("../../../../plugin/plugin.json")).unwrap();
     let entry = manifest["runtime"]["entries"].as_array().unwrap().iter().find(|e| e["name"] == "tool").unwrap();
-    let kinds: Vec<&str> = entry["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap().iter().map(|k| k["const"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> =
+        entry["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap().iter().map(|k| k["const"].as_str().unwrap()).collect();
     assert_eq!(kinds, super::TOOL_FORM_KINDS);
     // A kind the form does not offer is not opened in it.
     assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), super::Owner::Library), Value::Null);

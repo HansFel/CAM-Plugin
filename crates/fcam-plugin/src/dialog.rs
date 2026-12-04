@@ -326,6 +326,11 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
     if let Some(setup) = setup {
         reply.insert("post".into(), json!({"default": setup.post}));
         reply.insert("work_offset".into(), json!({"default": setup.work_offset.unwrap_or(0)}));
+        // The margin per side as the setup has it: the switch would else reset it to all round.
+        reply.insert("stock_margin_sides".into(), json!({"default": setup.stock.sides.is_some()}));
+        for (field, value) in job::STOCK_SIDE_FIELDS.iter().zip(setup.stock.margins()) {
+            reply.insert((*field).into(), json!({"default": value}));
+        }
         lock_orientation(&mut reply, setup);
     }
     // The machine the setup runs on: its own, else the job's.

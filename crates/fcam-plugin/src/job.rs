@@ -27,6 +27,11 @@ use serde_json::{Map, Value, json};
 pub(crate) const CAM_GRANT: &str = "cam";
 pub(crate) const READ_FILE: &str = "files.read-file";
 const STORAGE_GET: &str = "storage.get";
+/// The setup form's per-side margin fields, in the order of `StockSetup::sides`.
+pub(crate) const STOCK_SIDE_FIELDS: [&str; 6] =
+    ["stock_margin_x_min", "stock_margin_x_max", "stock_margin_y_min", "stock_margin_y_max", "stock_margin_z_min", "stock_margin_z_max"];
+/// The work offset of a new setup that names none: G54 (FCam 0.49.7; before, the control's).
+const NEW_WORK_OFFSET: u8 = 1;
 /// The setup dialog's "kein Werkstoff": clears the stock's material.
 const NO_MATERIAL: &str = "none";
 const STORAGE_PATCH: &str = "storage.patch";
@@ -713,6 +718,23 @@ pub(crate) struct SetupInput {
     /// The stock and its numbers; each none: unchanged (a new setup: the box round the model).
     stock_kind: Option<StockKind>,
     stock_margin: Option<f64>,
+    /// A margin per side (FCam 0.49.7): on takes the six below (an empty one: as it was, at
+    /// first the margin all round); off: the margin all round again. None: unchanged, or on
+    /// when a side is given.
+    #[serde(default)]
+    stock_margin_sides: Option<bool>,
+    #[serde(default)]
+    stock_margin_x_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_x_max: Option<f64>,
+    #[serde(default)]
+    stock_margin_y_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_y_max: Option<f64>,
+    #[serde(default)]
+    stock_margin_z_min: Option<f64>,
+    #[serde(default)]
+    stock_margin_z_max: Option<f64>,
     stock_min_x: Option<f64>,
     stock_min_y: Option<f64>,
     stock_min_z: Option<f64>,
@@ -730,7 +752,8 @@ pub(crate) struct SetupInput {
     /// New setups default to LinuxCNC; an existing setup keeps its post when this is omitted.
     #[serde(default)]
     post: Option<String>,
-    /// 1 to 6 for G54 to G59; 0 removes the offset. Omitted: keep an existing setup's value.
+    /// 1 to 6 for G54 to G59; 0: none, the control's active one. Omitted: keep an existing
+    /// setup's value; a new setup gets G54.
     work_offset: Option<u8>,
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
@@ -855,7 +878,11 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             zero: ZeroSetup::default(),
             post: input.post.clone().unwrap_or_else(crate::linuxcnc),
             machine: None,
-            work_offset: input.work_offset.filter(|n| *n != 0),
+            work_offset: match input.work_offset {
+                Some(0) => None,
+                Some(n) => Some(n),
+                None => Some(NEW_WORK_OFFSET),
+            },
             coolant: input.coolant.unwrap_or(false),
             orientation: input.orientation.unwrap_or_default(),
             stock: stock_of(&input, None),
@@ -951,7 +978,11 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         let work_offset = match input.work_offset {
             Some(0) => None,
             Some(n) => Some(n),
-            None => found.and_then(|i| job.setups.get(i).and_then(|s| s.work_offset)),
+            // Omitted: an existing setup keeps its own, a new one gets G54.
+            None => match found {
+                Some(i) => job.setups.get(i).and_then(|s| s.work_offset),
+                None => Some(NEW_WORK_OFFSET),
+            },
         };
         let setup =
             Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, machine, work_offset, coolant, orientation, stock, operations };
@@ -985,6 +1016,25 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
         stock.kind = kind;
     }
     set(&mut stock.margin, input.stock_margin);
+    let sides = [
+        input.stock_margin_x_min,
+        input.stock_margin_x_max,
+        input.stock_margin_y_min,
+        input.stock_margin_y_max,
+        input.stock_margin_z_min,
+        input.stock_margin_z_max,
+    ];
+    match input.stock_margin_sides {
+        Some(false) => stock.sides = None,
+        on if on == Some(true) || sides.iter().any(Option::is_some) => {
+            let mut each = stock.margins();
+            for (slot, side) in each.iter_mut().zip(sides) {
+                set(slot, side);
+            }
+            stock.sides = Some(each);
+        }
+        _ => {}
+    }
     let corners = [(input.stock_min_x, input.stock_max_x), (input.stock_min_y, input.stock_max_y), (input.stock_min_z, input.stock_max_z)];
     for (i, (lo, hi)) in corners.into_iter().enumerate() {
         set(&mut stock.min[i], lo);
@@ -1055,6 +1105,12 @@ pub(crate) fn setup_stock(host: &mut dyn Host, job: &JobFile, s: usize) -> Resul
         let field = match e.field.as_str() {
             "kind" | "stock" => "stock_kind",
             "margin" => "stock_margin",
+            "margin_x_min" => "stock_margin_x_min",
+            "margin_x_max" => "stock_margin_x_max",
+            "margin_y_min" => "stock_margin_y_min",
+            "margin_y_max" => "stock_margin_y_max",
+            "margin_z_min" => "stock_margin_z_min",
+            "margin_z_max" => "stock_margin_z_max",
             "min" => "stock_min_x",
             "max" => "stock_max_x",
             "center" => "stock_center_x",
@@ -2362,6 +2418,10 @@ pub(crate) fn mm_formatted(v: f64) -> String {
 /// A setup's stock in one line, for the tree.
 fn stock_label(stock: &StockSetup) -> String {
     let shape = match stock.kind {
+        StockKind::ModelBox if stock.sides.is_some() => {
+            let each: Vec<String> = crate::stock::SIDE_LABELS.iter().zip(stock.margins()).map(|(side, m)| format!("{side} {}", mm(m))).collect();
+            format!("Kasten um das Modell + Zugabe je Seite ({} mm)", each.join(", "))
+        }
         StockKind::ModelBox if stock.margin > 0.0 => format!("Kasten um das Modell + {} mm", mm(stock.margin)),
         StockKind::ModelBox => "Kasten um das Modell".to_owned(),
         StockKind::Box => {
@@ -2654,6 +2714,10 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     let stock = &setup.stock;
     form.insert("stock_kind".into(), json!(stock.kind));
     form.insert("stock_margin".into(), json!(stock.margin));
+    form.insert("stock_margin_sides".into(), json!(stock.sides.is_some()));
+    for (field, value) in STOCK_SIDE_FIELDS.iter().zip(stock.margins()) {
+        form.insert((*field).into(), json!(value));
+    }
     form.insert("stock_min_x".into(), json!(stock.min[0]));
     form.insert("stock_min_y".into(), json!(stock.min[1]));
     form.insert("stock_min_z".into(), json!(stock.min[2]));

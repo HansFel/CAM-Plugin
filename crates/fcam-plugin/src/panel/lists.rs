@@ -49,12 +49,14 @@ pub(crate) const TOOLS_TOOLBAR: &[(&str, &str)] =
 pub(crate) const FILTER: &str = "/filter";
 /// The kind field's choice for every kind.
 pub(crate) const ALL_KINDS: &str = "alle";
-/// The filter's fields: key, label and kind (`choice`, `length` or `text`).
+/// The filter's fields: key, label and kind (`choice`, `length` or `text`). A `length` is drawn as
+/// a text field holding mm (FCam 0.49.6): SolidCraft's panel number field redraws the stored
+/// value while the change is on its way, so a typed digit landed beside the old "0".
 pub(crate) const FILTER_FIELDS: &[(&str, &str, &str)] = &[
     ("kind", "Art", "choice"),
-    ("d_min", "Ø ab", "length"),
-    ("d_max", "Ø bis", "length"),
-    ("length_min", "Schneide ab", "length"),
+    ("d_min", "Ø ab (mm)", "length"),
+    ("d_max", "Ø bis (mm)", "length"),
+    ("length_min", "Schneide ab (mm)", "length"),
     ("text", "Suche", "text"),
 ];
 /// The per-user settings key of the filter.
@@ -98,16 +100,25 @@ impl Filter {
         let kind = self.kind.map_or(ALL_KINDS, crate::sheet::kind_label);
         vec![
             (at("kind"), Cell::Text(kind.into())),
-            (at("d_min"), Cell::Number(self.d_min)),
-            (at("d_max"), Cell::Number(self.d_max)),
-            (at("length_min"), Cell::Number(self.length_min)),
+            (at("d_min"), Cell::Text(mm_text(self.d_min))),
+            (at("d_max"), Cell::Text(mm_text(self.d_max))),
+            (at("length_min"), Cell::Text(mm_text(self.length_min))),
             (at("text"), Cell::Text(self.text.clone())),
         ]
     }
 
     /// The filter with field `key` (a form field's event path ends in it) set to `value`.
     fn with(mut self, key: &str, value: &Value) -> Result<Filter, EntryError> {
-        let length = || value.as_f64().filter(|v| v.is_finite()).map(|v| v.max(0.0)).ok_or_else(|| refuse("value", "eine Länge in mm"));
+        // A length field's text ("6", "6,5", empty: no limit), or a number from a script.
+        let length = || {
+            let number = match value {
+                Value::String(text) if text.trim().is_empty() => Some(0.0),
+                Value::String(text) => text.trim().replace(',', ".").parse::<f64>().ok(),
+                Value::Null => Some(0.0),
+                other => other.as_f64(),
+            };
+            number.filter(|v| v.is_finite()).map(|v| v.max(0.0)).ok_or_else(|| refuse("value", "eine Länge in mm"))
+        };
         match key {
             "kind" => {
                 let label = value.as_str().unwrap_or(ALL_KINDS);
@@ -121,6 +132,15 @@ impl Filter {
         }
         Ok(self)
     }
+}
+
+/// A filter length as its field shows it: empty for no limit, else mm without trailing zeros.
+fn mm_text(value: f64) -> String {
+    if value <= 0.0 {
+        return String::new();
+    }
+    let text = format!("{value:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// The saved filter; none saved or unreadable: no filter.

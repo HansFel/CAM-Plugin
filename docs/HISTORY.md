@@ -770,3 +770,15 @@ each other: `platte.sc` (a 100 × 60 × 10 plate, from `fixtures/platte.json` wi
 `platte-maschine.sc`, which `job-post` writes. When the job format changes, rebuild them in that order.
 
 Licence: MIT OR Apache-2.0. See `NOTICE.md` for where the code comes from.
+
+FCam 0.49.6: the tools panel's filter fields "Ø ab", "Ø bis" and "Schneide ab" are text fields in
+mm ("6", "6,5", empty: no limit). SolidCraft 0.54's panel number field draws the stored value
+again while a change is on its way to the plugin, so each typed digit landed beside the old "0"
+(typing 6 gave 60 or 06). Its text field keeps what is typed until the plugin's answer arrives.
+
+FCam 0.49.7: the stock "Modellkasten + Zugabe" may take a margin per side ("Zugabe je Seite":
+X−, X+, Y−, Y+, Z− and Z+ in model axes, `stock.sides` in the job); off, the margin all round
+holds as before. The stock zero and so the program follow it. A new setup that names no work
+offset gets G54 (`work_offset` 1, the form's default); setups saved before keep theirs, and 0
+still leaves it to the control. plugin.json keeps 14 KiB free instead of 16: FCam has the host's
+32 entries, so the rest only has to hold new fields.

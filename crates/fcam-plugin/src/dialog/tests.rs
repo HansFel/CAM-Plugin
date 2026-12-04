@@ -205,6 +205,13 @@ fn the_setup_dialog_defaults_to_the_existing_post_and_work_offset() {
     let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1", "post": "linuxcnc", "work_offset": 0}));
     assert_eq!(reply["post"]["default"], "fanuc");
     assert_eq!(reply["work_offset"]["default"], 2);
+    // The margin switch and its sides as stored, so Run does not turn a per-side margin back
+    // into the margin all round (FCam 0.49.7).
+    assert_eq!(reply["stock_margin_sides"]["default"], false);
+    execute_with(&mut host, "setup", r#"{"job":"Platte","stock_margin_sides":true,"stock_margin_z_max":3}"#).unwrap();
+    let reply = hook(&mut host, "setup", json!({"job": "Platte", "name": "Aufspannung 1"}));
+    assert_eq!((reply["stock_margin_sides"]["default"].as_bool(), reply["stock_margin_z_max"]["default"].as_f64()), (Some(true), Some(3.0)));
+    assert_eq!(reply["stock_margin_x_min"]["default"], 0.0);
     assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "new": true})), json!({}));
     assert_eq!(hook(&mut host, "setup", json!({"job": "Platte", "name": "Neu"})), json!({}));
     let writes = host.0.writes;

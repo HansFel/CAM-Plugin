@@ -63,22 +63,22 @@
             },
             {
               "key": "d_min",
-              "label": "Ø ab",
-              "kind": "length",
+              "label": "Ø ab (mm)",
+              "kind": "text",
               "choices": [],
               "on_change": "tools-filter"
             },
             {
               "key": "d_max",
-              "label": "Ø bis",
-              "kind": "length",
+              "label": "Ø bis (mm)",
+              "kind": "text",
               "choices": [],
               "on_change": "tools-filter"
             },
             {
               "key": "length_min",
-              "label": "Schneide ab",
-              "kind": "length",
+              "label": "Schneide ab (mm)",
+              "kind": "text",
               "choices": [],
               "on_change": "tools-filter"
             },

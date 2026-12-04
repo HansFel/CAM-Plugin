@@ -2469,10 +2469,11 @@ mod tests {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // FCam needs SolidCraft 0.45 (plugin data), which takes a plugin.json of up to 64 KiB
         // (upstream #18682, checked with the 0.45.0-rc.4 CLI; 0.44 refused over 16 KiB). A
-        // quarter stays free for the next entries (the panels' layouts are files of their own
-        // since FCam 0.49.2).
+        // quarter stayed free for the next entries (the panels' layouts are files of their own
+        // since FCam 0.49.2). FCam has the host's 32 entries since 0.48.0, so what is left only
+        // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7).
         let free = 64 * 1024 - MANIFEST.len();
-        assert!(free >= 16 * 1024, "plugin.json leaves only {free} bytes free");
+        assert!(free >= 14 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
@@ -2695,6 +2696,10 @@ mod tests {
         let choices: Vec<Value> = properties
             .get(field)
             .and_then(|f| {
+                if f["type"] == "boolean" {
+                    // A switch steers too (the stock's "Zugabe je Seite", FCam 0.49.7).
+                    return Some(vec![Value::Bool(true), Value::Bool(false)]);
+                }
                 f["enum"].as_array().cloned().or_else(|| f["oneOf"].as_array().map(|options| options.iter().map(|o| o["const"].clone()).collect()))
             })
             .unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
