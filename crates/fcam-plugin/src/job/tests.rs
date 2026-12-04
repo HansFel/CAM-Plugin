@@ -1488,8 +1488,22 @@ fn the_tool_form_offers_exactly_the_kinds_it_is_opened_with() {
     let kinds: Vec<&str> =
         entry["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap().iter().map(|k| k["const"].as_str().unwrap()).collect();
     assert_eq!(kinds, super::TOOL_FORM_KINDS);
-    // A kind the form does not offer is not opened in it.
-    assert_eq!(super::tool_form(&Tool::new(4, ToolKind::TSlot, 20.0, 5.0), super::Owner::Library), Value::Null);
+    // FCam 0.50.4: a T-slot cutter opens with its neck; its form makes the same tool again.
+    let mut slot = Tool::new(4, ToolKind::TSlot, 20.0, 5.0);
+    slot.shank_diameter = Some(8.0);
+    let form = super::tool_form(&slot, super::Owner::Library);
+    assert_eq!((form["kind"].as_str(), form["shank_diameter"].as_f64()), (Some("t_slot"), Some(8.0)));
+    let input: super::ToolEntryInput = serde_json::from_value(form).unwrap();
+    let again = super::tool_of(&input).unwrap();
+    assert_eq!((again.kind, again.diameter, again.shank_diameter), (ToolKind::TSlot, 20.0, Some(8.0)));
+    // A neck as wide as the disc is no T-slot cutter.
+    let wide: super::ToolEntryInput =
+        serde_json::from_value(json!({"kind": "t_slot", "diameter": 20, "flute_length": 5, "shank_diameter": 20})).unwrap();
+    assert!(super::tool_of(&wide).is_err());
+    // A plasma torch is not opened in it: its data is the machine's, and the refusal says where.
+    let torch = Tool::new(5, ToolKind::Plasma, 1.5, 10.0);
+    assert_eq!(super::tool_form(&torch, super::Owner::Library), Value::Null);
+    assert!(super::no_tool_form(&torch).reason.contains("Dialog „Maschine“"));
 }
 
 #[test]

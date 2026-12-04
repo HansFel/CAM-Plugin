@@ -403,7 +403,7 @@ pub(crate) fn declarations() -> Declarations {
         icon: "cam".into(),
         applies_to: vec![DesignKind::Part],
         ribbon,
-        panels: vec![(DockZone::Right, vec![JOBS_PANEL.into(), lists::TOOLS_PANEL.into(), lists::MACHINES_PANEL.into()])],
+        panels: vec![(DockZone::Right, vec![JOBS_PANEL.into(), lists::TOOLS_PANEL.into(), lists::MACHINES_PANEL.into(), help::HELP_PANEL.into()])],
         builtin_panels: BUILTIN_PANELS.iter().map(|p| (*p).into()).collect(),
         // The same read entry as the listener: it shows the panel and the rows it keeps ready.
         on_enter: Some(jobs::REFRESH.into()),

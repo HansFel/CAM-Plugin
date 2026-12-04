@@ -319,7 +319,7 @@ fn comp(mode: Compensation) -> CompParams {
 }
 
 fn contour_params(side: Side) -> ContourParams {
-    ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 }
+    ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false }
 }
 
 fn one_op(path: Toolpath, tool: Tool) -> Program {
@@ -656,7 +656,7 @@ fn polygon_with_many_shallow_corners_offsets_to_one_loop() {
 #[test]
 fn pocket_stays_inside_the_walls_and_clears_everything_the_tool_can_reach() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
-    let params = PocketParams { stepover: 2.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = PocketParams { stepover: 2.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -5.0, 2.0)).unwrap();
     let stats = path.stats();
     assert_eq!(stats.lowest_z, Some(-5.0));
@@ -681,7 +681,7 @@ fn pocket_stays_inside_the_walls_and_clears_everything_the_tool_can_reach() {
 fn pocket_goes_round_an_island() {
     let island = Loop2::circle(v(30.0, 20.0), 5.0);
     let regions = [Region2 { outer: rect(0.0, 0.0, 60.0, 40.0).outer, holes: vec![island] }];
-    let params = PocketParams { stepover: 3.0, climb: false, stock_to_leave: 0.5, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = PocketParams { stepover: 3.0, climb: false, stock_to_leave: 0.5, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -2.0, 2.0)).unwrap();
     let shape = Shape::from_regions(&regions, 0.01).unwrap();
     let pts = cutting_points(&path, 0.0);
@@ -705,7 +705,7 @@ fn contour_runs_round_the_part_with_the_wall_on_the_chosen_side() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     let c = cut(0.0, -6.0, 3.0);
     let run = |climb: bool| {
-        let params = ContourParams { side: Side::Outside, climb, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+        let params = ContourParams { side: Side::Outside, climb, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
         contour(&regions, &tool(6.0), &params, &c).unwrap()
     };
     let climb = run(true);
@@ -725,7 +725,7 @@ fn contour_runs_round_the_part_with_the_wall_on_the_chosen_side() {
         close(outside, 3.0, 1e-6);
     }
     // Inside an opening the tool must fit.
-    let inside = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let inside = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     assert!(contour(&[rect(0.0, 0.0, 5.0, 5.0)], &tool(6.0), &inside, &c).is_err());
     let inner = contour(&regions, &tool(6.0), &inside, &c).unwrap();
     close(inner.stats().cut_length, 2.0 * 2.0 * (34.0 + 24.0) + 8.0, 1e-6);
@@ -755,7 +755,7 @@ fn ramps_replace_plunges_into_material() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     // Round the part: each pass ramps once round the 140 + 6π loop, then cuts it flat.
     let c = cut(0.0, -6.0, 3.0);
-    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp, dogbone: false };
     let path = contour(&regions, &tool(6.0), &params, &c).unwrap();
     let lap = 140.0 + 6.0 * PI;
     close(path.stats().cut_length, 2.0 * (lap.hypot(3.0) + lap) + 2.0, 1e-6);
@@ -764,7 +764,7 @@ fn ramps_replace_plunges_into_material() {
     assert_eq!(path.stats().lowest_z, Some(-6.0));
 
     // In a pocket the first ring is short, so the ramp goes round it several times.
-    let params = PocketParams { stepover: 2.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
+    let params = PocketParams { stepover: 2.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp, dogbone: false };
     let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -5.0, 2.5)).unwrap();
     let (angle, plunges) = steepest(&path, 0.0);
     assert!(!plunges && angle <= ramp + 1e-6 && angle > 0.01, "{angle} {plunges}");
@@ -791,7 +791,7 @@ fn a_contour_ramp_respects_its_leads_and_never_plunges_for_tabs() {
     let ramp = 3.0f64.to_radians();
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     let c = cut(0.0, -6.0, 3.0);
-    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp };
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: ramp, dogbone: false };
     let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
     let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
     let path = contour_with(&regions, &tool(6.0), &params, &leads, &c, None).unwrap();
@@ -832,7 +832,7 @@ fn a_zero_height_ramp_still_follows_the_lead() {
     let ramped = contour_with(
         &regions,
         &tool(6.0),
-        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians() },
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians(), dogbone: false },
         &leads,
         &c,
         None,
@@ -841,7 +841,7 @@ fn a_zero_height_ramp_still_follows_the_lead() {
     let direct = contour_with(
         &regions,
         &tool(6.0),
-        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 },
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
         &leads,
         &c,
         None,
@@ -857,7 +857,7 @@ fn pocket_with_passes_up_to_a_diameter_apart_still_clears_the_middle() {
     // leaves a strip down the middle (15 from the long walls) more than a radius from it.
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     for (stepover, name) in [(5.0, "wide"), (6.0, "a diameter"), (4.0, "moderate")] {
-        let params = PocketParams { stepover, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+        let params = PocketParams { stepover, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
         let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -2.0, 2.0)).unwrap();
         for p in cutting_points(&path, 0.0) {
             assert!(p.x >= 3.0 - 1e-6 && p.x <= 37.0 + 1e-6 && p.y >= 3.0 - 1e-6 && p.y <= 27.0 + 1e-6, "{name}: gouge at {p:?}");
@@ -875,7 +875,7 @@ fn pocket_with_passes_up_to_a_diameter_apart_still_clears_the_middle() {
         outer: polygon(&[(0.0, 0.0), (30.0, 0.0), (30.0, 8.0), (60.0, 8.0), (60.0, 26.0), (30.0, 26.0), (30.0, 40.0), (0.0, 40.0)]).outer,
         holes: vec![Loop2::circle(v(15.0, 20.0), 4.0)],
     };
-    let params = PocketParams { stepover: 5.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = PocketParams { stepover: 5.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let path = pocket(std::slice::from_ref(&rooms), &tool(6.0), &params, &cut(0.0, -2.0, 2.0)).unwrap();
     let shape = Shape::from_regions(std::slice::from_ref(&rooms), 0.01).unwrap();
     for p in cutting_points(&path, 0.0) {
@@ -982,7 +982,7 @@ M30
 fn written_program_reads_back_as_the_same_path() {
     let island = Loop2::circle(v(30.0, 20.0), 5.0);
     let regions = [Region2 { outer: rect(0.0, 0.0, 60.0, 40.0).outer, holes: vec![island] }];
-    let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -4.0, 2.0)).unwrap();
     let program = Program {
         work_offset: None,
@@ -1015,7 +1015,7 @@ fn written_program_reads_back_as_the_same_path() {
 fn every_post_writes_within_its_own_precision() {
     let island = Loop2::circle(v(30.0, 20.0), 5.0);
     let regions = [Region2 { outer: rect(0.0, 0.0, 60.0, 40.0).outer, holes: vec![island] }];
-    let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians() };
+    let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 3.0f64.to_radians(), dogbone: false };
     let path = pocket(&regions, &tool(6.0), &params, &cut(0.0, -4.0, 2.0)).unwrap();
     let mut program = Program {
         work_offset: None,
@@ -1129,15 +1129,20 @@ fn hostile_values_are_errors_never_panics() {
         let _ = offset_regions(&[rect(0.0, 0.0, b, b)], 1.0, 0.01);
         let _ = offset_regions(&[Region2 { outer: Loop2::circle(v(b, b), b), holes: vec![Loop2::circle(v(0.0, b), b)] }], b, 0.01);
         let t = Tool::new(1, ToolKind::FlatEndmill, b, b);
-        let pocket_params = PocketParams { stepover: b, climb: true, stock_to_leave: b, tolerance: b, ramp_angle: b };
-        let contour_params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: b, tolerance: b, ramp_angle: b };
+        let pocket_params = PocketParams { stepover: b, climb: true, stock_to_leave: b, tolerance: b, ramp_angle: b, dogbone: false };
+        let contour_params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: b, tolerance: b, ramp_angle: b, dogbone: false };
         let bad_cut = Cut { heights: Heights { clearance: b, retract: b, top: b, bottom: -b }, feeds: Feeds { cut: b, plunge: b }, stepdown: b };
         let slot_params_bad = SlotParams { width: Some(b), stepover: b, stock_to_leave: b, tolerance: b, ramp_angle: b };
         let slot_path = open_line((0.0, 0.0), (40.0, 0.0));
         for c in [good_cut, bad_cut, Cut { stepdown: b, ..good_cut }] {
             for tl in [&t, &tool(6.0)] {
                 let _ = pocket(&regions, tl, &pocket_params, &c);
-                let _ = pocket(&regions, tl, &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 }, &c);
+                let _ = pocket(
+                    &regions,
+                    tl,
+                    &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
+                    &c,
+                );
                 let _ = contour(&regions, tl, &contour_params, &c);
                 let _ = slot(std::slice::from_ref(&slot_path), tl, &slot_params_bad, &c);
             }
@@ -1166,23 +1171,38 @@ fn hostile_values_are_errors_never_panics() {
     }
     // Things that must be refused outright.
     assert!(
-        pocket(&regions, &tool(6.0), &PocketParams { stepover: 1e-9, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 }, &good_cut)
-            .is_err()
+        pocket(
+            &regions,
+            &tool(6.0),
+            &PocketParams { stepover: 1e-9, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
+            &good_cut
+        )
+        .is_err()
     );
     assert!(
-        pocket(&regions, &tool(60.0), &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 }, &good_cut)
-            .is_err()
+        pocket(
+            &regions,
+            &tool(60.0),
+            &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
+            &good_cut
+        )
+        .is_err()
     );
     assert!(
-        pocket(&[], &tool(6.0), &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 }, &good_cut)
-            .is_err()
+        pocket(
+            &[],
+            &tool(6.0),
+            &PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
+            &good_cut
+        )
+        .is_err()
     );
     // A drill cuts only at its point: no contour or pocket with one.
     let drill = Tool::new(4, ToolKind::Drill, 6.0, 30.0);
     let square = [rect(0.0, 0.0, 20.0, 20.0)];
-    let side = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let side = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     assert!(contour(&square, &drill, &side, &good_cut).unwrap_err().to_string().contains("a drill cannot mill"));
-    let lanes = PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let lanes = PocketParams { stepover: 2.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     assert!(pocket(&square, &drill, &lanes, &good_cut).is_err());
     let open = Region2 { outer: Loop2 { segs: rect(0.0, 0.0, 10.0, 10.0).outer.segs.into_iter().take(3).collect() }, holes: vec![] };
     assert!(offset_regions(&[open], 1.0, 0.01).is_err());
@@ -1738,7 +1758,7 @@ fn tangent_and_perpendicular_leads_run_in_line_and_square_to_the_contour() {
 fn contour_leads_cut_from_and_to_the_free_side_without_touching_the_part() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     let c = cut(0.0, -3.0, 3.0);
-    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let lead = Lead::Arc { radius: 3.0, sweep: FRAC_PI_2 };
     let leads = Leads { lead_in: lead, lead_out: lead, overlap: 1.0 };
     let path = contour_with(&regions, &tool(6.0), &params, &leads, &c, None).unwrap();
@@ -1764,7 +1784,7 @@ fn contour_leads_cut_from_and_to_the_free_side_without_touching_the_part() {
 #[test]
 fn a_lead_that_would_cut_into_the_part_is_refused() {
     let c = cut(0.0, -3.0, 3.0);
-    let inside = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let inside = ContourParams { side: Side::Inside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     // A 10 mm opening with the loop 3 mm in from its walls leaves 2 mm to the centre: a 6 mm
     // lead towards the middle runs the tool's edge into the far wall.
     let small = [rect(0.0, 0.0, 10.0, 10.0)];
@@ -1888,7 +1908,7 @@ fn every_builtin_post_writes_and_reads_back_a_contour_and_a_drill_job() {
     let contour_path = contour(
         &[rect(0.0, 0.0, 40.0, 30.0)],
         &tool(6.0),
-        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 },
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
         &cut(0.0, -4.0, 2.0),
     )
     .unwrap();
@@ -2006,7 +2026,7 @@ fn tapped_holes_are_written_as_rigid_tapping_or_refused() {
 fn tabs_lift_the_tool_over_them_on_the_passes_below_them() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     let c = cut(0.0, -6.0, 3.0);
-    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     // Four tabs 2 mm long, keeping 2 mm of the wall above the -6 mm bottom: their top is at -4.
     let tabs = Tabs { count: 4, spacing: 0.0, width: 2.0, height: 2.0 };
     let path = contour_with_tabs(&regions, &tool(6.0), &params, &Leads::default(), &tabs, &c, None).unwrap();
@@ -2046,7 +2066,7 @@ fn tabs_lift_the_tool_over_them_on_the_passes_below_them() {
 fn tabs_that_do_not_fit_are_refused() {
     let regions = [rect(0.0, 0.0, 40.0, 30.0)];
     let c = cut(0.0, -6.0, 3.0);
-    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let run = |tabs: Tabs| contour_with_tabs(&regions, &tool(6.0), &params, &Leads::default(), &tabs, &c, None);
     // Wider than the gap between them.
     let err = run(Tabs { count: 200, spacing: 0.0, width: 2.0, height: 2.0 }).unwrap_err();
@@ -2093,7 +2113,7 @@ mod sim_tests {
     fn a_pocket_leaves_its_floor_and_the_stock_outside() {
         let cutter = tool(6.0);
         let regions = [rect(0.0, 0.0, 40.0, 30.0)];
-        let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+        let params = PocketParams { stepover: 3.0, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
         let c = cut(0.0, -5.0, 2.5);
         let path = pocket(&regions, &cutter, &params, &c).unwrap();
         let mut stock = StockMap::new_box(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(45.0, 35.0, 0.0), 0.5).unwrap();
@@ -2109,7 +2129,7 @@ mod sim_tests {
     fn a_contour_around_a_box_leaves_the_walls_standing() {
         let cutter = tool(6.0);
         let regions = [rect(5.0, 5.0, 35.0, 25.0)];
-        let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+        let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
         let c = cut(0.0, -5.0, 2.5);
         let path = contour(&regions, &cutter, &params, &c).unwrap();
         let mut stock = StockMap::new_box(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(45.0, 35.0, 0.0), 0.5).unwrap();
@@ -2685,7 +2705,7 @@ fn heidenhain_klartext_writes_numbered_blocks_and_reads_back() {
     let contour_path = contour(
         &[rect(0.0, 0.0, 40.0, 30.0)],
         &tool(6.0),
-        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 },
+        &ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
         &cut(0.0, -4.0, 2.0),
     )
     .unwrap();
@@ -2739,7 +2759,7 @@ fn a_plasma_torch_cuts_holes_first_and_is_lit_only_from_pierce_to_rapid() {
         feeds: Feeds { cut: 2000.0, plunge: 500.0 },
         stepdown: 3.0,
     };
-    let outside = ContourParams { side: Side::Outside, climb: false, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0 };
+    let outside = ContourParams { side: Side::Outside, climb: false, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
     let inside = ContourParams { side: Side::Inside, ..outside };
     // The outline first, then a 4 mm hole in it: the torch cuts the hole first, at half the feed.
     let mut moves = contour(&[rect(0.0, 0.0, 40.0, 30.0)], &torch, &outside, &c).unwrap().moves;
@@ -2859,4 +2879,42 @@ fn a_klartext_machine_moves_out_with_m91_and_parks_ending_the_program() {
     assert!(readback(&text, &program, &post).unwrap().within());
     program.park_macro = vec!["L Z+50 R0 FMAX".into()];
     assert!(emit(&program, &post).is_err());
+}
+
+/// The cutting points' nearest approach to `q` in XY, along every cutting move.
+fn nearest_cut(path: &Toolpath, q: Vec2) -> f64 {
+    dist_to_cuts(path, f64::INFINITY, q)
+}
+
+#[test]
+fn a_pockets_dog_bones_reach_each_corner_with_the_tools_edge() {
+    let regions = [rect(0.0, 0.0, 20.0, 20.0)];
+    let params = PocketParams { stepover: 2.5, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
+    let plain = pocket(&regions, &tool(6.0), &params, &cut(0.0, -5.0, 5.0)).unwrap();
+    let boned = pocket(&regions, &tool(6.0), &PocketParams { dogbone: true, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
+    for corner in [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)] {
+        // Without: the tool's centre stays 3·√2 from the corner; with: its edge reaches it.
+        close(nearest_cut(&plain, corner), 3.0 * 2f64.sqrt(), 1e-6);
+        close(nearest_cut(&boned, corner), 3.0, 1e-6);
+    }
+}
+
+#[test]
+fn a_contours_dog_bone_is_only_at_the_inner_corner() {
+    // An L: its one inner corner at (20, 20); the outside contour rounds the five outer ones.
+    let l = [polygon(&[(0.0, 0.0), (40.0, 0.0), (40.0, 20.0), (20.0, 20.0), (20.0, 40.0), (0.0, 40.0)])];
+    let params = ContourParams { side: Side::Outside, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: true };
+    let boned = contour(&l, &tool(6.0), &params, &cut(0.0, -5.0, 5.0)).unwrap();
+    let plain = contour(&l, &tool(6.0), &ContourParams { dogbone: false, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
+    close(nearest_cut(&plain, Vec2::new(20.0, 20.0)), 3.0 * 2f64.sqrt(), 1e-6);
+    close(nearest_cut(&boned, Vec2::new(20.0, 20.0)), 3.0, 1e-6);
+    // Two more moves (out and back) and nothing else changed.
+    assert_eq!(boned.moves.len(), plain.moves.len() + 2);
+    // The same with stock to leave: the bone stops that far from the corner.
+    let leave = contour(&l, &tool(6.0), &ContourParams { stock_to_leave: 0.5, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
+    close(nearest_cut(&leave, Vec2::new(20.0, 20.0)), 3.5, 1e-6);
+    // On the line there is no wall: no bone.
+    let on = contour(&l, &tool(6.0), &ContourParams { side: Side::On, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
+    let on_plain = contour(&l, &tool(6.0), &ContourParams { side: Side::On, dogbone: false, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
+    assert_eq!(on, on_plain);
 }

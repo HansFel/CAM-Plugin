@@ -209,9 +209,15 @@ fn row_ids_read_back() {
     assert_eq!(RowRef::parse("[\"tool\", -1]"), None);
 }
 
-/// A filter field's change, as the panel sends it.
+/// A filter field's change, as the panel sends it: SolidCraft writes the typed value as serde
+/// does, a text field's `"5"` as `{"text": "5"}`, a number as `{"number": 5.0}`.
 fn change(app: &mut App, key: &str, value: Value) -> Result<Value, EntryError> {
-    run(app, TOOLS_FILTER, json!({"panel": TOOLS_PANEL, "event": "change", "path": format!("{FILTER}/{key}"), "value": value}))
+    let typed = match value {
+        Value::String(text) => json!({"text": text}),
+        Value::Number(n) => json!({"number": n}),
+        other => other,
+    };
+    run(app, TOOLS_FILTER, json!({"panel": TOOLS_PANEL, "event": "change", "path": format!("{FILTER}/{key}"), "value": typed}))
 }
 
 /// FCam 0.48.0: the tools panel filters by kind, diameter, flute length and text; the filter is
@@ -265,6 +271,14 @@ fn the_tools_panel_filters_by_kind_diameter_length_and_text() {
     assert_eq!(names(&app)[..1], ["T3"], "the text still holds");
     assert_eq!(change(&mut app, "nope", json!(1)).unwrap_err().field, "path");
     assert!(change(&mut app, "d_min", json!("x")).is_err());
+    // A script's plain value still works, and "none" clears a field.
+    let plain = |app: &mut App, key: &str, value: Value| {
+        run(app, TOOLS_FILTER, json!({"panel": TOOLS_PANEL, "event": "change", "path": format!("{FILTER}/{key}"), "value": value}))
+    };
+    plain(&mut app, "d_min", json!("4")).unwrap();
+    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_min"), Some(&Cell::Text("4".into())));
+    plain(&mut app, "d_min", json!("none")).unwrap();
+    assert_eq!(app.panels.cell(TOOLS_PANEL, "/filter/d_min"), Some(&Cell::Text(String::new())));
 }
 
 /// The filter's kind field offers every kind the library holds, by the panel's names.

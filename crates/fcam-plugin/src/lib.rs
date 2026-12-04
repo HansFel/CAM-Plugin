@@ -803,6 +803,7 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
 /// instead of a sketch.
 const SKETCH_ENTRY_KEYS: &[&str] = &[
     "sketch",
+    "dogbone",
     "body",
     "edges",
     "edge_names",
@@ -1135,6 +1136,9 @@ pub(crate) struct ContourInput {
     /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
     #[serde(default)]
     finish: bool,
+    /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
+    #[serde(default)]
+    dogbone: bool,
 }
 
 /// A pocket in work coordinates (mm): the area to clear as a polygon with islands, or as regions.
@@ -1180,6 +1184,9 @@ pub(crate) struct PocketInput {
     /// level, then its walls (islands too) in `stepdown`s, by default the whole depth in one.
     #[serde(default)]
     finish: bool,
+    /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
+    #[serde(default)]
+    dogbone: bool,
 }
 
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
@@ -1343,7 +1350,14 @@ pub(crate) fn contour_plan(input: ContourInput) -> Result<Planned, EntryError> {
         feeds: Feeds { cut: input.feed, plunge: input.plunge.unwrap_or(input.feed / 3.0) },
         stepdown: input.stepdown,
     };
-    let params = ContourParams { side: input.side, climb: input.climb, stock_to_leave: input.stock_to_leave, tolerance: TOLERANCE, ramp_angle: 0.0 };
+    let params = ContourParams {
+        side: input.side,
+        climb: input.climb,
+        stock_to_leave: input.stock_to_leave,
+        tolerance: TOLERANCE,
+        ramp_angle: 0.0,
+        dogbone: input.dogbone,
+    };
     let path = contour(&regions, &tool, &params, &cut)?;
     let name = finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
     let job = Job {
@@ -1371,6 +1385,7 @@ fn pocket_finish(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &
         stock_to_leave: params.stock_to_leave,
         tolerance: params.tolerance,
         ramp_angle: 0.0,
+        dogbone: params.dogbone,
     };
     path.append(contour(regions, tool, &walls, cut)?);
     Ok(path)
@@ -1399,6 +1414,7 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         stock_to_leave: input.stock_to_leave,
         tolerance: TOLERANCE,
         ramp_angle: input.ramp_angle.to_radians(),
+        dogbone: input.dogbone,
     };
     let path = if input.finish { pocket_finish(&regions, &tool, &params, &cut)? } else { pocket(&regions, &tool, &params, &cut)? };
     let name = finish_name(input.name.unwrap_or_else(|| "Pocket".into()), input.finish);
@@ -2477,9 +2493,10 @@ mod tests {
         // (upstream #18682, checked with the 0.45.0-rc.4 CLI; 0.44 refused over 16 KiB). A
         // quarter stayed free for the next entries (the panels' layouts are files of their own
         // since FCam 0.49.2). FCam has the host's 32 entries since 0.48.0, so what is left only
-        // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7).
+        // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7), 13 KiB
+        // since facing picked faces and the dog bone (FCam 0.50.0).
         let free = 64 * 1024 - MANIFEST.len();
-        assert!(free >= 14 * 1024, "plugin.json leaves only {free} bytes free");
+        assert!(free >= 13 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
@@ -2732,7 +2749,8 @@ mod tests {
                 "kind" => json!("helix"),
                 "strategy" => json!("one-way"),
                 "direction" => json!("angle"),
-                "canned_cycles" | "coolant" | "climb" | "left_hand" => json!(true),
+                "canned_cycles" | "coolant" | "climb" | "left_hand" | "finish_edges" => json!(true),
+                "faces" => json!(["F1:top"]),
                 "tool_number" => json!(1),
                 _ => json!(1.0),
             }

@@ -701,6 +701,13 @@ pub(crate) fn fill(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Va
         let name = body(&items)?
             .ok_or_else(|| refuse("body", "den Körper, eine Fläche oder eine Kante im Modell auswählen (in Skripten: `body`, z. B. Body1)"))?;
         fields.insert("body".into(), Value::String(name));
+        // Facing: picked planar faces are faced alone, a picked body over its whole top.
+        if entry == "model-face" && empty(fields, "faces") {
+            let faces = plane_faces(&items)?;
+            if !faces.is_empty() {
+                fields.insert("faces".into(), json!(faces));
+            }
+        }
     }
     if wants_at && let Some(at) = positions(&items)? {
         fields.insert("at".into(), Value::String(at));

@@ -565,3 +565,27 @@ fn an_open_contour_starts_where_picked_and_auto_keeps_the_tool_off_the_material(
     p["start_x"] = json!(null);
     assert_eq!(run(&mut notch_host(), p).unwrap_err().field, "start_at");
 }
+
+#[test]
+fn a_dog_bone_reaches_each_corner_of_a_face_pocket_and_is_refused_where_it_has_no_corner() {
+    let pocket = |dogbone: bool| {
+        let params = json!({"body": "Body1", "face": "Extrude1.end", "kind": "pocket", "depth": 5, "tool_diameter": 6, "dogbone": dogbone});
+        feed_ends(&gcode(&run(&mut host_with(rect_face_edges()), params).unwrap()))
+    };
+    let (plain, boned) = (pocket(false), pocket(true));
+    // The tool's centre goes out to 3 from each corner of the 40 × 30 face (3·√2 without).
+    let s = 3.0 / 2f64.sqrt();
+    for (cx, cy, dx, dy) in [(0.0, 0.0, 1.0, 1.0), (40.0, 0.0, -1.0, 1.0), (40.0, 30.0, -1.0, -1.0), (0.0, 30.0, 1.0, -1.0)] {
+        let tip = (cx + dx * s, cy + dy * s);
+        let at = |ends: &[(f64, f64)]| ends.iter().any(|e| (e.0 - tip.0).abs() < 1e-3 && (e.1 - tip.1).abs() < 1e-3);
+        assert!(at(&boned) && !at(&plain), "corner ({cx}, {cy})");
+    }
+    // The same on a contour inside the face.
+    let params =
+        json!({"body": "Body1", "face": "Extrude1.end", "kind": "contour", "side": "inside", "depth": 5, "tool_diameter": 6, "dogbone": true});
+    let ends = feed_ends(&gcode(&run(&mut host_with(rect_face_edges()), params).unwrap()));
+    assert!(ends.iter().any(|e| (e.0 - s).abs() < 1e-3 && (e.1 - s).abs() < 1e-3));
+    // On the line there is no wall.
+    let params = json!({"body": "Body1", "face": "Extrude1.end", "kind": "contour", "side": "on", "depth": 5, "tool_diameter": 6, "dogbone": true});
+    assert_eq!(run(&mut host_with(rect_face_edges()), params).unwrap_err().field, "dogbone");
+}

@@ -129,10 +129,11 @@ fn the_fertigung_workspace_holds_every_operation_once_and_docks_the_jobs_panel()
             assert!(panel.zones.contains(zone), "`{id}` may not dock at {zone:?}");
         }
     }
-    // FCam 0.45.0: the tool library and the machine list dock beside the jobs.
-    let right = vec![JOBS_PANEL.to_owned(), lists::TOOLS_PANEL.to_owned(), lists::MACHINES_PANEL.to_owned()];
+    // FCam 0.45.0: the tool library and the machine list dock beside the jobs. The help (FCam
+    // 0.50.2) too: a plugin workspace holds only the panels it places, so "FCam Hilfe" opened
+    // nothing in "Fertigung" while the help was left out.
+    let right = vec![JOBS_PANEL.to_owned(), lists::TOOLS_PANEL.to_owned(), lists::MACHINES_PANEL.to_owned(), help::HELP_PANEL.to_owned()];
     assert_eq!(w.panels, vec![(DockZone::Right, right)]);
-    // The help panel (FCam 0.49.1) opens from the menu, not with the workspace.
     assert_eq!(d.panels.len(), 4);
     // The app's own panels stay, the sketch palette among them (FCam 0.45.1).
     for kept in ["browser", "sketch-options", "history"] {
@@ -287,6 +288,9 @@ fn the_help_opens_its_panel_with_every_topic_filled() {
     let reply: Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["entries"], serde_json::json!(ENTRIES));
     assert_eq!(reply["help"][0], "Start");
+    // The first row of "Start" names the plugin's version.
+    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.53 oder neuer", env!("CARGO_PKG_VERSION")));
+    assert_eq!(host.panels.cell(help::HELP_PANEL, "/start/0/text"), Some(&version));
     assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
     for topic in help::TOPICS {
         assert!(!topic.rows.is_empty() && !topic.rows[0].0.is_empty(), "{}", topic.label);

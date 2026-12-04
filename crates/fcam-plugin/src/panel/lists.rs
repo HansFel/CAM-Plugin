@@ -134,6 +134,21 @@ impl Filter {
     }
 }
 
+/// A panel event's value as plain JSON. SolidCraft sends the typed `UiValue` as serde writes it
+/// (`{"text": "6"}`, `{"number": 6.0}`, `"none"`); a script may send the plain value. FCam 0.50.3:
+/// before, every typed diameter came as an object and was refused, and the field fell back.
+fn plain(value: Option<&Value>) -> Value {
+    match value {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(tag)) if tag == "none" => Value::Null,
+        Some(Value::Object(map)) if map.len() == 1 => match map.iter().next() {
+            Some((tag, inner)) if matches!(tag.as_str(), "text" | "number" | "integer" | "flag") => inner.clone(),
+            _ => Value::Object(map.clone()),
+        },
+        Some(other) => other.clone(),
+    }
+}
+
 /// A filter length as its field shows it: empty for no limit, else mm without trailing zeros.
 fn mm_text(value: f64) -> String {
     if value <= 0.0 {
@@ -344,7 +359,7 @@ fn free_number(tools: &[fcam_core::Tool]) -> u32 {
 fn open_tool(host: &mut dyn Host, t: &fcam_core::Tool, owner: Owner) -> Result<(), EntryError> {
     let form = job::tool_form(t, owner);
     if form.is_null() {
-        return Err(refuse("row", "diese Werkzeugart hat kein Formular; im Menü „Werkzeug“ ändern"));
+        return Err(job::no_tool_form(t));
     }
     open(host, "tool", form)
 }
@@ -370,7 +385,7 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
             // A field names itself in the event's path (`/filter/d_min`); the button its entry.
             let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
             let filter = match path.strip_prefix(FILTER).and_then(|p| p.strip_prefix('/')) {
-                Some(key) => filter(host).with(key, params.get("value").unwrap_or(&Value::Null))?,
+                Some(key) => filter(host).with(key, &plain(params.get("value")))?,
                 None => Filter::default(),
             };
             let text = serde_json::to_string(&filter).map_err(|e| refuse("value", e.to_string()))?;

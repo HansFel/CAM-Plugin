@@ -569,3 +569,15 @@ fn each_axis_takes_its_own_pick() {
     let clash = run(&mut host, json!({"geometry": face(6), "zero_pick_x": edge(3)})).unwrap_err();
     assert_eq!(clash.field, "zero_pick_x", "{clash:?}");
 }
+
+#[test]
+fn facing_takes_picked_planar_faces_alone_and_a_picked_body_whole() {
+    let mut f = fields(json!({"body": "", "depth": 0}));
+    fill(&mut picks(json!([top_face()])), "model-face", &mut f).unwrap();
+    assert_eq!(f["body"], "Body1");
+    assert_eq!(f["faces"], json!(["Extrude1.end"]));
+    let mut f = fields(json!({"body": ""}));
+    fill(&mut picks(json!([{"kind": "body", "name": "Body1"}])), "model-face", &mut f).unwrap();
+    assert_eq!(f["body"], "Body1");
+    assert!(f.get("faces").is_none());
+}

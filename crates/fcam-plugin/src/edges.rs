@@ -24,6 +24,9 @@ use std::collections::BTreeMap;
 const SAME: f64 = 0.001;
 /// Most edges one call machines.
 const MAX_EDGES: usize = 2_000;
+/// An edge of a face above a picked face passing this near the middle of one of its edges, seen
+/// from above, makes that edge a wall (mm).
+const WALL_TOL: f64 = 0.01;
 /// Above the highest body, the height the tool travels at (mm).
 const CLEARANCE_GAP: f64 = 10.0;
 
@@ -54,6 +57,7 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "floor_stock",
     "finish",
     "overmill_bores",
+    "dogbone",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -121,6 +125,9 @@ pub(crate) struct ModelEdgesInput {
     /// islands ([`crate::model::overmill_bores`]).
     #[serde(default)]
     overmill_bores: bool,
+    /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
+    #[serde(default)]
+    dogbone: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -141,7 +148,7 @@ pub(crate) enum FaceNames {
 
 impl FaceNames {
     /// The names given, trimmed, without empty ones and repeats.
-    fn names(&self) -> Vec<String> {
+    pub(crate) fn names(&self) -> Vec<String> {
         let all: Vec<&String> = match self {
             FaceNames::One(name) => vec![name],
             FaceNames::Many(names) => names.iter().collect(),
@@ -541,6 +548,10 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
         return open_plan(map, &input, kind, &open, used, side, start.is_some());
     }
     let side = input.side.unwrap_or(Side::Outside);
+    if input.dogbone && kind == Kind::Contour && side == Side::On {
+        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Hundeknochen braucht „Außen“ oder „Innen“"));
+    }
+    map.insert("dogbone".into(), json!(input.dogbone));
     let opts = MillingOptions::new(
         input.climb,
         input.stock_to_leave,
@@ -592,6 +603,161 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     Ok(planned)
 }
 
+/// Picked faces seen from above, for facing them (`model-face` with `faces`), in model
+/// coordinates: their outlines, the edges where a wall rises beside them, and every edge of the
+/// body above them.
+pub(crate) struct FaceOutline {
+    /// The faces' height.
+    pub(crate) z: f64,
+    pub(crate) regions: Vec<Region2>,
+    /// The outline's edges whose other face reaches above the faces: the tool stays inside there.
+    pub(crate) walls: Vec<Seg2>,
+    /// The body's edges above the faces, seen from above; a vertical one is a point.
+    pub(crate) above: Vec<Seg2>,
+}
+
+/// The edges of `body` around the face `face`.
+fn rows_of<'a>(reply: &'a EdgeList, face: &str) -> Vec<&'a EdgeRow> {
+    reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face)))).collect()
+}
+
+/// [`FaceOutline`]s of the faces `names` of `body`, one per height, the highest first: each face
+/// its own outline, the faces at one height faced together.
+pub(crate) fn face_outlines(host: &mut dyn Host, body: &str, names: &[String]) -> Result<Vec<FaceOutline>, EntryError> {
+    let reply: EdgeList = host_reply("model.edges", host.run("model.edges", json!({"body": body}))?)?;
+    if reply.edges.len() > MAX_EDGES * 10 {
+        return Err(refuse("faces", format!("`{body}` hat mehr als {} Kanten", MAX_EDGES * 10)));
+    }
+    // Each face's height, from its first edge; `face_outline` checks that the face is level.
+    let mut levels: Vec<(f64, Vec<String>)> = Vec::new();
+    for face in names {
+        let Some(row) = rows_of(&reply, face).into_iter().next() else {
+            return Err(refuse("faces", format!("keine Kante von `{body}` um die Fläche `{face}`; die Fläche neu auswählen")));
+        };
+        let z = row.start.unwrap_or(row.mid)[2];
+        match levels.iter_mut().find(|(at, _)| (at - z).abs() <= SAME) {
+            Some((_, faces)) => faces.push(face.clone()),
+            None => levels.push((z, vec![face.clone()])),
+        }
+    }
+    levels.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut faces: Option<Vec<FaceRow>> = None;
+    levels.iter().map(|(_, level)| face_outline(host, body, &reply, &mut faces, level)).collect()
+}
+
+/// [`FaceOutline`] of the faces `names` of `body`, all at one height.
+fn face_outline(
+    host: &mut dyn Host,
+    body: &str,
+    reply: &EdgeList,
+    faces: &mut Option<Vec<FaceRow>>,
+    names: &[String],
+) -> Result<FaceOutline, EntryError> {
+    let points = |e: &EdgeRow| [e.start, Some(e.mid), e.end].into_iter().flatten().collect::<Vec<[f64; 3]>>();
+    let top = |e: &EdgeRow| points(e).iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
+    let picked = |part: &str| names.iter().any(|f| face_part(part).contains(f.as_str()));
+    let mut plane_z: Option<f64> = None;
+    let mut regions: Vec<Region2> = Vec::new();
+    // The outline's edges with their segments, to tell the walls among them.
+    let mut outline: Vec<(&EdgeRow, Seg2)> = Vec::new();
+    for face in names {
+        let rows = rows_of(reply, face);
+        if rows.is_empty() {
+            return Err(refuse("faces", format!("keine Kante von `{body}` um die Fläche `{face}`; die Fläche neu auswählen")));
+        }
+        let mut rest: Vec<(String, Seg2)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let zs: Vec<f64> = points(row).iter().map(|p| p[2]).collect();
+            let Some(&first) = zs.first() else { return Err(refuse("faces", format!("Kante {} hat keine Punkte", row.index))) };
+            if zs.iter().any(|z| (z - first).abs() > SAME) {
+                return Err(refuse(
+                    "faces",
+                    format!("die Fläche `{face}` ist nicht waagrecht; Planfräsen braucht ebene Flächen quer zur Werkzeugachse"),
+                ));
+            }
+            match plane_z {
+                None => plane_z = Some(first),
+                Some(z) if (z - first).abs() > SAME => {
+                    return Err(refuse(
+                        "faces",
+                        format!("die gewählten Flächen liegen nicht auf einer Höhe (Z {z} und Z {first}); je Höhe eine Bearbeitung"),
+                    ));
+                }
+                _ => {}
+            }
+            let seg = match edge_seg(row) {
+                Ok(seg) => seg,
+                Err(refused) => {
+                    let faces = faces.get_or_insert_with(|| body_faces(host, body));
+                    cylinder_seg(row, faces).ok_or(EntryError { field: "faces".into(), ..refused })?
+                }
+            };
+            outline.push((row, seg));
+            rest.push((row.index.to_string(), seg));
+        }
+        match chains_of(rest, false) {
+            Ok((Chains::Closed(found), _)) => regions.extend(found),
+            Ok((Chains::Open(_), _)) => return Err(refuse("faces", format!("die Kanten der Fläche `{face}` schließen sich nicht"))),
+            Err(e) => return Err(EntryError { field: "faces".into(), ..e }),
+        }
+    }
+    let z = plane_z.ok_or_else(|| refuse("faces", "keine Fläche ausgewählt"))?;
+    // Everything of the body above the faces, seen from above, and which faces each piece is of.
+    let mut above: Vec<Seg2> = Vec::new();
+    let mut above_of: BTreeMap<&str, Vec<Seg2>> = BTreeMap::new();
+    for e in reply.edges.iter().filter(|e| top(e) > z + SAME) {
+        let zs: Vec<f64> = points(e).iter().map(|p| p[2]).collect();
+        let flat = zs.iter().all(|v| (v - zs[0]).abs() <= SAME);
+        let exact = if flat {
+            edge_seg(e).ok().or_else(|| {
+                let faces = faces.get_or_insert_with(|| body_faces(host, body));
+                cylinder_seg(e, faces)
+            })
+        } else {
+            None
+        };
+        let segs: Vec<Seg2> = match exact {
+            Some(seg) => vec![seg],
+            None => {
+                // Through its three points: a vertical edge is a point, a curve its chords.
+                let ordered: Vec<Vec2> = match (e.start, e.end) {
+                    (Some(a), Some(b)) => vec![Vec2 { x: a[0], y: a[1] }, Vec2 { x: e.mid[0], y: e.mid[1] }, Vec2 { x: b[0], y: b[1] }],
+                    _ => vec![Vec2 { x: e.mid[0], y: e.mid[1] }],
+                };
+                if ordered.len() == 1 {
+                    vec![Seg2::Line { a: ordered[0], b: ordered[0] }]
+                } else {
+                    ordered.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect()
+                }
+            }
+        };
+        for part in e.name.as_deref().unwrap_or_default().split('|').filter(|p| !p.is_empty()) {
+            above_of.entry(face_part(part)).or_default().extend(segs.iter().copied());
+        }
+        above.extend(segs);
+    }
+    // A wall: the edge's other face goes on up right above the edge's middle (some edge of that
+    // face above the faces passes over it). A side face that rises somewhere else only, as the
+    // front of a step does beside its lower top, leaves the edge open.
+    let mut walls: Vec<Seg2> = Vec::new();
+    for (row, seg) in outline {
+        let mid = Vec2 { x: row.mid[0], y: row.mid[1] };
+        let rises = row
+            .name
+            .as_deref()
+            .unwrap_or_default()
+            .split('|')
+            .filter(|p| !p.is_empty() && !picked(p))
+            .filter_map(|p| above_of.get(face_part(p)))
+            .flatten()
+            .any(|over| seg_dist(over, mid) <= WALL_TOL);
+        if rises {
+            walls.push(seg);
+        }
+    }
+    Ok(FaceOutline { z, regions, walls, above })
+}
+
 /// Open chains of edges cut as open contours, the tool on `open_side`, as the `sketch` entry cuts
 /// open chains of curves. A pocket, tabs and a ramp need a closed contour.
 fn open_plan(
@@ -611,6 +777,9 @@ fn open_plan(
     }
     if input.ramp_angle.is_some_and(|r| r > 0.0) {
         return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
+    }
+    if input.dogbone {
+        return Err(refuse("dogbone", "ein Hundeknochen geht nur an einer geschlossenen Kontur oder Tasche"));
     }
     let opts = MillingOptions::new(
         input.climb,
@@ -772,6 +941,21 @@ fn face_part(part: &str) -> &str {
         }
     }
     part
+}
+
+/// The distance from `p` to a line or arc seen from above; other curves are far.
+fn seg_dist(seg: &Seg2, p: Vec2) -> f64 {
+    match *seg {
+        Seg2::Line { a, b } => dist_to_segment(p, a, b),
+        Seg2::Arc { center, radius, start, sweep } => {
+            let at = |t: f64| Vec2 { x: center.x + radius * t.cos(), y: center.y + radius * t.sin() };
+            let angle = (p.y - center.y).atan2(p.x - center.x);
+            // How far round from the start, in the arc's direction.
+            let along = if sweep >= 0.0 { (angle - start).rem_euclid(TAU) } else { (start - angle).rem_euclid(TAU) };
+            if along <= sweep.abs() { (dist(p, center) - radius).abs() } else { dist(p, at(start)).min(dist(p, at(start + sweep))) }
+        }
+        _ => f64::INFINITY,
+    }
 }
 
 fn dist(a: Vec2, b: Vec2) -> f64 {

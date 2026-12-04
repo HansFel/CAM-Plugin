@@ -490,7 +490,7 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
                 let t = job.tools.iter().find(|t| t.number == number).ok_or_else(stale)?;
                 let form = job::tool_form(t, Owner::Job(&job.name));
                 if form.is_null() {
-                    return Err(refuse("row", "diese Werkzeugart hat kein Formular; im Menü „Werkzeug“ ändern"));
+                    return Err(job::no_tool_form(t));
                 }
                 open(host, "tool", form)?;
                 Ok(json!({"job": job.name, "tool": number}))

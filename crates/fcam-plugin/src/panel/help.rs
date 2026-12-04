@@ -31,6 +31,7 @@ pub(crate) const TOPICS: &[Topic] = &[
         intro: "FCam macht aus dem Modell NC-Programme. Der Weg: Maschine (wenn du willst), Aufspannung, Werkzeuge, Bearbeitungen, Bahnen ansehen, Programm schreiben, an der Maschine prüfen.",
         bind: "/start",
         rows: &[
+            ("Version", concat!("FCam ", env!("CARGO_PKG_VERSION"), ", für SolidCraft 0.53 oder neuer")),
             ("FCam", "CAM in SolidCraft: 2,5D-Fräsen und Plasmaschneiden, NC-Programme aus dem Modell."),
             ("Arbeitsbereich", "„Fertigung“ hat alle FCam-Befehle im Menüband und die FCam-Panels rechts."),
             ("1. Maschine", "Menü „Maschine“: Verfahrwege, Drehzahl, Steuerung, Programmordner. Kann man auch weglassen."),
@@ -111,8 +112,14 @@ pub(crate) const TOPICS: &[Topic] = &[
         bind: "/bearbeitungen",
         rows: &[
             ("Planen", "Fräst die Oberseite eines Körpers eben: Zickzack, eine Richtung oder Spirale."),
+            ("", "Angeklickte Flächen, auch auf mehreren Höhen (oben zuerst): über offene Kanten hinaus, an Wänden innen."),
+            ("", "Vor höheren Teilen des Körpers und anderen Körpern kürzt FCam den Überlauf und meldet die Stelle."),
+            ("", "Spannmittel, die nicht als Körper im Modell sind, kennt FCam nicht."),
+            ("Schlichtumlauf", "Planen von Flächen: zum Schluss eine Runde entlang der Flächenkante."),
+            ("Abstand Nachbarn", "Planen von Flächen: so viel Luft bleibt zu anderen Körpern (Spanner); leer: 1 mm."),
             ("Kontur / Tasche", "Aus einer Skizze: außen, innen oder auf der Linie entlang, oder eine Tasche ausräumen."),
             ("", "Mit Stegen, Rampe, Eintauchbogen und Schlichtgang."),
+            ("Hundeknochen", "Fräst Innenecken frei, damit ein eckiges Teil hineinpasst (Tasche, Kontur außen oder innen)."),
             ("Nut", "Fräst entlang Skizzenkurven eine Nut mit Nutbreite."),
             ("Fase / Gravur", "Fase an Profilen mit Fasenfräser, oder Gravur entlang Kurven mit Stichel."),
             ("Bohren", "„Bohren aus Modell“: findet die Bohrungen in Körpern oder angeklickten Flächen."),

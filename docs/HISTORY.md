@@ -792,3 +792,37 @@ filter. `edits` now knows the read entries by name (a test checks them against t
 listener needs about 870,000. `package.ps1 -Test` runs the listener and workspace cases again on a
 copy limited to 1,000,000 fuel. Measured: starting the plugin about 220,000, `describe` about
 250,000.
+
+FCam 0.50.0: facing picked faces, and dog bones. `model-face` with planar faces picked (`faces`,
+all at one height) faces only them instead of the body's box (`fcam_core::face_area`). Each edge
+of a face is open where the part drops away beside it and closed where a wall rises (its other
+face reaches above the face, read from `model.edges`): the tool runs radius plus overrun past an
+open edge and keeps its edge on a wall, with a pass along every wall that also clears the wall's
+foot where it meets an open edge. Every edge of the body above the face, and the box of every
+other body reaching above it, is a keep-out (`keep_clear`, 1 mm by default, from other bodies):
+lanes and rings are clipped where the tool would come nearer, and the reply lists where that
+shortened the overrun (`shortened`, `warnings`). Clamps not modelled as bodies are unknown to
+FCam. `finish_edges` adds one round along the outline, the tool inside it. Picking a body still
+faces its whole top. `dogbone` on `sketch` (contours inside or outside, pockets, from sketches or
+model edges and faces) relieves every inner corner of 10° to 150°: the tool goes out along the
+bisector until its edge reaches the corner, and back. plugin.json keeps 13 KiB free.
+
+FCam 0.50.1: faces picked at several heights are faced in one operation instead of being refused,
+the faces of one height together and the heights from the highest down, each from `stock_top`
+above to `depth` below its own faces (`levels` in the reply). A lower level stays off the walls
+below the higher faces as off any wall. Host case `model-face-zwei-hoehen`.
+
+FCam 0.50.2: "FCam Hilfe" opened nothing in the workspace "Fertigung": a plugin workspace holds
+only the panels it places, and the help was not among them. It now docks on the right beside the
+jobs, tools and machines (users who rearranged the workspace may need to restart SolidCraft). The
+first row of the help's "Start" names the plugin's version.
+
+FCam 0.50.3: the tools panel's filter fields took no input: SolidCraft hands a panel field's change to the
+entry as its typed value, written as serde writes it (`{"text": "6"}`), and FCam expected the
+plain text, refused every diameter as "keine Länge" and the field fell back. FCam now takes both
+(`lists::plain`); the unit test and the host cases send the typed form.
+
+FCam 0.50.4: a T-slot cutter opened from the tools or jobs panel was refused ("diese Werkzeugart hat
+kein Formular"). The `tool` form now offers "T-Nutenfräser" with its neck (`shank_diameter`,
+"Halsdurchmesser"), and a changed tool keeps its old neck only when the form gives none. A plasma
+torch still opens in no tool form: the refusal now says its data is set in the dialog "Maschine".

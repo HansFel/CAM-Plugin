@@ -61,6 +61,7 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "floor_stock",
     "finish",
     "overmill_bores",
+    "dogbone",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -204,6 +205,7 @@ pub(crate) fn contour_plan_opts(input: ContourInput, opts: &MillingOptions) -> R
         stock_to_leave: opts.stock_to_leave,
         tolerance: TOLERANCE,
         ramp_angle: opts.ramp_angle.to_radians(),
+        dogbone: input.dogbone,
     };
     let path = contour_with_tabs(&regions, &tool, &params, &opts.leads(), &opts.tabs, &cut, None).map_err(|e: CamError| remap_fit(e.into(), opts))?;
     let name = crate::finish_name(input.name.unwrap_or_else(|| "Contour".into()), input.finish);
@@ -841,6 +843,9 @@ pub(crate) struct SketchInput {
     /// islands ([`crate::model::overmill_bores`]).
     #[serde(default)]
     overmill_bores: bool,
+    /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
+    #[serde(default)]
+    dogbone: bool,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -1299,6 +1304,7 @@ fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool)
         input.flat.tool_diameter,
     )?;
     opts.apply_common(&mut map);
+    map.insert("dogbone".into(), json!(input.dogbone));
     // `PocketInput` takes the ramp angle in degrees and converts it itself.
     map.insert("ramp_angle".into(), json!(opts.ramp_angle));
     let overmilled = if input.overmill_bores { Some(overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?) } else { None };
@@ -1319,7 +1325,11 @@ fn sketch_contour_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool
         return sketch_open_plan(map, &input, &paths, used);
     }
     let side = input.side.unwrap_or(Side::Outside);
+    if input.dogbone && side == Side::On {
+        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Hundeknochen braucht „Außen“ oder „Innen“"));
+    }
     map.insert("side".into(), json!(side));
+    map.insert("dogbone".into(), json!(input.dogbone));
     map.insert("name".into(), json!(format!("{} contour", input.sketch)));
     let opts = MillingOptions::new(
         input.climb,
@@ -1360,6 +1370,9 @@ fn sketch_open_plan(
     }
     if input.ramp_angle.is_some_and(|r| r > 0.0) {
         return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
+    }
+    if input.dogbone {
+        return Err(refuse("dogbone", "ein Hundeknochen geht nur an einer geschlossenen Kontur oder Tasche"));
     }
     let opts = MillingOptions::new(
         input.climb,

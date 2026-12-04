@@ -1154,6 +1154,8 @@ pub(crate) struct ToolEntryInput {
     tip_diameter: Option<f64>,
     /// The corner radius of a corner-radius end mill (`bull_nose`), mm.
     corner_radius: Option<f64>,
+    /// The neck of a T-slot cutter (`t_slot`), thinner than its disc, mm.
+    shank_diameter: Option<f64>,
     pitch: Option<f64>,
     flutes: Option<u32>,
     feed: Option<f64>,
@@ -1233,6 +1235,7 @@ fn tool_of(input: &ToolEntryInput) -> Result<Tool, EntryError> {
     tool.corner_radius = crate::corner_radius(input.kind, diameter, input.corner_radius)?;
     tool.tip_angle = input.tip_angle;
     tool.tip_diameter = input.tip_diameter;
+    tool.shank_diameter = input.shank_diameter;
     tool.pitch = input.pitch;
     if let Some(flutes) = input.flutes {
         tool.flutes = flutes;
@@ -1665,7 +1668,7 @@ fn keep_unshown(fresh: Tool, old: Option<&Tool>) -> Tool {
     let Some(old) = old else { return fresh };
     let mut kept = fresh.clone();
     kept.description.clone_from(&old.description);
-    kept.shank_diameter = old.shank_diameter;
+    kept.shank_diameter = fresh.shank_diameter.or(old.shank_diameter);
     kept.overall_length = old.overall_length;
     kept.stick_out = old.stick_out;
     kept.holder.clone_from(&old.holder);
@@ -1684,7 +1687,17 @@ fn keep_unshown(fresh: Tool, old: Option<&Tool>) -> Tool {
 /// The kinds the `tool` form offers (its `kind` field's choices in `plugin.json`); a tool of
 /// another kind is not opened in it, as the form could not show its kind.
 pub(crate) const TOOL_FORM_KINDS: &[&str] =
-    &["flat_endmill", "ball_endmill", "bull_nose", "drill", "centre_drill", "reamer", "tap", "thread_mill", "chamfer", "v_bit"];
+    &["flat_endmill", "ball_endmill", "bull_nose", "drill", "centre_drill", "reamer", "tap", "thread_mill", "chamfer", "v_bit", "t_slot"];
+
+/// Why tool `t` does not open in the `tool` form. Only a plasma torch is left out (FCam 0.50.4):
+/// its data belongs to the machine.
+pub(crate) fn no_tool_form(t: &Tool) -> EntryError {
+    if t.kind == ToolKind::Plasma {
+        refuse("row", "ein Plasmabrenner wird im Dialog „Maschine“ eingestellt (Fugenbreite, Einstech- und Schneidhöhe)")
+    } else {
+        refuse("row", "diese Werkzeugart hat kein Formular; im Menü „Werkzeug“ ändern")
+    }
+}
 
 /// The fields the `tool` form opens with to change tool `t` of `owner`; `null` for a kind the form
 /// does not offer.
@@ -1716,6 +1729,7 @@ pub(crate) fn tool_form(t: &Tool, owner: Owner) -> Value {
         ("corner_radius", t.corner_radius),
         ("tip_angle", t.tip_angle),
         ("tip_diameter", t.tip_diameter),
+        ("shank_diameter", t.shank_diameter.filter(|_| t.kind == ToolKind::TSlot)),
         ("pitch", t.pitch),
         ("feed", t.feed),
         ("spindle_rpm", t.spindle_rpm),

@@ -254,7 +254,7 @@ fn chamfer_plan(host: &mut dyn Host, input: &EdgeInput) -> Result<Planned, Entry
     // The contour code offsets by the tool's radius: give it a flat tool as wide as the cone is
     // where it meets the wall, so the centre runs `contact` off the wall.
     let contact_tool = Tool::new(input.flat.tool_number, ToolKind::FlatEndmill, 2.0 * contact, tool.flute_length);
-    let params = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0 };
+    let params = ContourParams { side, climb: true, stock_to_leave: 0.0, tolerance: TOLERANCE, ramp_angle: 0.0, dogbone: false };
     let path = contour(&regions, &contact_tool, &params, &cut)?;
     let name = format!("{} chamfer", input.sketch);
     let job = Job { name, tool, spindle_rpm: rpm, coolant: input.flat.coolant, post: &input.flat.post, canned_cycles: None, work_offset: None };

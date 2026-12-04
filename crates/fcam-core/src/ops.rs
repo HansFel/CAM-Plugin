@@ -224,6 +224,9 @@ pub struct ContourParams {
     pub tolerance: f64,
     /// Steepest descent into each depth pass, along the profile (radians); 0 plunges straight down.
     pub ramp_angle: f64,
+    /// Relieves every sharp inner corner (a dog bone, see [`dogbones`]); not with `Side::On`.
+    #[serde(default)]
+    pub dogbone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -237,6 +240,48 @@ pub struct PocketParams {
     pub tolerance: f64,
     /// Steepest descent into uncut material, along the first pass (radians); 0 plunges straight down.
     pub ramp_angle: f64,
+    /// Relieves every sharp corner of the pocket's wall (a dog bone, see [`dogbones`]).
+    #[serde(default)]
+    pub dogbone: bool,
+}
+
+/// A corner the tool turns through by less than this is left as it is (radians, 10°).
+const DOGBONE_MIN: f64 = 10.0 * PI / 180.0;
+/// A corner the tool turns through by more than this, an acute one, is left as it is: its relief
+/// would run far into both walls (radians, 150°).
+const DOGBONE_MAX: f64 = 150.0 * PI / 180.0;
+
+/// `lp`, a closed toolpath loop `away` from its wall, with a dog bone at each sharp corner: the
+/// tool goes out along the corner's bisector until its edge reaches the wall's corner, and back,
+/// so a square part fits the corner the tool's radius leaves round. A corner where the loop turns
+/// through between [`DOGBONE_MIN`] and [`DOGBONE_MAX`] gets one; the tool's centre goes out
+/// `away / cos(turn / 2) − away`. Offset loops keep their convex corners round, so every sharp
+/// corner is an inner one.
+pub(crate) fn dogbones(lp: &[Piece], away: f64) -> Vec<Piece> {
+    let n = lp.len();
+    let mut out = Vec::with_capacity(n * 3);
+    for (i, piece) in lp.iter().enumerate() {
+        out.push(*piece);
+        let next = &lp[(i + 1) % n];
+        if piece.end().dist(next.start()) > 1e-6 {
+            continue;
+        }
+        let (t_in, t_out) = (piece.tangent_at(1.0), next.tangent_at(0.0));
+        let bend = crate::piece::turn(t_in, t_out).abs();
+        if !(DOGBONE_MIN..=DOGBONE_MAX).contains(&bend) {
+            continue;
+        }
+        let Some(dir) = (t_in - t_out).normalized() else { continue };
+        let reach = away / (bend * 0.5).cos() - away;
+        if !(reach > 1e-3) {
+            continue;
+        }
+        let corner = piece.end();
+        let tip = corner + dir * reach;
+        out.push(Piece::Line { a: corner, b: tip });
+        out.push(Piece::Line { a: tip, b: corner });
+    }
+    out
 }
 
 /// Collects moves, keeping the tool's position.
@@ -568,6 +613,7 @@ pub fn contour_with_tabs(
             Some(p) => start_at(&lp, p),
             None => lp,
         };
+        let lp = if params.dogbone && params.side != Side::On { dogbones(&lp, away) } else { lp };
         let Some(first) = lp.first() else { continue };
         if leads.is_direct() && tabs.is_empty() {
             b.travel_to(first.start())?;
@@ -846,6 +892,11 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
     if rings.is_empty() {
         return invalid("the tool does not fit the pocket");
     }
+    if params.dogbone
+        && let Some(outer) = rings.first_mut()
+    {
+        *outer = outer.iter().map(|lp| dogbones(lp, wall)).collect();
+    }
     // Rings more than a radius apart leave material wherever the next ring in does not run
     // within a radius: the middle of a part of the pocket it no longer fits in, a passage that
     // narrows. A ring a radius further in clears it; it is cut where some stretch of it is out
@@ -1004,7 +1055,7 @@ pub fn face(lo: Vec2, hi: Vec2, tool: &Tool, params: &FaceParams, cut: &Cut) -> 
 }
 
 /// The unit vector at `angle`, exact at the multiples of 90°.
-fn direction(angle: f64) -> Vec2 {
+pub(crate) fn direction(angle: f64) -> Vec2 {
     let (s, c) = angle.sin_cos();
     let snap = |v: f64| {
         if v.abs() < 1e-12 {
