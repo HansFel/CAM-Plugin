@@ -1,7 +1,7 @@
 {
   "id": "fcam",
   "name": "FCam",
-  "version": "0.49.7",
+  "version": "0.49.8",
   "min_host_version": "0.53.0",
   "updates": {"github": "HansFel/CAM-Plugin"},
   "description": "2.5D CAM: contours, pockets and holes from the model or from numbers, posted for LinuxCNC and other controls and read back against their toolpaths. Jobs stay in the design. Needs SolidCraft 0.53. Not affiliated with SolidCraft.",

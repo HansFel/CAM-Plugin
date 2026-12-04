@@ -2450,6 +2450,12 @@ mod tests {
         assert!(description.chars().count() <= 240, "the description has {} characters", description.chars().count());
         let names: Vec<&str> = manifest["runtime"]["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
         assert_eq!(names, ENTRIES);
+        // `dialog::edits` knows each entry's effect without reading the manifest.
+        for entry in manifest["runtime"]["entries"].as_array().unwrap() {
+            let name = entry["name"].as_str().unwrap();
+            assert_eq!(dialog::edits(name), entry["effect"] == "edit", "{name}: effect");
+        }
+        assert!(!dialog::edits("rect-contour"), "no entry of the manifest");
         for name in ENTRIES {
             let ok =
                 name.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !name.starts_with('-') && !name.ends_with('-');

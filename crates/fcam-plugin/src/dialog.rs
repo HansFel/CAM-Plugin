@@ -57,10 +57,15 @@ fn properties(entry: &str) -> Option<Map<String, Value>> {
     Some(properties)
 }
 
-/// Whether the manifest declares `entry` an edit entry (`"effect":"edit"`).
+/// The manifest's read entries (`"effect":"read"`); every other entry of [`crate::ENTRIES`] edits.
+pub(crate) const READ_ENTRIES: &[&str] = &["about", "overview", "panel", "panels"];
+
+/// Whether the manifest declares `entry` an edit entry (`"effect":"edit"`). It runs on every call,
+/// also in the design-changed listener with its 1,000,000 fuel: up to FCam 0.49.7 it searched the
+/// whole embedded plugin.json, about 50 KiB, and that alone took several hundred thousand fuel.
+/// A test checks the lists against the manifest.
 pub(crate) fn edits(entry: &str) -> bool {
-    let start = format!("{{\"name\":\"{entry}\",\"effect\":\"edit\"");
-    MANIFEST.lines().map(str::trim).any(|l| l.starts_with(&start))
+    crate::ENTRIES.contains(&entry) && !READ_ENTRIES.contains(&entry)
 }
 
 /// A refusal as the app shows it: the reason after the dialog's name of the field at fault

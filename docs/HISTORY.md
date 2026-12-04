@@ -782,3 +782,13 @@ holds as before. The stock zero and so the program follow it. A new setup that n
 offset gets G54 (`work_offset` 1, the form's default); setups saved before keep theirs, and 0
 still leaves it to the control. plugin.json keeps 14 KiB free instead of 16: FCam has the host's
 32 entries, so the rest only has to hold new fields.
+
+FCam 0.49.8: the design-changed listener fits its 1,000,000 fuel again. SolidCraft starts the
+plugin and asks `describe` on every call within that call's fuel; on top, `dialog::edits` searched
+the whole embedded plugin.json (about 50 KiB) on every call. That grew with every field, and in
+0.49.7 the listener needed about 1.14 million: after each change the app said "Die Erweiterung
+konnte nach der Designänderung nicht aktualisiert werden", also after each key typed in the tools
+filter. `edits` now knows the read entries by name (a test checks them against the manifest); the
+listener needs about 870,000. `package.ps1 -Test` runs the listener and workspace cases again on a
+copy limited to 1,000,000 fuel. Measured: starting the plugin about 220,000, `describe` about
+250,000.
