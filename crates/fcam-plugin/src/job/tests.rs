@@ -161,6 +161,22 @@ fn the_overview_setup_form_round_trips_without_resetting_the_setup() {
 }
 
 #[test]
+fn the_setup_form_offers_only_a_standard_material_and_keeps_a_librarys_own() {
+    let mut folder = platte();
+    let form = |folder: &mut Folder| run(folder, "overview", json!({"data": true})).unwrap()["data"]["jobs"][0]["setups"][0]["form"].clone();
+    // No material: the list field stays empty.
+    assert!(form(&mut folder).get("stock_material").is_none());
+    run(&mut folder, "setup", json!({"job": "Platte", "stock_material": "steel"})).unwrap();
+    assert_eq!(form(&mut folder)["stock_material"], "steel");
+    // A library's own group is not in the dialog's list: left out, and applying the form keeps it.
+    run(&mut folder, "setup", json!({"job": "Platte", "stock_material": "Holz (Buche)"})).unwrap();
+    let own = form(&mut folder);
+    assert!(own.get("stock_material").is_none(), "{own}");
+    run(&mut folder, "setup", own).unwrap();
+    assert_eq!(folder.job("Platte")["setups"][0]["stock"]["material"], "Holz (Buche)");
+}
+
+#[test]
 fn an_edit_form_cannot_replace_an_operation_after_the_setup_changed() {
     let mut folder = platte();
     run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();

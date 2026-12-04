@@ -2663,7 +2663,11 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     form.insert("stock_base".into(), json!(stock.base));
     form.insert("stock_height".into(), json!(stock.height));
     form.insert("stock_body".into(), json!(stock.body.clone()));
-    form.insert("stock_material".into(), json!(stock.material.clone()));
+    // The form offers the standard groups only (FCam 0.49.4); a library's own group or none is
+    // left out, so the field stays empty and the stored material stays as it is.
+    if fcam_core::MATERIALS.contains(&stock.material.as_str()) {
+        form.insert("stock_material".into(), json!(stock.material.clone()));
+    }
     // An empty field is left out ("leer: wie bisher"): the app's form takes no null for a number.
     form.retain(|_, v| !v.is_null());
     Value::Object(form)

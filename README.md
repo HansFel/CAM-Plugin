@@ -372,6 +372,10 @@ FCam 0.42.1 keeps the panel current by itself:
 - An operation's row id now stamps its saved fields but `skip` (rows of FCam 0.42.0 are
   refused as an older state once; "Aktualisieren" gives the new ones).
 
+FCam 0.49.4 also offers the setup's material as a list (Aluminium, Stahl, Edelstahl, Messing,
+Kunststoff, Holz). A material group of your own library is still set from an agent or the CLI; the
+dialog leaves such a group as it is.
+
 FCam 0.49.3 shows every choice in its dialogs in German: tool kind and material, target, machine
 kind, contour or pocket, side, bore kind, facing strategy and direction, chamfer or engraving. The
 values stay the same (`flat_endmill`, `pocket`, ...), so scripts, MCP calls and saved jobs keep
