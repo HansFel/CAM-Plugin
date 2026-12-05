@@ -1,0 +1,7 @@
+{
+  "entry": "panel",
+  "description": "Der Listener mit 25 Zeilen, fast so vielen, wie er höchstens zeigt (22 Rechteckkonturen): sein teuerster Fall. package.ps1 prüft ihn mit 900.000 Fuel, 10 % unter dem Budget der App.",
+  "design": "fixtures/platte-viele.sc",
+  "params": {"design": {"document_id": "d", "revision": "r:1"}},
+  "expect": {"reply": {"result": {"rows": 25, "cached": true}}}
+}

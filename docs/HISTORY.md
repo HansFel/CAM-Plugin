@@ -859,3 +859,6 @@ werden … used all 1,000,000 fuel"), now about 770,000. Starting the plugin and
 about 500,000 of it, reading the kept rows about 100,000. `replace_rows` sorted the kept cells
 into a map of their paths, about 3,000 fuel a cell; it now puts each cell straight into its row's
 slot by the row number and key its path names (`slot_of`).
+`package.ps1 -Test` now runs the listener and workspace cases on a copy limited to 900,000 fuel, 10 %
+below the app's budget, and with a fourth case, `panel-listener-viele`: 25 rows (22 rectangle
+contours), about the most the listener hands over, which needs about 845,000.

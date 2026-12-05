@@ -62,23 +62,26 @@ if ($Test) {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     # The design-changed listener and the workspace hook get only 1,000,000 fuel in the app,
     # whatever the manifest asks for (FCam 0.49.7 needed 1.14 million and the panel failed after
-    # every change). Their cases run again on a copy limited to that.
+    # every change). Their cases run again on a copy limited to 900,000: 10 % below the app's
+    # budget, so a version that eats into the reserve fails here before it fails in the app
+    # (FCam 0.52.1 needed 1.23 million on a user's design with 17 rows; `panel-listener-viele`
+    # with 25 rows, about the most the listener shows, needs about 845,000).
     $listener = 'target\package\fcam-listener'
     robocopy $dir $listener /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     $global:LASTEXITCODE = 0
-    Get-ChildItem "$listener\tests\*.json" | Where-Object { $_.BaseName -notin 'panel-listener', 'panel-listener-alt', 'panel-workspace' } | Remove-Item
+    Get-ChildItem "$listener\tests\*.json" | Where-Object { $_.BaseName -notin 'panel-listener', 'panel-listener-alt', 'panel-listener-viele', 'panel-workspace' } | Remove-Item
     $limited = Get-Content "$dir\plugin.json" -Raw | ConvertFrom-Json
-    $limited.runtime.limits.fuel = 1000000
+    $limited.runtime.limits.fuel = 900000
     [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$listener\plugin.json"), ($limited | ConvertTo-Json -Depth 100 -Compress))
     # Entries without a case there still run once with their defaults and may fail on the small
-    # budget; only the three cases count.
+    # budget; only the four cases count.
     $report = & $cli plugin test $listener --json 2>$null | Out-String
     $global:LASTEXITCODE = 0
     $cases = ($report.Substring(0, $report.LastIndexOf('}') + 1) | ConvertFrom-Json).cases |
-        Where-Object { $_.name -in 'panel-listener', 'panel-listener-alt', 'panel-workspace' }
+        Where-Object { $_.name -in 'panel-listener', 'panel-listener-alt', 'panel-listener-viele', 'panel-workspace' }
     foreach ($case in $cases) {
-        "listener budget (1,000,000 fuel): $($case.name) $($case.status)"
+        "listener budget (900,000 fuel): $($case.name) $($case.status)"
         if ($case.status -ne 'passed') { "  $($case.message)"; exit 1 }
     }
-    if (@($cases).Count -ne 3) { "listener budget: expected 3 cases, got $(@($cases).Count)"; exit 1 }
+    if (@($cases).Count -ne 4) { "listener budget: expected 4 cases, got $(@($cases).Count)"; exit 1 }
 }
