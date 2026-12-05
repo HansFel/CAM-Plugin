@@ -837,3 +837,13 @@ only ever said so. `tool` and `job` also change the design's job and keep their 
 The `dogbone` option is now called "Eckenfreischnitt" in the form, the help and the refusals (was
 "Hundeknochen"); the form names "Dogbone" in its description. The field name `dogbone` is unchanged,
 so stored jobs and scripts keep working.
+
+FCam 0.52.0: rest machining for pockets. `sketch` (pockets from sketches, model edges and faces)
+and the script entry `pocket` take `rest_after`, "Restmaterial nach Ø": the diameter of a larger
+tool that cleared the same pocket before. The pass then cuts only what that tool left, inner
+corners and passages too narrow for it (`fcam_core::pocket_rest`). It keeps the pocket's rings and
+cuts the stretches of them where the smaller tool's disc is not inside one of the larger tool's;
+each stretch starts and ends where the larger tool cleared, so the tool goes down in the air. The
+larger pocket must come first, as deep and with the same stock to leave on its walls. Refused: a
+prior tool no larger than this one, a stepover above the tool's radius, together with the
+finishing pass, and a pocket the larger tool left nothing in. Host case `sketch-restmaterial`.

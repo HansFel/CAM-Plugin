@@ -120,6 +120,8 @@ pub(crate) const TOPICS: &[Topic] = &[
             ("Kontur / Tasche", "Aus einer Skizze: außen, innen oder auf der Linie entlang, oder eine Tasche ausräumen."),
             ("", "Mit Stegen, Rampe, Eintauchbogen und Schlichtgang."),
             ("Eckenfreischnitt", "Fräst Innenecken frei (Dogbone), damit ein eckiges Teil hineinpasst (Tasche, Kontur außen oder innen)."),
+            ("Restmaterial nach Ø", "Tasche: ein kleineres Werkzeug räumt nur, was ein größeres stehen ließ (Ecken, enge Stellen)."),
+            ("", "Die größere Tasche kommt vorher, gleich tief und mit gleichem Aufmaß; eingetaucht wird, wo sie schon geräumt hat."),
             ("Nut", "Fräst entlang Skizzenkurven eine Nut mit Nutbreite."),
             ("Fase / Gravur", "Fase an Profilen mit Fasenfräser, oder Gravur entlang Kurven mit Stichel."),
             ("Bohren", "„Bohren aus Modell“: findet die Bohrungen in Körpern oder angeklickten Flächen."),

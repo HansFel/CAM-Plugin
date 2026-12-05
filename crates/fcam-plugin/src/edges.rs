@@ -58,6 +58,7 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "finish",
     "overmill_bores",
     "dogbone",
+    "rest_after",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -128,6 +129,9 @@ pub(crate) struct ModelEdgesInput {
     /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
     #[serde(default)]
     dogbone: bool,
+    /// Pocket only: rest machining after a larger tool of this diameter (mm), see
+    /// [`crate::PocketInput`].
+    rest_after: Option<f64>,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -583,6 +587,9 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             }
             map.insert("name".into(), json!(format!("{} pocket", input.body)));
             map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+            if let Some(prior) = input.rest_after {
+                map.insert("rest_after".into(), json!(prior));
+            }
             let overmilled = if input.overmill_bores {
                 Some(crate::model::overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?)
             } else {

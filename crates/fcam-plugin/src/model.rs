@@ -62,6 +62,7 @@ pub(crate) const SKETCH_KEYS: &[&str] = &[
     "finish",
     "overmill_bores",
     "dogbone",
+    "rest_after",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -846,6 +847,9 @@ pub(crate) struct SketchInput {
     /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
     #[serde(default)]
     dogbone: bool,
+    /// Pocket only: rest machining after a larger tool of this diameter (mm), see
+    /// [`crate::PocketInput`].
+    rest_after: Option<f64>,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -1307,6 +1311,9 @@ fn sketch_pocket_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool)
     map.insert("dogbone".into(), json!(input.dogbone));
     // `PocketInput` takes the ramp angle in degrees and converts it itself.
     map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+    if let Some(prior) = input.rest_after {
+        map.insert("rest_after".into(), json!(prior));
+    }
     let overmilled = if input.overmill_bores { Some(overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?) } else { None };
     let mut planned = pocket_plan(self::input(Value::Object(map))?).map_err(|e| remap_fit(e, &opts))?;
     planned.extra.insert(used.0.into(), used.1);

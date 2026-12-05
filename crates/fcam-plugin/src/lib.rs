@@ -804,6 +804,7 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
 const SKETCH_ENTRY_KEYS: &[&str] = &[
     "sketch",
     "dogbone",
+    "rest_after",
     "body",
     "edges",
     "edge_names",
@@ -1187,6 +1188,10 @@ pub(crate) struct PocketInput {
     /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
     #[serde(default)]
     dogbone: bool,
+    /// Rest machining: the diameter of the larger tool that cleared this pocket before (mm). The
+    /// pass then cuts only what that tool left ([`fcam_core::pocket_rest`]); that pocket left the
+    /// same stock on its walls as this one.
+    rest_after: Option<f64>,
 }
 
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
@@ -1391,6 +1396,33 @@ fn pocket_finish(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &
     Ok(path)
 }
 
+/// A pocket's rest pass after a tool of `prior` mm: refused with a finishing pass, a stepover
+/// above the tool's radius, and where the larger tool left nothing this tool reaches.
+fn pocket_rest_path(
+    regions: &[Region2],
+    tool: &Tool,
+    params: PocketParams,
+    prior: f64,
+    finish: bool,
+    cut: &Cut,
+) -> Result<fcam_core::Toolpath, EntryError> {
+    if finish {
+        return Err(refuse("rest_after", "Restmaterial und Schlichtgang zusammen gehen nicht; den Schlichtgang als eigene Bearbeitung anlegen"));
+    }
+    if !(prior.is_finite() && prior > tool.diameter) {
+        return Err(refuse("rest_after", format!("das vorige Werkzeug muss größer sein als dieses (Ø {} mm)", tool.diameter)));
+    }
+    if params.stepover > tool.radius() + 1e-9 {
+        return Err(refuse("stepover", format!("beim Restmaterial höchstens der Werkzeugradius ({} mm)", tool.radius())));
+    }
+    let rest = fcam_core::RestParams { pocket: params, prior_diameter: prior, prior_stock_to_leave: params.stock_to_leave };
+    let path = fcam_core::pocket_rest(regions, tool, &rest, cut)?;
+    if path.moves.is_empty() {
+        return Err(refuse("rest_after", format!("ein Werkzeug Ø {prior} mm lässt in dieser Tasche nichts stehen, das dieses Werkzeug erreicht")));
+    }
+    Ok(path)
+}
+
 fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
     post_program_plan(pocket_plan(input)?)
 }
@@ -1416,8 +1448,13 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         ramp_angle: input.ramp_angle.to_radians(),
         dogbone: input.dogbone,
     };
-    let path = if input.finish { pocket_finish(&regions, &tool, &params, &cut)? } else { pocket(&regions, &tool, &params, &cut)? };
-    let name = finish_name(input.name.unwrap_or_else(|| "Pocket".into()), input.finish);
+    let (path, name) = match input.rest_after {
+        Some(prior) => {
+            (pocket_rest_path(&regions, &tool, params, prior, input.finish, &cut)?, format!("{} rest", input.name.unwrap_or_else(|| "Pocket".into())))
+        }
+        None if input.finish => (pocket_finish(&regions, &tool, &params, &cut)?, finish_name(input.name.unwrap_or_else(|| "Pocket".into()), true)),
+        None => (pocket(&regions, &tool, &params, &cut)?, input.name.unwrap_or_else(|| "Pocket".into())),
+    };
     let job = Job {
         name,
         tool,
