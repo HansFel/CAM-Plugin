@@ -508,3 +508,15 @@ fn a_picked_setup_takes_a_new_operation_from_the_second_toolbar() {
     assert!(e.reason.contains("Aufspannung"), "{}", e.reason);
     assert!(app.forms.is_empty());
 }
+
+/// The listener puts each kept cell into its row's slot by the path alone (FCam 0.52.1): any
+/// other path is no slot, and the slots keep the panel's column order.
+#[test]
+fn a_cell_path_names_its_row_and_column() {
+    assert_eq!(slot_of("/jobs/0/id"), Some((0, 0)));
+    assert_eq!(slot_of("/jobs/12/indent"), Some((12, 1)));
+    assert_eq!(slot_of("/jobs/3/state"), Some((3, ROW_KEYS.len())));
+    for other in ["/jobs/x/id", "/jobs/1/other", "/rows/1/id", "/jobs/1", "/jobs//id", "jobs/1/id"] {
+        assert_eq!(slot_of(other), None, "{other}");
+    }
+}

@@ -325,21 +325,16 @@ fn every_job_action_of_the_form_is_a_job_kind() {
     }
 }
 
-/// FCam 0.51.0 (SolidCraft 0.55, `"initially_visible": false`): only the help panel waits until
-/// „FCam Hilfe“ opens it; the workspace keeps its place. The host takes the flag from plugin.json,
+/// Every panel docks as soon as FCam loads, the help too (FCam 0.52.1). From 0.51.0 to 0.52.0 the
+/// help declared `"initially_visible": false`; SolidCraft 0.55 then kept it closed at its place in
+/// the workspace and never opened it for „FCam Hilfe“. The host takes the flag from plugin.json,
 /// so the code's declaration must say the same (the manifest test compares them).
 #[test]
-fn only_the_help_panel_starts_hidden_and_about_opens_it() {
-    let hidden: Vec<String> = declarations().panels.iter().filter(|p| !p.initially_visible).map(|p| p.id.clone()).collect();
-    assert_eq!(hidden, vec![help::HELP_PANEL.to_owned()]);
+fn every_panel_starts_docked_and_about_shows_the_help() {
+    assert!(declarations().panels.iter().all(|p| p.initially_visible));
     let declared = &manifest()["runtime"]["ui"]["panels"];
     for panel in declared.as_array().unwrap() {
-        let flag = panel.get("initially_visible");
-        if panel["id"] == help::HELP_PANEL {
-            assert_eq!(flag, Some(&serde_json::json!(false)));
-        } else {
-            assert_eq!(flag, None, "{}: docked as soon as FCam loads", panel["id"]);
-        }
+        assert_eq!(panel.get("initially_visible"), None, "{}: docked as soon as FCam loads", panel["id"]);
     }
     let placed = &manifest()["runtime"]["ui"]["workspaces"][0]["panels"][0][1];
     assert!(placed.as_array().unwrap().iter().any(|p| p == help::HELP_PANEL), "the workspace keeps the help's place");

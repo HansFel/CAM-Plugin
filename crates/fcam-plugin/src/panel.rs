@@ -451,8 +451,9 @@ fn help_panel() -> PanelSpec {
         id: help::HELP_PANEL.into(),
         title: "FCam Hilfe".into(),
         zones: vec![DockZone::Right, DockZone::Bottom],
-        // FCam 0.51.0: docked only when „FCam Hilfe“ opens it, not on every start.
-        initially_visible: false,
+        // Docked from the start again (FCam 0.52.1): SolidCraft 0.55 never opened the hidden help
+        // that the workspace placed, whatever „FCam Hilfe“ asked (0.51.0 to 0.52.0).
+        initially_visible: true,
         layout: Layout { root: 0, nodes },
     }
 }

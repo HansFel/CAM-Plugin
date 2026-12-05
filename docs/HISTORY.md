@@ -847,3 +847,15 @@ each stretch starts and ends where the larger tool cleared, so the tool goes dow
 larger pocket must come first, as deep and with the same stock to leave on its walls. Refused: a
 prior tool no larger than this one, a stepover above the tool's radius, together with the
 finishing pass, and a pocket the larger tool left nothing in. Host case `sketch-restmaterial`.
+
+FCam 0.52.1: "FCam Hilfe" showed only the entry's reply, never the help. Since 0.51.0 the help
+panel declared `"initially_visible": false`; SolidCraft 0.55 then remembers its place in the
+"Fertigung" workspace but gives it no section, and the `show-panel` that "FCam Hilfe" sends does
+not open it there. The help docks from the start again, as up to 0.50.4, as a tab beside the jobs,
+tools and machines; "FCam Hilfe" fills it and brings it up.
+The design-changed listener fits its 1,000,000 fuel again on larger jobs: on a design with 17 rows
+it needed about 1.23 million ("Die Erweiterung konnte nach der Designänderung nicht aktualisiert
+werden … used all 1,000,000 fuel"), now about 770,000. Starting the plugin and `describe` take
+about 500,000 of it, reading the kept rows about 100,000. `replace_rows` sorted the kept cells
+into a map of their paths, about 3,000 fuel a cell; it now puts each cell straight into its row's
+slot by the row number and key its path names (`slot_of`).
