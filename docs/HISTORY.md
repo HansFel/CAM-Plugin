@@ -826,3 +826,14 @@ FCam 0.50.4: a T-slot cutter opened from the tools or jobs panel was refused ("d
 kein Formular"). The `tool` form now offers "T-Nutenfräser" with its neck (`shank_diameter`,
 "Halsdurchmesser"), and a changed tool keeps its old neck only when the form gives none. A plasma
 torch still opens in no tool form: the refusal now says its data is set in the dialog "Maschine".
+
+FCam 0.51.0 needs SolidCraft 0.55.0 (`"min_host_version": "0.55.0"`) and uses two of its plugin
+additions. The help panel declares `"initially_visible": false`: it no longer docks on every
+start and opens when "FCam Hilfe" calls `show-panel`; the "Fertigung" workspace keeps its place.
+The host takes the flag from plugin.json, not from `describe`, so FCam's `PanelSpec` carries it
+only to compare the two. The `machine` form sets `"x-solidcraft-preview": false`: it changes only
+the machine list in the `cam` folder, which the form's preview may not read, so its preview line
+only ever said so. `tool` and `job` also change the design's job and keep their preview.
+The `dogbone` option is now called "Eckenfreischnitt" in the form, the help and the refusals (was
+"Hundeknochen"); the form names "Dogbone" in its description. The field name `dogbone` is unchanged,
+so stored jobs and scripts keep working.

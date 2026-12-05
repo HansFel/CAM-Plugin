@@ -289,8 +289,11 @@ fn the_help_opens_its_panel_with_every_topic_filled() {
     assert_eq!(reply["entries"], serde_json::json!(ENTRIES));
     assert_eq!(reply["help"][0], "Start");
     // The first row of "Start" names the plugin's version.
-    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.53 oder neuer", env!("CARGO_PKG_VERSION")));
+    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.55 oder neuer", env!("CARGO_PKG_VERSION")));
     assert_eq!(host.panels.cell(help::HELP_PANEL, "/start/0/text"), Some(&version));
+    // The oldest SolidCraft the help names is the one plugin.json asks for.
+    let oldest = manifest()["min_host_version"].as_str().unwrap().to_owned();
+    assert_eq!(oldest.rsplit_once('.').unwrap().0, "0.55", "{oldest}");
     assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
     for topic in help::TOPICS {
         assert!(!topic.rows.is_empty() && !topic.rows[0].0.is_empty(), "{}", topic.label);
@@ -320,4 +323,27 @@ fn every_job_action_of_the_form_is_a_job_kind() {
     for o in job["input_schema"]["properties"]["kind"]["oneOf"].as_array().unwrap() {
         assert!(serde_json::from_value::<crate::job::JobKind>(o["const"].clone()).is_ok(), "{o}");
     }
+}
+
+/// FCam 0.51.0 (SolidCraft 0.55, `"initially_visible": false`): only the help panel waits until
+/// „FCam Hilfe“ opens it; the workspace keeps its place. The host takes the flag from plugin.json,
+/// so the code's declaration must say the same (the manifest test compares them).
+#[test]
+fn only_the_help_panel_starts_hidden_and_about_opens_it() {
+    let hidden: Vec<String> = declarations().panels.iter().filter(|p| !p.initially_visible).map(|p| p.id.clone()).collect();
+    assert_eq!(hidden, vec![help::HELP_PANEL.to_owned()]);
+    let declared = &manifest()["runtime"]["ui"]["panels"];
+    for panel in declared.as_array().unwrap() {
+        let flag = panel.get("initially_visible");
+        if panel["id"] == help::HELP_PANEL {
+            assert_eq!(flag, Some(&serde_json::json!(false)));
+        } else {
+            assert_eq!(flag, None, "{}: docked as soon as FCam loads", panel["id"]);
+        }
+    }
+    let placed = &manifest()["runtime"]["ui"]["workspaces"][0]["panels"][0][1];
+    assert!(placed.as_array().unwrap().iter().any(|p| p == help::HELP_PANEL), "the workspace keeps the help's place");
+    let mut host = PanelHost::default();
+    crate::execute_with(&mut host, "about", "{}").unwrap();
+    assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
 }

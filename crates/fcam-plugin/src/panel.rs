@@ -64,7 +64,22 @@ pub(crate) struct PanelSpec {
     pub(crate) id: String,
     pub(crate) title: String,
     pub(crate) zones: Vec<DockZone>,
+    /// `false` keeps the panel out of the dock until FCam calls `show-panel(id, true)` (SolidCraft
+    /// 0.55). The WIT declarations do not carry it: the host takes it from plugin.json.
+    #[serde(default = "shown")]
+    #[cfg_attr(test, serde(skip_serializing_if = "is_shown"))]
+    pub(crate) initially_visible: bool,
     pub(crate) layout: Layout,
+}
+
+fn shown() -> bool {
+    true
+}
+
+#[cfg(test)]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_shown(visible: &bool) -> bool {
+    *visible
 }
 
 /// Nodes refer to their children by index into `nodes`.
@@ -436,6 +451,8 @@ fn help_panel() -> PanelSpec {
         id: help::HELP_PANEL.into(),
         title: "FCam Hilfe".into(),
         zones: vec![DockZone::Right, DockZone::Bottom],
+        // FCam 0.51.0: docked only when „FCam Hilfe“ opens it, not on every start.
+        initially_visible: false,
         layout: Layout { root: 0, nodes },
     }
 }
@@ -455,6 +472,7 @@ fn table_panel(id: &str, title: &str, toolbar: &[(&str, &str)], bind: &str, colu
         id: id.into(),
         title: title.into(),
         zones: vec![DockZone::Right, DockZone::Bottom],
+        initially_visible: true,
         layout: Layout {
             root: 0,
             nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],

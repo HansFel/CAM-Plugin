@@ -1326,7 +1326,7 @@ fn sketch_contour_plan(host: &mut dyn Host, mut input: SketchInput, strict: bool
     }
     let side = input.side.unwrap_or(Side::Outside);
     if input.dogbone && side == Side::On {
-        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Hundeknochen braucht „Außen“ oder „Innen“"));
+        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Eckenfreischnitt braucht „Außen“ oder „Innen“"));
     }
     map.insert("side".into(), json!(side));
     map.insert("dogbone".into(), json!(input.dogbone));
@@ -1372,7 +1372,7 @@ fn sketch_open_plan(
         return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
     }
     if input.dogbone {
-        return Err(refuse("dogbone", "ein Hundeknochen geht nur an einer geschlossenen Kontur oder Tasche"));
+        return Err(refuse("dogbone", "ein Eckenfreischnitt geht nur an einer geschlossenen Kontur oder Tasche"));
     }
     let opts = MillingOptions::new(
         input.climb,

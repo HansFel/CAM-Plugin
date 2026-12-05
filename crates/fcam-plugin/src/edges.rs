@@ -549,7 +549,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
     }
     let side = input.side.unwrap_or(Side::Outside);
     if input.dogbone && kind == Kind::Contour && side == Side::On {
-        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Hundeknochen braucht „Außen“ oder „Innen“"));
+        return Err(refuse("dogbone", "auf der Linie hat die Kontur keine Wand: ein Eckenfreischnitt braucht „Außen“ oder „Innen“"));
     }
     map.insert("dogbone".into(), json!(input.dogbone));
     let opts = MillingOptions::new(
@@ -779,7 +779,7 @@ fn open_plan(
         return Err(refuse("ramp_angle", "an einer offenen Kontur taucht FCam senkrecht ein; Rampe leer lassen oder 0"));
     }
     if input.dogbone {
-        return Err(refuse("dogbone", "ein Hundeknochen geht nur an einer geschlossenen Kontur oder Tasche"));
+        return Err(refuse("dogbone", "ein Eckenfreischnitt geht nur an einer geschlossenen Kontur oder Tasche"));
     }
     let opts = MillingOptions::new(
         input.climb,

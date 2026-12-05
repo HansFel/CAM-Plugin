@@ -61,7 +61,7 @@ its window says when the installed plugin does not fit.
 
 ## Requirements
 
-- SolidCraft **0.53.0 or later** (tested with 0.54.1), desktop version.
+- SolidCraft **0.55.0 or later** (tested with 0.55.0), desktop version.
 - Windows 10 or 11, x64, for the release files. Building from source works where SolidCraft and
   Rust do, but only Windows is tested.
 

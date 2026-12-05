@@ -2531,7 +2531,8 @@ mod tests {
                     "required",
                     "x-solidcraft-icon",
                     "x-solidcraft-field-order",
-                    "x-solidcraft-sections"
+                    "x-solidcraft-sections",
+                    "x-solidcraft-preview"
                 ]
                 .contains(&k.as_str())),
                 "{name}: {schema:?}"
@@ -2545,6 +2546,14 @@ mod tests {
                 let text = schema.get("description").and_then(Value::as_str).unwrap_or_default();
                 assert!(!text.is_empty() && text.chars().count() <= 160 && text.ends_with('.'), "{name}: description `{text}`");
             }
+            // No preview box (SolidCraft 0.55, FCam 0.51.0): `false` is the only valid value, and
+            // only `machine` sets it. It changes nothing in the design, only the machine list in
+            // the `cam` folder, which a preview cannot read. `tool` and `job` also change the
+            // design's job, so their preview stays.
+            if let Some(preview) = schema.get("x-solidcraft-preview") {
+                assert_eq!(preview, &json!(false), "{name}");
+            }
+            assert_eq!(schema.contains_key("x-solidcraft-preview"), name == "machine", "{name}: preview box");
             // Folding sections (SolidCraft 0.50): the only style there is.
             if let Some(style) = schema.get("x-solidcraft-sections") {
                 assert_eq!(style, "collapsible", "{name}");
