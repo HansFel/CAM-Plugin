@@ -31,6 +31,7 @@ mod piece;
 mod plasma;
 mod post;
 mod readback;
+mod rest;
 mod sim;
 mod slot;
 mod tabs;
@@ -56,6 +57,7 @@ pub use path::{CompRun, CompSide, DrillCycle, Move, PathStats, Toolpath, arc_swe
 pub use plasma::{PlasmaParams, plasma};
 pub use post::{CommentStyle, Language, LineNumbers, Post, Tapping, Units};
 pub use readback::{Readback, allowed_deviation, readback};
+pub use rest::{REST_TOL, RestParams, pocket_rest};
 pub use sim::{RestMap, SimReport, StockMap};
 pub use slot::{SlotParams, slot};
 pub use tabs::Tabs;

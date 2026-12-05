@@ -2918,3 +2918,174 @@ fn a_contours_dog_bone_is_only_at_the_inner_corner() {
     let on_plain = contour(&l, &tool(6.0), &ContourParams { side: Side::On, dogbone: false, ..params }, &cut(0.0, -5.0, 5.0)).unwrap();
     assert_eq!(on, on_plain);
 }
+
+mod rest_tests {
+    use super::*;
+
+    fn params(stepover: f64, prior_diameter: f64) -> RestParams {
+        RestParams {
+            pocket: PocketParams { stepover, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false },
+            prior_diameter,
+            prior_stock_to_leave: 0.0,
+        }
+    }
+
+    fn prior_pocket(regions: &[Region2], d: f64, c: &Cut) -> Toolpath {
+        let p = PocketParams { stepover: d * 0.4, climb: true, stock_to_leave: 0.0, tolerance: 0.01, ramp_angle: 0.0, dogbone: false };
+        pocket(regions, &tool(d), &p, c).unwrap()
+    }
+
+    /// The stock after the prior pocket, then cut by `rest` move by move: no rapid through
+    /// stock, nothing above the flutes, and every plunge (straight down at feed) removes next
+    /// to nothing.
+    fn cut_rest_checking_plunges(stock: &mut StockMap, cutter: &Tool, rest: &Toolpath) {
+        let mut pos = Vec3::new(0.0, 0.0, 10.0);
+        let mut most = 0.0f64;
+        for m in &rest.moves {
+            let one = Toolpath::new(vec![*m]);
+            let report = stock.cut(cutter, &one, pos).unwrap();
+            assert!(report.rapid_hits.is_empty(), "rapid through stock: {m:?}");
+            assert!(report.too_deep.is_empty(), "above the flutes: {m:?}");
+            if let Move::Feed { to, .. } = *m
+                && Vec2::new(to.x, to.y).dist(Vec2::new(pos.x, pos.y)) <= 1e-9
+                && to.z < pos.z
+            {
+                most = most.max(report.removed);
+            }
+            if let Some(to) = m.target() {
+                pos = to;
+            }
+        }
+        // A 4 mm tool plunging 2.5 mm into full material would take 31 mm^3.
+        assert!(most < 0.3, "a plunge removed {most} mm^3");
+    }
+
+    #[test]
+    fn rest_pass_clears_the_corners_a_larger_tool_left_and_goes_down_in_the_air() {
+        let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+        let c = cut(0.0, -5.0, 2.5);
+        let prior = prior_pocket(&regions, 10.0, &c);
+        let small = tool(4.0);
+        let rest = pocket_rest(&regions, &small, &params(1.5, 10.0), &c).unwrap();
+        verify(&rest, &c.heights).unwrap();
+        assert_eq!(rest.stats().lowest_z, Some(-5.0));
+        // Only near the four corners: where a 10 mm tool's round corner leaves material.
+        let corners = [v(0.0, 0.0), v(40.0, 0.0), v(40.0, 30.0), v(0.0, 30.0)];
+        let pts = cutting_points(&rest, 0.0);
+        assert!(!pts.is_empty());
+        for p in &pts {
+            let near = corners.iter().any(|k| (p.x - k.x).abs() <= 6.0 && (p.y - k.y).abs() <= 6.0);
+            assert!(near, "rest cut away from the corners at {p:?}");
+            assert!(p.x >= 2.0 - 1e-6 && p.x <= 38.0 + 1e-6 && p.y >= 2.0 - 1e-6 && p.y <= 28.0 + 1e-6, "gouge at {p:?}");
+        }
+        // Far shorter than the full pocket with the small tool.
+        let full = pocket(&regions, &small, &params(1.5, 10.0).pocket, &c).unwrap();
+        assert!(rest.stats().cut_length < 0.2 * full.stats().cut_length, "{} vs {}", rest.stats().cut_length, full.stats().cut_length);
+
+        let mut stock = StockMap::new_box(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(45.0, 35.0, 0.0), 0.25).unwrap();
+        let report = stock.cut(&tool(10.0), &prior, Vec3::new(20.0, 15.0, 10.0)).unwrap();
+        assert!(report.rapid_hits.is_empty());
+        let height = |stock: &StockMap, x: f64, y: f64| {
+            let i = ((x + 5.0) / 0.25).floor() as usize;
+            let j = ((y + 5.0) / 0.25).floor() as usize;
+            stock.height(i, j).unwrap()
+        };
+        // The 10 mm tool left the corner standing; the 4 mm tool reaches it.
+        assert!(height(&stock, 1.1, 1.1) > -0.1);
+        cut_rest_checking_plunges(&mut stock, &small, &rest);
+        close(height(&stock, 1.1, 1.1), -5.0, 1e-4);
+        let (nx, ny) = stock.size();
+        for j in 0..ny {
+            for i in 0..nx {
+                let q = v(-5.0 + (i as f64 + 0.5) * 0.25, -5.0 + (j as f64 + 0.5) * 0.25);
+                let h = stock.height(i, j).unwrap();
+                let centre = v(q.x.clamp(2.0, 38.0), q.y.clamp(2.0, 30.0 - 2.0));
+                if q.dist(centre) <= 2.0 - 0.2 {
+                    // Everything the small tool reaches is down to the floor.
+                    assert!(h <= -5.0 + 1e-4, "material left at {q:?}: {h}");
+                } else if q.x < -0.2 || q.x > 40.2 || q.y < -0.2 || q.y > 30.2 {
+                    close(h, 0.0, 1e-6);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rest_pass_clears_a_passage_too_narrow_for_the_larger_tool() {
+        // A 30 x 30 pocket with a 6 mm wide, 20 mm long passage out of its right side.
+        let regions = [polygon(&[(0.0, 0.0), (30.0, 0.0), (30.0, 12.0), (50.0, 12.0), (50.0, 18.0), (30.0, 18.0), (30.0, 30.0), (0.0, 30.0)])];
+        let c = cut(0.0, -5.0, 2.5);
+        let prior = prior_pocket(&regions, 10.0, &c);
+        let small = tool(4.0);
+        let rest = pocket_rest(&regions, &small, &params(1.0, 10.0), &c).unwrap();
+        let shape = Shape::from_regions(&regions, 0.01).unwrap();
+        for p in cutting_points(&rest, 0.0) {
+            assert!(shape.clear(v(p.x, p.y), 2.0 - 1e-4), "gouge at {p:?}");
+        }
+        let mut stock = StockMap::new_box(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(55.0, 35.0, 0.0), 0.25).unwrap();
+        stock.cut(&tool(10.0), &prior, Vec3::new(15.0, 15.0, 10.0)).unwrap();
+        let at = |stock: &StockMap, x: f64, y: f64| stock.height(((x + 5.0) / 0.25) as usize, ((y + 5.0) / 0.25) as usize).unwrap();
+        assert!(at(&stock, 45.1, 15.1) > -0.1, "the 10 mm tool cannot enter the passage");
+        cut_rest_checking_plunges(&mut stock, &small, &rest);
+        for x in [32.0, 38.0, 45.0, 47.9] {
+            for y in [12.6, 15.1, 17.4] {
+                close(at(&stock, x, y), -5.0, 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn rest_pass_after_a_round_pocket_has_nothing_to_cut() {
+        let regions = [Region2 { outer: Loop2::circle(v(0.0, 0.0), 20.0), holes: vec![] }];
+        let rest = pocket_rest(&regions, &tool(4.0), &params(1.5, 10.0), &cut(0.0, -5.0, 2.5)).unwrap();
+        assert!(rest.moves.is_empty(), "{:?}", rest.moves);
+    }
+
+    #[test]
+    fn rest_pass_cuts_the_walls_when_the_prior_pass_left_stock_on_them() {
+        let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+        let mut p = params(1.5, 10.0);
+        p.prior_stock_to_leave = 0.5;
+        let rest = pocket_rest(&regions, &tool(4.0), &p, &cut(0.0, -2.0, 2.0)).unwrap();
+        // Along the middle of every wall too.
+        for q in [v(20.0, 2.0), v(38.0, 15.0), v(20.0, 28.0), v(2.0, 15.0)] {
+            assert!(dist_to_cuts(&rest, -2.0 + 1e-6, q) <= 0.01, "{q:?} not cut");
+        }
+    }
+
+    #[test]
+    fn rest_pass_g_code_reads_back() {
+        let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+        let small = tool(4.0);
+        let path = pocket_rest(&regions, &small, &params(1.5, 10.0), &cut(0.0, -5.0, 2.5)).unwrap();
+        let program = Program {
+            name: "Rest".into(),
+            operations: vec![Operation { name: "Rest corners".into(), tool: small, spindle_rpm: 8000.0, coolant: false, path }],
+            work_offset: None,
+            ..Default::default()
+        };
+        let post = Post::linuxcnc();
+        let text = emit(&program, &post).unwrap();
+        assert!(readback(&text, &program, &post).unwrap().within());
+    }
+
+    #[test]
+    fn rest_pass_refuses_what_it_cannot_do() {
+        let regions = [rect(0.0, 0.0, 40.0, 30.0)];
+        let c = cut(0.0, -5.0, 2.5);
+        let run = |t: &Tool, p: &RestParams| pocket_rest(&regions, t, p, &c);
+        // A prior tool no larger than this one.
+        assert!(run(&tool(4.0), &params(1.5, 4.0)).is_err());
+        assert!(run(&tool(4.0), &params(1.5, 3.0)).is_err());
+        // A stepover above the radius.
+        assert!(run(&tool(4.0), &params(2.5, 10.0)).is_err());
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 1e9] {
+            assert!(run(&tool(4.0), &params(1.5, bad)).is_err(), "{bad}");
+            let mut p = params(1.5, 10.0);
+            p.prior_stock_to_leave = if bad == -1.0 { -5.0 } else { bad };
+            assert!(run(&tool(4.0), &p).is_err(), "{bad}");
+        }
+        // A drill does not mill.
+        assert!(run(&Tool::new(2, ToolKind::Drill, 4.0, 20.0), &params(1.5, 10.0)).is_err());
+    }
+}
