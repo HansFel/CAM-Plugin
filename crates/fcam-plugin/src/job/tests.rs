@@ -846,6 +846,40 @@ fn a_setup_from_plus_x_drills_a_cross_bore_along_the_tool_axis() {
     assert!(tree.to_string().contains("Werkzeug von +X"), "{tree}");
 }
 
+/// FCam 0.53: the part turned on the table by a quarter turn. From +X with setup X along model +Z,
+/// setup Y is Z × X = model −Y; the bore on model Y0 Z20 with the zero at (50, 10, 20) is at setup
+/// X0 Y10, where the frame from +X alone (X = model Y) puts it at X−10 Y0.
+#[test]
+fn a_setup_turned_on_the_table_drills_where_its_x_points() {
+    let drill = |x_axis: &str| {
+        let mut model = CrossBore::default();
+        run_with(
+            &mut model,
+            "setup",
+            json!({"job": "Backe", "new": true, "orientation": "+x", "x_axis": x_axis, "zero_x": 50, "zero_y": 10, "zero_z": 20}),
+        );
+        run_with(
+            &mut model,
+            "tool",
+            json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+        );
+        run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+        let posted = run_with(&mut model, "job", json!({"job": "Backe", "kind": "post"}));
+        let program = lines(&posted);
+        (words(&program, 'X'), words(&program, 'Y'), model)
+    };
+    let (xs, ys, mut model) = drill("+z");
+    assert!(xs.iter().all(|x| x.abs() < 1e-9) && ys.iter().all(|y| (y - 10.0).abs() < 1e-9), "X0 Y10: {xs:?} {ys:?}");
+    assert_eq!(model.folder.job("Backe")["setups"][0]["x_axis"], "+z");
+    let tree = run_with(&mut model, "job", json!({"job": "Backe"}))["tree"].clone();
+    assert!(tree.to_string().contains("X entlang +Z des Modells"), "{tree}");
+    // With operations the X direction stays, as the tool direction does.
+    let e = execute_with(&mut model, "setup", &json!({"job": "Backe", "x_axis": "auto"}).to_string()).unwrap_err();
+    assert_eq!(e.field, "x_axis", "{e:?}");
+    let (xs, ys, _) = drill("auto");
+    assert!(xs.iter().all(|x| (x + 10.0).abs() < 1e-9) && ys.iter().all(|y| y.abs() < 1e-9), "X−10 Y0: {xs:?} {ys:?}");
+}
+
 #[test]
 fn a_setup_with_operations_keeps_its_orientation() {
     let mut model = CrossBore::default();
@@ -1801,4 +1835,23 @@ fn a_machines_macros_go_into_its_programs() {
     let first_xy = after.lines().position(|l| l.starts_with("G0 X")).unwrap();
     let first_z = after.lines().position(|l| l.starts_with("G0 Z")).unwrap();
     assert!(first_xy < first_z, "{after}");
+}
+
+#[test]
+fn a_facing_that_starts_at_the_stock_top_follows_the_stock() {
+    // FCam 0.54: "Start bei Rohteil-Oberkante", "Ende bei Fläche". The zero sits on the stock's
+    // top, so the face (Z40 in the model) lies as deep below it as the stock reaches above it.
+    let mut model = CrossBore::default();
+    let setup = |margin: f64| json!({"job": "Block", "new": true, "post": "linuxcnc", "stock_margin_sides": true, "stock_margin_z_max": margin});
+    let face = json!({"job": "Block", "add": false, "body": "B", "start": "stock", "end": "face", "stepdown": 5, "tool_number": 1});
+    let tool = json!({"job": "Block", "number": 1, "kind": "flat_endmill", "diameter": 20, "flute_length": 30, "feed": 800, "spindle_rpm": 6000});
+    let mut deepest = Vec::new();
+    for margin in [2.0, 3.0] {
+        run_with(&mut model, "setup", setup(margin));
+        run_with(&mut model, "tool", tool.clone());
+        let shown = run_with(&mut model, "model-face", face.clone());
+        let z = words(&lines(&shown), 'Z');
+        deepest.push(z.iter().copied().fold(f64::INFINITY, f64::min));
+    }
+    assert!((deepest[0] + 2.0).abs() < 1e-6 && (deepest[1] + 3.0).abs() < 1e-6, "{deepest:?}");
 }

@@ -287,9 +287,9 @@ fn a_turned_setup_draws_its_path_back_in_model_coordinates() {
     // From +X with the zero (50, 0, 20): work (0, 0, −100) is model (−50, 0, 20), the far end of a
     // cross bore; work (3, 4, 0) is model (50, 3, 24).
     let zero = [50.0, 0.0, 20.0];
-    assert_eq!(super::world(Vec3 { x: 0.0, y: 0.0, z: -100.0 }, zero, Orientation::PlusX), [-50.0, 0.0, 20.0]);
-    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusX), [50.0, 3.0, 24.0]);
-    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusZ), [53.0, 4.0, 20.0]);
+    assert_eq!(super::world(Vec3 { x: 0.0, y: 0.0, z: -100.0 }, zero, Orientation::PlusX.into()), [-50.0, 0.0, 20.0]);
+    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusX.into()), [50.0, 3.0, 24.0]);
+    assert_eq!(super::world(Vec3 { x: 3.0, y: 4.0, z: 0.0 }, zero, Orientation::PlusZ.into()), [53.0, 4.0, 20.0]);
 }
 
 #[test]
@@ -413,13 +413,13 @@ fn the_stock_is_given_in_work_coordinates() {
     // 0..40 × 0..10 is setup x 0..40, y -20..-10, z -50..10.
     let shape = StockShape::Box { min: [0.0, 0.0, 0.0], max: [60.0, 40.0, 10.0] };
     assert_eq!(
-        super::stock_view(&shape, [50.0, 0.0, 20.0], Orientation::PlusX),
+        super::stock_view(&shape, [50.0, 0.0, 20.0], Orientation::PlusX.into()),
         json!({"kind": "box", "min": [0.0, -20.0, -50.0], "max": [40.0, -10.0, 10.0]})
     );
     // A tube along Z from above: its circle about the zero, its heights below it.
     let tube = StockShape::Tube { center: [10.0, 10.0], outer: 15.0, inner: 5.0, z0: 0.0, z1: 30.0 };
     assert_eq!(
-        super::stock_view(&tube, [10.0, 10.0, 30.0], Orientation::PlusZ),
+        super::stock_view(&tube, [10.0, 10.0, 30.0], Orientation::PlusZ.into()),
         json!({"kind": "round", "center": [0.0, 0.0], "radius": 15.0, "inner": 5.0, "z": [-30.0, 0.0]})
     );
 }
@@ -470,7 +470,7 @@ fn the_simulation_names_an_operation_that_removes_nothing_and_refuses_a_side_bar
     assert!(out["simulation"]["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("kein Material"))));
 
     let bar = crate::stock::StockShape::Round { center: [0.0, 0.0], radius: 10.0, z0: -5.0, z1: 5.0 };
-    let error = super::stock_in_work(&bar, [0.0; 3], crate::turn::Orientation::PlusX).unwrap_err();
+    let error = super::stock_in_work(&bar, [0.0; 3], crate::turn::Orientation::PlusX.into()).unwrap_err();
     assert!(error.reason.contains("quer zur Werkzeugachse"), "{}", error.reason);
 }
 

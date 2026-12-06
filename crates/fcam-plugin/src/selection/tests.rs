@@ -122,7 +122,7 @@ fn the_reply_is_read_into_faces_curves_points_and_bodies() {
 
 #[test]
 fn two_bodies_or_two_sketches_are_refused_by_field() {
-    let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), index: None, name: None }];
+    let items = vec![Item::Body { name: "Body1".into() }, Item::Edge { body: "Body2".into(), index: None, name: None, clicked: None }];
     let e = body(&items).unwrap_err();
     assert_eq!(e.field, "body");
     assert!(e.reason.contains("Body1") && e.reason.contains("Body2"), "{e:?}");
@@ -580,4 +580,72 @@ fn facing_takes_picked_planar_faces_alone_and_a_picked_body_whole() {
     fill(&mut picks(json!([{"kind": "body", "name": "Body1"}])), "model-face", &mut f).unwrap();
     assert_eq!(f["body"], "Body1");
     assert!(f.get("faces").is_none());
+}
+
+/// FCam 0.53: in the field of one axis an edge gives the end it was clicked near, so a corner of
+/// the model sets the axis; a circle still gives its centre.
+#[test]
+fn an_axis_field_takes_the_end_of_the_edge_clicked_near() {
+    let edge = |index: u64, at: [f64; 3]| json!([{"type": "edge", "body": "Body1", "index": index, "point": at}]);
+    let mut host = picks(json!([]));
+    let run = |host: &mut Picks, picks: Value| {
+        let mut params = json!({"job": "Platte", "new": true, "zero": "axes", "zero_x": 1, "zero_y": 2, "zero_z": 3});
+        for (k, v) in picks.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        execute_with(host, "setup", &params.to_string())
+    };
+    let zero = |host: &Picks| host.storage.job("Platte")["setups"][0]["zero"]["at"].clone();
+    // Edge 3 runs along Y from (0, 0, 20) to (0, 30, 20): clicked near its far end Y is 30, near
+    // its start 0; X and Z are the edge's own wherever it is clicked.
+    run(&mut host, json!({"zero_pick_y": edge(3, [0.0, 28.0, 20.0]), "zero_pick_x": edge(3, [0.0, 12.0, 20.0])})).unwrap();
+    assert_eq!(zero(&host), json!([0.0, 30.0, 3.0]));
+    run(&mut host, json!({"zero_pick_y": edge(3, [0.0, 2.0, 20.0])})).unwrap();
+    assert_eq!(zero(&host), json!([1.0, 0.0, 3.0]));
+    // The slanted edge 7, which gives no X as a line, gives its end's X when clicked near it.
+    run(&mut host, json!({"zero_pick_x": edge(7, [9.0, 9.0, 0.0])})).unwrap();
+    assert_eq!(zero(&host), json!([10.0, 2.0, 3.0]));
+    // The hole's rim is closed: its centre, wherever it is clicked.
+    run(&mut host, json!({"zero_pick_x": edge(5, [25.0, 15.0, 20.0])})).unwrap();
+    assert_eq!(zero(&host), json!([20.0, 2.0, 3.0]));
+    // Without a click point the slanted edge is still refused.
+    let bare = json!([{"type": "edge", "body": "Body1", "index": 7}]);
+    assert_eq!(run(&mut host, json!({"zero_pick_x": bare})).unwrap_err().field, "zero_pick_x");
+}
+
+/// FCam 0.53: an edge picked for the X direction turns setup +X along it, towards the end it was
+/// clicked near; Y follows as Z × X.
+#[test]
+fn a_picked_edge_sets_where_setup_x_points() {
+    let edge = |index: u64, at: [f64; 3]| json!([{"type": "edge", "body": "Body1", "index": index, "point": at}]);
+    let mut host = picks(json!([]));
+    let run = |host: &mut Picks, extra: Value| {
+        let mut params = json!({"job": "Platte", "new": true, "zero": "model_origin"});
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        execute_with(host, "setup", &params.to_string())
+    };
+    let setup = |host: &Picks| host.storage.job("Platte")["setups"][0].clone();
+    // Edge 3 along Y, clicked near Y30: X runs along +Y of the model.
+    run(&mut host, json!({"x_axis_pick": edge(3, [0.0, 27.0, 20.0])})).unwrap();
+    assert_eq!(setup(&host)["x_axis"], "+y");
+    // Clicked near Y0: along −Y.
+    run(&mut host, json!({"x_axis_pick": edge(3, [0.0, 1.0, 20.0])})).unwrap();
+    assert_eq!(setup(&host)["x_axis"], "-y");
+    // The dropdown's "auto" is the orientation's own X, which the job file leaves out; so is +x.
+    run(&mut host, json!({"x_axis": "auto"})).unwrap();
+    assert!(setup(&host)["x_axis"].is_null());
+    run(&mut host, json!({"x_axis": "+x"})).unwrap();
+    assert!(setup(&host)["x_axis"].is_null());
+    // A slanted edge, a face, an edge without a click point: refused on the field.
+    for picked in
+        [edge(7, [9.0, 9.0, 0.0]), json!([{"type": "face", "body": "Body1", "index": 0}]), json!([{"type": "edge", "body": "Body1", "index": 3}])]
+    {
+        let e = run(&mut host, json!({"x_axis_pick": picked.clone()})).unwrap_err();
+        assert_eq!(e.field, "x_axis_pick", "{picked}: {e:?}");
+    }
+    // X along the tool's axis: the tool comes from +Y, the edge runs along Y.
+    let e = run(&mut host, json!({"orientation": "+y", "x_axis_pick": edge(3, [0.0, 27.0, 20.0])})).unwrap_err();
+    assert_eq!(e.field, "x_axis", "{e:?}");
 }

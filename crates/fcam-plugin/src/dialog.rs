@@ -15,8 +15,9 @@
 //!   against the part, picked zero geometry) is left to Run.
 //! - The operation entries: the tool dropdown `tool`, narrowed to the tools that suit
 //!   ([`crate::toolchoice`], FCam 0.48.0); with "andere Nummer" which tool the typed number is in
-//!   the job (or that the job lacks it), as a hint on `tool_number`; and a hint on `job` when the
-//!   design has no job of that name.
+//!   the job (or that the job lacks it), as a hint on `tool_number`; a hint on `job` when the
+//!   design has no job of that name; and on the milling entries "Start … → Ende …" on „Ende bei“
+//!   ([`crate::heights::summary`], FCam 0.54), in work Z where the job alone gives the heights.
 //!
 //! The app's hook may not mark a field invalid, and its budget is small: 250 ms, 10 M fuel and 16
 //! MiB, also when the app runs it before every Run, where a hook over budget fails the run
@@ -24,7 +25,7 @@
 //! part with 325 faces is 90 KB of JSON, and reading it alone used the whole budget (FCam 0.36.0).
 //! It reads only the job document, which the hook read before 0.36 too.
 
-use crate::turn::Orientation;
+use crate::turn::{Frame, Orientation};
 use crate::{EntryError, Host, OPERATION_ENTRIES, job, refuse};
 use serde_json::{Map, Value, json};
 
@@ -350,19 +351,25 @@ fn setup_defaults(host: &mut dyn Host, values: &Map<String, Value>) -> Result<Ma
 /// refused at Run.
 fn lock_orientation(reply: &mut Map<String, Value>, setup: &job::Setup) {
     let current = json!(setup.orientation);
+    // The X direction as the dropdown has it: `auto` for the orientation's own.
+    let x = setup.x_axis.map_or(json!(job::X_AXIS_AUTO), |x| json!(x));
     let count = setup.operations.len();
     if count == 0 {
         reply.insert("orientation".into(), json!({"default": current}));
+        reply.insert("x_axis".into(), json!({"default": x}));
         return;
     }
     let why = hint(format!(
         "fest: „{}“ hat {count} Bearbeitung{} in der Lage „{}“; für eine andere Lage eine neue Aufspannung anlegen",
         setup.name,
         if count == 1 { "" } else { "en" },
-        setup.orientation.label()
+        setup.frame().label()
     ));
     reply.insert("orientation".into(), json!({"value": current, "default": current, "choices": [current], "enabled": false, "hint": why}));
-    reply.insert(crate::selection::ORIENTATION_FACE.into(), json!({"enabled": false, "hint": why}));
+    reply.insert("x_axis".into(), json!({"value": x, "default": x, "choices": [x], "enabled": false, "hint": why}));
+    for field in [crate::selection::ORIENTATION_FACE, crate::selection::X_AXIS_PICK] {
+        reply.insert(field.into(), json!({"enabled": false, "hint": why}));
+    }
 }
 
 /// The operation dialogs: the tool dropdown ([`crate::toolchoice`]); with "andere Nummer" (or a
@@ -388,12 +395,30 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
     for (field, patch) in crate::toolchoice::dialog_fields(host, entry, values, found.as_ref()) {
         reply.insert(field, patch);
     }
+    // "Start … → Ende …" (FCam 0.54), on "Ende bei", or on "Start bei" of a chamfer, whose end
+    // is greyed.
+    let stock_top = found.as_ref().and_then(|job| stock_top(host, job));
+    if let Some(line) = crate::heights::summary(entry, values, stock_top) {
+        let field =
+            if values.get("kind").and_then(Value::as_str).is_some_and(|k| entry == "sketch-edge" && k != "engrave") { "start" } else { "end" };
+        let slot = reply.entry(field.to_owned()).or_insert_with(|| json!({}));
+        slot["hint"] = Value::String(hint(line));
+    }
     // The number counts only with "andere Nummer", or without the dropdown (a script).
     let counts = matches!(values.get(crate::toolchoice::FIELD).and_then(Value::as_str), None | Some(crate::toolchoice::OTHER));
     if let (Some(name), Some(found), true) = (name, &found, counts) {
         number_hint(&mut reply, entry, values, name, found);
     }
     Ok(reply)
+}
+
+/// The current setup's stock top in work Z, when the job gives it without the model (a stock
+/// with its own sizes and a zero that needs no model); the hook never reads the model.
+fn stock_top(host: &mut dyn Host, job: &job::JobFile) -> Option<f64> {
+    let setup = job.current().ok()?;
+    let shape = crate::stock::own_shape(&setup.stock)?;
+    let zero = crate::zero::current_with(&mut Dry { host }, &setup.zero, Some(&shape)).ok()?;
+    Some(crate::sheet::stock_in_work(&shape, zero, setup.frame()).1[2])
 }
 
 /// What the typed tool number is in the job, as a hint on `tool_number`.
@@ -440,19 +465,18 @@ fn number_hint(reply: &mut Map<String, Value>, entry: &str, values: &Map<String,
 
 /// A refused "Tiefe bis" pick in a turned setup, with the direction the tool comes from there:
 /// "waagrecht" means square to that direction, not to Z of the model.
-pub(crate) fn depth_note(reason: &str, setup: &str, turn: Orientation) -> String {
-    match turn {
+pub(crate) fn depth_note(reason: &str, setup: &str, turn: Frame) -> String {
+    match turn.tool {
         Orientation::PlusZ => reason.to_owned(),
-        _ => format!("{reason}. In „{setup}“: {}, also eine Fläche quer zu {} im Modell wählen", turn.label(), tool_axis(turn)),
+        tool => format!("{reason}. In „{setup}“: {}, also eine Fläche quer zu {} im Modell wählen", tool.label(), tool_axis(tool)),
     }
 }
 
 /// The model axis the tool runs along in a setup, as `X`, `Y` or `Z`.
 fn tool_axis(turn: Orientation) -> &'static str {
-    let along = turn.to_model([0.0, 0.0, 1.0]);
-    match along.iter().position(|c| c.abs() > 0.5) {
-        Some(0) => "X",
-        Some(1) => "Y",
+    match turn.signed_axis().0 {
+        0 => "X",
+        1 => "Y",
         _ => "Z",
     }
 }

@@ -23,7 +23,7 @@ use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
 use super::stock::StockShape;
-use super::turn::{Orientation, Turned};
+use super::turn::{Frame, Turned};
 use super::{EntryError, Host, entry_keys, plan_entry, refuse};
 
 /// Most points one call draws, over all operations.
@@ -94,9 +94,9 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
         job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
+        let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params).map_err(at)?;
         for operation in &planned.program.operations {
-            chains_of(&operation.path, zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
+            chains_of(&operation.path, zero, setup.frame(), input.rapids, &mut chains, &mut points)?;
         }
     }
     if points > MAX_POINTS {
@@ -183,7 +183,7 @@ fn replace_own(host: &mut dyn Host, name: &str) -> Result<(bool, Vec<u64>), Entr
 fn chains_of(
     path: &fcam_core::Toolpath,
     zero: [f64; 3],
-    turn: Orientation,
+    turn: Frame,
     rapids: bool,
     chains: &mut Vec<Vec<[f64; 3]>>,
     points: &mut usize,
@@ -216,7 +216,7 @@ fn chains_of(
 
 /// A work point in model coordinates: the work point turned back from the setup's frame, plus
 /// the setup's zero.
-fn world(p: Vec3, zero: [f64; 3], turn: Orientation) -> [f64; 3] {
+fn world(p: Vec3, zero: [f64; 3], turn: Frame) -> [f64; 3] {
     let m = turn.to_model([p.x, p.y, p.z]);
     [m[0] + zero[0], m[1] + zero[1], m[2] + zero[2]]
 }
@@ -265,7 +265,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     // The stock is drawn when it resolves; a job without a model has none to show. A requested
     // simulation reports that failure instead of silently pretending there was no stock.
     let stock_shape = job::setup_stock(host, &job, s);
-    let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.orientation)).unwrap_or(Value::Null);
+    let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.frame())).unwrap_or(Value::Null);
     let mut left = MAX_VIEW_POINTS;
     let mut operations = Vec::new();
     let mut planned_operations = Vec::new();
@@ -280,7 +280,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         }
         let mut params = op.params.clone();
         let planned = job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
-            .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params));
+            .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params));
         match planned {
             Err(e) => {
                 incomplete = true;
@@ -319,7 +319,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     }
     let simulation = if request.simulate {
         Some(match stock_shape {
-            Ok(shape) => simulate_stock(&shape, zero, setup.orientation, request.cell, &planned_operations, incomplete)
+            Ok(shape) => simulate_stock(&shape, zero, setup.frame(), request.cell, &planned_operations, incomplete)
                 .unwrap_or_else(|e| json!({"error": e.reason, "complete": false})),
             Err(e) => json!({"error": e.reason, "complete": false}),
         })
@@ -329,8 +329,8 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     Ok(json!({
         "job": job.name,
         "setup": setup.name,
-        "orientation": setup.orientation.label(),
-        "work_frame": {"zero": zero, "axes": setup.orientation.matrix()},
+        "orientation": setup.frame().label(),
+        "work_frame": {"zero": zero, "axes": setup.frame().matrix()},
         "stock": stock,
         "operations": operations,
         "points": MAX_VIEW_POINTS - left,
@@ -349,7 +349,7 @@ const MAX_SIM_TRIANGLES: usize = 1200;
 fn simulate_stock(
     shape: &StockShape,
     zero: [f64; 3],
-    turn: Orientation,
+    turn: Frame,
     requested_cell: Option<f64>,
     planned: &[(usize, String, Program)],
     incomplete: bool,
@@ -427,7 +427,7 @@ fn simulate_stock(
 /// The exact stock in the setup's work frame. A signed axis permutation turns a box into another
 /// box. A bar or tube remains exact only while its axis is the setup's Z; otherwise a height field
 /// would be the wrong representation and the simulation says so.
-fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Result<StockShape, EntryError> {
+fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Frame) -> Result<StockShape, EntryError> {
     let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
     match *shape {
         StockShape::Box { min, max } => {
@@ -446,12 +446,12 @@ fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Resul
             }
             Ok(StockShape::Box { min: lo, max: hi })
         }
-        StockShape::Round { center, radius, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+        StockShape::Round { center, radius, z0, z1 } if turn.tool_along_z() => {
             let a = work([center[0], center[1], z0]);
             let b = work([center[0], center[1], z1]);
             Ok(StockShape::Round { center: [a[0], a[1]], radius, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
         }
-        StockShape::Tube { center, outer, inner, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+        StockShape::Tube { center, outer, inner, z0, z1 } if turn.tool_along_z() => {
             let a = work([center[0], center[1], z0]);
             let b = work([center[0], center[1], z1]);
             Ok(StockShape::Tube { center: [a[0], a[1]], outer, inner, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
@@ -495,7 +495,7 @@ fn view_point(p: Vec3) -> [f64; 3] {
 
 /// The stock in work coordinates: a box as its lowest and highest corner; a bar or a tube along
 /// the tool's axis as its circle and heights, otherwise (a setup on its side) as the box round it.
-fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Value {
+fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Frame) -> Value {
     let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
     let boxed = |min: [f64; 3], max: [f64; 3]| {
         let mut lo = [f64::INFINITY; 3];
@@ -513,7 +513,7 @@ fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Value {
         }
         json!({"kind": "box", "min": lo.map(round2), "max": hi.map(round2)})
     };
-    let along_z = matches!(turn, Orientation::PlusZ | Orientation::MinusZ);
+    let along_z = turn.tool_along_z();
     match *shape {
         StockShape::Box { min, max } => boxed(min, max),
         StockShape::Round { center, radius, z0, z1 } | StockShape::Tube { center, outer: radius, z0, z1, .. } => {

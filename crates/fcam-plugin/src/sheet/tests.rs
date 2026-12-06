@@ -31,12 +31,12 @@ fn names_are_escaped() {
 fn the_stock_is_turned_into_the_setups_frame_about_the_zero() {
     // From above with the zero on the top corner: the box 0..80 × 0..60 × 0..10 is 0..80 × 0..60 × -10..0.
     let shape = StockShape::Box { min: [0.0, 0.0, 0.0], max: [80.0, 60.0, 10.0] };
-    assert_eq!(stock_in_work(&shape, [0.0, 0.0, 10.0], Orientation::PlusZ), ([0.0, 0.0, -10.0], [80.0, 60.0, 0.0]));
+    assert_eq!(stock_in_work(&shape, [0.0, 0.0, 10.0], Orientation::PlusZ.into()), ([0.0, 0.0, -10.0], [80.0, 60.0, 0.0]));
     // From +X (setup X = model Y, Y = model Z, Z = model X), zero (50, 0, 20): x 0..60, y -20..-10, z -50..30.
-    assert_eq!(stock_in_work(&shape, [50.0, 0.0, 20.0], Orientation::PlusX), ([0.0, -20.0, -50.0], [60.0, -10.0, 30.0]));
+    assert_eq!(stock_in_work(&shape, [50.0, 0.0, 20.0], Orientation::PlusX.into()), ([0.0, -20.0, -50.0], [60.0, -10.0, 30.0]));
     // A bar as the box round it.
     let bar = StockShape::Round { center: [0.0, 0.0], radius: 10.0, z0: 0.0, z1: 30.0 };
-    assert_eq!(stock_in_work(&bar, [0.0, 0.0, 30.0], Orientation::PlusZ), ([-10.0, -10.0, -30.0], [10.0, 10.0, 0.0]));
+    assert_eq!(stock_in_work(&bar, [0.0, 0.0, 30.0], Orientation::PlusZ.into()), ([-10.0, -10.0, -30.0], [10.0, 10.0, 0.0]));
 }
 
 fn endmill(number: u32, diameter: f64, stick_out: Option<f64>) -> Tool {
@@ -66,7 +66,7 @@ fn sheet<'a>(tools: Vec<&'a Tool>, readback: &'a serde_json::Value) -> Sheet<'a>
         program_file: "Platte.ngc",
         control: "LinuxCNC",
         work_offset: "G54".into(),
-        orientation: Orientation::PlusZ,
+        orientation: Orientation::PlusZ.into(),
         zero: [0.0, 0.0, 10.0],
         zero_note: " (Modellkasten X min Y min Z max)".into(),
         stock_label: "Kasten um das Modell".into(),

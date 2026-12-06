@@ -2,6 +2,6 @@
   "entry": "model-face",
   "description": "Planfräsen der Plattenoberseite mit T1.",
   "design": "fixtures/platte-werkzeug.sc",
-  "params": {"job": "Platte", "body": "Platte", "stock_top": 1, "tool_number": 1},
+  "params": {"job": "Platte", "body": "Platte", "start": "face", "start_offset": 1, "end": "face", "tool_number": 1},
   "expect": {"model": {"body_count": 1}}
 }

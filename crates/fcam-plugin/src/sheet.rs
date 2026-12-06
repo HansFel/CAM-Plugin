@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::job::mm;
 use crate::stock::StockShape;
-use crate::turn::Orientation;
+use crate::turn::Frame;
 
 /// One operation of the setup as the sheet lists it.
 pub(crate) struct SheetOperation {
@@ -39,7 +39,7 @@ pub(crate) struct Sheet<'a> {
     pub(crate) control: &'a str,
     /// `G54` … or the control's own offset.
     pub(crate) work_offset: String,
-    pub(crate) orientation: Orientation,
+    pub(crate) orientation: Frame,
     /// The zero in model coordinates, and how it was found (the tree's note).
     pub(crate) zero: [f64; 3],
     pub(crate) zero_note: String,
@@ -71,7 +71,7 @@ pub(crate) fn file_name(program_file: &str) -> String {
 
 /// The stock's lowest and highest corner in work coordinates: the box round it, turned into the
 /// setup's frame about the zero.
-pub(crate) fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> ([f64; 3], [f64; 3]) {
+pub(crate) fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Frame) -> ([f64; 3], [f64; 3]) {
     let (min, max) = match *shape {
         StockShape::Box { min, max } => (min, max),
         StockShape::Round { center, radius, z0, z1 } | StockShape::Tube { center, outer: radius, z0, z1, .. } => {
@@ -223,7 +223,7 @@ pub(crate) fn html(sheet: &Sheet) -> String {
     };
     row(&mut h, "Steuerung", &escape(sheet.control));
     row(&mut h, "Nullpunktspeicher", &escape(&sheet.work_offset));
-    row(&mut h, "Teil liegt", &escape(sheet.orientation.label()));
+    row(&mut h, "Teil liegt", &escape(&sheet.orientation.label()));
     let [x, y, z] = sheet.zero;
     row(&mut h, "Nullpunkt im Modell", &escape(&format!("X {} Y {} Z {}{}", mm(x), mm(y), mm(z), sheet.zero_note)));
     row(&mut h, "Rohteil", &escape(&sheet.stock_label));

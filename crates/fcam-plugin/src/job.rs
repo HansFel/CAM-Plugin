@@ -15,7 +15,7 @@ use crate::library;
 use crate::machines::{self, MachineEntry};
 use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
-use crate::turn::{Orientation, Turned};
+use crate::turn::{Frame, Orientation, Turned};
 use crate::zero::{self, AxisFrom, BoxSide, ZeroMode, ZeroSetup};
 use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
@@ -113,12 +113,23 @@ pub(crate) struct Setup {
     /// without turned setups reads in FCam up to 0.14 too.
     #[serde(default, skip_serializing_if = "Orientation::is_default")]
     pub(crate) orientation: Orientation,
+    /// The model direction setup +X runs along, for a part turned on the table (FCam 0.53); none:
+    /// the orientation's own. Kept by [`Frame::new`], so never the orientation's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) x_axis: Option<Orientation>,
     /// The stock it cuts from (FCam up to 0.17: none, read as the box round the model); the box
     /// round the model is not written.
     #[serde(default, skip_serializing_if = "is_model_box")]
     pub(crate) stock: StockSetup,
     #[serde(default)]
     pub(crate) operations: Vec<OperationRecord>,
+}
+
+impl Setup {
+    /// How the setup's axes lie in the model: what the entries plan in.
+    pub(crate) fn frame(&self) -> Frame {
+        Frame { tool: self.orientation, x: self.x_axis }
+    }
 }
 
 /// A version 1 job: one setup, the operations beside it.
@@ -390,6 +401,7 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             work_offset: old.setup.work_offset,
             coolant: old.setup.coolant,
             orientation: Orientation::PlusZ,
+            x_axis: None,
             stock: StockSetup::default(),
             operations: old.operations,
         };
@@ -578,7 +590,7 @@ pub(crate) fn fill(
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
     // The entries plan in the setup's frame (see `turn`), so the zero is turned the same way.
-    let zero = setup.orientation.to_setup(zero);
+    let zero = setup.frame().to_setup(zero);
     let values = [("zero_x", json!(zero[0])), ("zero_y", json!(zero[1])), ("zero_z", json!(zero[2])), ("post", json!(setup.post))];
     for (key, value) in values {
         if keys.contains(&key) {
@@ -587,6 +599,14 @@ pub(crate) fn fill(
     }
     if keys.contains(&"coolant") && !params.contains_key("coolant") {
         params.insert("coolant".into(), json!(setup.coolant));
+    }
+    // "Start bei Rohteil-Oberkante" (FCam 0.54): the stock's top in the setup's frame, read only
+    // when an operation starts there, as the stock can take a simulation to resolve.
+    if crate::heights::ENTRIES.contains(&entry) && params.get("start").and_then(Value::as_str) == Some(crate::heights::START_STOCK) {
+        let s = job.setups.iter().position(|x| x.name == setup.name).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+        let shape = setup_stock(host, job, s)?;
+        let top = crate::sheet::stock_in_work(&shape, [0.0; 3], setup.frame()).1[2];
+        params.insert(crate::heights::STOCK_TOP_Z.into(), json!(top));
     }
     let number = match params.get("tool_number") {
         None => 1,
@@ -766,6 +786,24 @@ pub(crate) struct SetupInput {
     /// A setup with operations keeps its orientation: their positions are in its frame.
     #[serde(default)]
     orientation: Option<Orientation>,
+    /// The model direction setup +X runs along (`+x` … `-z`), or [`X_AXIS_AUTO`] for the
+    /// orientation's own; none: unchanged while the orientation stays, else its own.
+    #[serde(default)]
+    x_axis: Option<String>,
+}
+
+/// The `x_axis` value for setup X along the orientation's own direction.
+pub(crate) const X_AXIS_AUTO: &str = "auto";
+
+/// What `x_axis` asks: none when it is not given, else the direction (none: the orientation's own).
+fn asked_x_axis(input: &SetupInput) -> Result<Option<Option<Orientation>>, EntryError> {
+    match input.x_axis.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(X_AXIS_AUTO) => Ok(Some(None)),
+        Some(text) => serde_json::from_value(json!(text.to_ascii_lowercase()))
+            .map(|x| Some(Some(x)))
+            .map_err(|_| refuse("x_axis", format!("`{text}` ist keine Richtung; +x, -x, +y, -y, +z, -z oder {X_AXIS_AUTO}"))),
+    }
 }
 
 pub(crate) fn default_job() -> String {
@@ -859,8 +897,8 @@ fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stoc
 /// A new setup's zero when the call names none: the stock's corner where the machine's X and Y
 /// are lowest and the top the tool comes from (X min, Y min, Z max in the setup's frame),
 /// following the model.
-fn stock_zero(orientation: Orientation, shape: &StockShape) -> ZeroSetup {
-    let corner = orientation.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
+fn stock_zero(frame: Frame, shape: &StockShape) -> ZeroSetup {
+    let corner = frame.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
     let (min, max) = shape.min_max();
     ZeroSetup { mode: ZeroMode::StockBox, at: corner.point(min, max), corner, follows: true, from: [AxisFrom::Stock; 3] }
 }
@@ -873,6 +911,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
     if input.new {
         let name = setup_name(named.unwrap_or(FIRST_SETUP))?;
         job_file(&input.job)?;
+        let frame = Frame::new(input.orientation.unwrap_or_default(), asked_x_axis(&input)?.flatten())?;
         let setup = Setup {
             name: name.clone(),
             zero: ZeroSetup::default(),
@@ -884,7 +923,8 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 None => Some(NEW_WORK_OFFSET),
             },
             coolant: input.coolant.unwrap_or(false),
-            orientation: input.orientation.unwrap_or_default(),
+            orientation: frame.tool,
+            x_axis: frame.x,
             stock: stock_of(&input, None),
             operations: Vec::new(),
         };
@@ -923,19 +963,25 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         }
     } else {
         let coolant = input.coolant.unwrap_or_else(|| found.is_some_and(|i| job.setups[i].coolant));
-        let was = found.map(|i| job.setups[i].orientation);
-        let orientation = input.orientation.or(was).unwrap_or_default();
-        if let Some(i) = found
-            && was != Some(orientation)
+        let was = found.map(|i| job.setups[i].frame());
+        let orientation = input.orientation.or(was.map(|f| f.tool)).unwrap_or_default();
+        // X keeps its direction while the tool's does; a new tool direction starts from its own X.
+        let x = match asked_x_axis(&input)? {
+            Some(x) => x,
+            None => was.filter(|f| f.tool == orientation).and_then(|f| f.x),
+        };
+        let frame = Frame::new(orientation, x)?;
+        if let (Some(i), Some(was)) = (found, was)
+            && was != frame
             && !job.setups[i].operations.is_empty()
         {
             return Err(refuse(
-                "orientation",
+                if was.tool == frame.tool { "x_axis" } else { "orientation" },
                 format!(
                     "gewählt ist „{}“, aber `{name}` hat Bearbeitungen in der Lage „{}“ und behält sie; im Formular „{}“ lassen, die Bearbeitungen zuerst entfernen oder eine neue Aufspannung anlegen",
-                    orientation.label(),
-                    job.setups[i].orientation.label(),
-                    job.setups[i].orientation.label()
+                    frame.label(),
+                    was.label(),
+                    was.label()
                 ),
             ));
         }
@@ -984,8 +1030,18 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 None => Some(NEW_WORK_OFFSET),
             },
         };
-        let setup =
-            Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, machine, work_offset, coolant, orientation, stock, operations };
+        let setup = Setup {
+            name: name.clone(),
+            zero: was_zero.unwrap_or_default(),
+            post,
+            machine,
+            work_offset,
+            coolant,
+            orientation: frame.tool,
+            x_axis: frame.x,
+            stock,
+            operations,
+        };
         let i = match found {
             Some(i) => {
                 job.setups[i] = setup;
@@ -1061,7 +1117,7 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
 /// may sit on that stock, and checks the setup. A new setup whose call names no zero gets the
 /// stock zero ([`stock_zero`]); without a body to take the stock from, the model origin.
 fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupInput, was: Option<ZeroSetup>) -> Result<(), EntryError> {
-    let (kind, orientation) = job.setups.get(i).map(|s| (s.stock.kind, s.orientation)).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let (kind, frame) = job.setups.get(i).map(|s| (s.stock.kind, s.frame())).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let named = input.zero.is_some() || [input.zero_x, input.zero_y, input.zero_z].iter().any(Option::is_some);
     let default = was.is_none() && !named;
     let (mode, from) = zero_plan(input, was);
@@ -1077,7 +1133,7 @@ fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupI
         None
     };
     let zero = match (default, &shape) {
-        (true, Some(shape)) => stock_zero(orientation, shape),
+        (true, Some(shape)) => stock_zero(frame, shape),
         (true, None) => ZeroSetup::default(),
         (false, _) => zero_of(host, input, was, shape.as_ref())?,
     };
@@ -2091,6 +2147,9 @@ fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
 /// outvoted by an old field), its job and owning setup, and `replace`, so Apply changes it in place.
 pub(crate) fn form_params(job: &str, setup: &str, number: usize, op: &OperationRecord) -> Value {
     let mut params = op.params.clone();
+    // An operation kept before "Start bei" and "Ende bei" (FCam 0.54) gets the choices it was
+    // planned with, read before its picks' filled fields go.
+    crate::heights::legacy_choices(&op.entry, &mut params);
     if let Some(picked) = &op.picked {
         for key in &picked.filled {
             params.remove(key);
@@ -2220,7 +2279,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
         let mut params = op.params.clone();
         fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
+        let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params).map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
                 Some((other, first)) if other != c => {
@@ -2345,7 +2404,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         program_file: &file,
         control: post_label(&setup.post),
         work_offset: setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n))),
-        orientation: setup.orientation,
+        orientation: setup.frame(),
         zero,
         zero_note: zero_note(&setup.zero),
         stock_label: stock_label(&setup.stock),
@@ -2501,8 +2560,8 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         lines.push(format!("{branch} {}{current} · {}{machine} · {offset}", setup.name, post_label(&setup.post)));
         let [x, y, z] = setup.zero.at;
         lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)));
-        if !setup.orientation.is_default() {
-            lines.push(format!("{stem}├─ {}", setup.orientation.label()));
+        if !setup.frame().is_default() {
+            lines.push(format!("{stem}├─ {}", setup.frame().label()));
         }
         if setup.stock != StockSetup::default() {
             lines.push(format!("{stem}├─ Rohteil: {}", stock_label(&setup.stock)));
@@ -2725,6 +2784,7 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     form.insert("work_offset".into(), json!(setup.work_offset.unwrap_or(0)));
     form.insert("coolant".into(), json!(setup.coolant));
     form.insert("orientation".into(), json!(setup.orientation));
+    form.insert("x_axis".into(), setup.x_axis.map_or(json!(X_AXIS_AUTO), |x| json!(x)));
     let stock = &setup.stock;
     form.insert("stock_kind".into(), json!(stock.kind));
     form.insert("stock_margin".into(), json!(stock.margin));
@@ -2777,8 +2837,8 @@ fn job_data_of(job: &JobFile) -> Value {
                 offset,
                 format!("Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)),
             ]);
-            if !setup.orientation.is_default() {
-                about.push(setup.orientation.label().to_owned());
+            if !setup.frame().is_default() {
+                about.push(setup.frame().label());
             }
             if setup.stock != StockSetup::default() {
                 about.push(format!("Rohteil: {}", stock_label(&setup.stock)));
@@ -2854,7 +2914,7 @@ pub(crate) fn summary(job: &JobFile) -> Value {
         .map(|(i, op)| json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": op_tool(op), "skip": op.skip}))
         .collect();
     let setup = current.map(
-        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "stock": s.stock}),
+        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "x_axis": s.x_axis, "stock": s.stock}),
     );
     let setups: Vec<Value> = job
         .setups

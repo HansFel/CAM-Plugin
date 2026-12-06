@@ -280,6 +280,8 @@ fn the_hook_never_reads_the_model_and_a_refused_depth_pick_names_the_tool_direct
         ("sketch", json!({"job": "Platte", "depth_at": pick, "geometry": pick, "tool_number": 1})),
         ("setup", json!({"job": "Platte", "geometry": pick, "zero": "axes", "stock_kind": "box", "stock_max_x": 5})),
         ("setup", json!({"job": "Platte", "zero": "stock_box"})),
+        // The stock top of "Start bei" needs the model here (a stock around it): named in words.
+        ("model-face", json!({"job": "Platte", "start": "stock", "end": "face", "tool_number": 1})),
     ] {
         update_fields(&mut host, entry, &values.to_string()).unwrap();
     }
@@ -328,4 +330,61 @@ fn a_refused_job_name_shows_the_name_and_what_is_wrong() {
     let e = execute_with(&mut host, "setup", r#"{"job": "  ", "new": true}"#).unwrap_err();
     assert!(e.reason.starts_with("ist leer"), "{}", e.reason);
     assert_eq!(crate::explain("setup", &e), "Feld „Job“: ist leer; den Namen des Jobs eintragen, z. B. job");
+}
+
+/// "Start … → Ende …" (FCam 0.54) on "Ende bei": in work Z where the job alone gives the heights,
+/// else in words.
+#[test]
+fn the_operation_dialog_says_where_the_cut_starts_and_ends() {
+    /// A block up to Z20 while the setup is made; then the model is gone, as for the hook.
+    struct Block {
+        design: Design,
+        model: bool,
+    }
+    impl Host for Block {
+        fn run(&mut self, command: &str, args: Value) -> Result<Value, EntryError> {
+            if command == "document.inspect" && self.model {
+                return Ok(json!({"bodies": [{"name": "Platte", "bbox": {"min": [0, 0, 0], "max": [50, 40, 20]}}]}));
+            }
+            self.design.run(command, args)
+        }
+    }
+    let mut host = Block { design: Design::default(), model: true };
+    // A stock of its own sizes up to Z22 and the zero at Z20: the stock top is work Z 2.
+    let setup = json!({"job": "Platte", "new": true, "stock_kind": "box", "stock_min_x": 0, "stock_min_y": 0, "stock_min_z": 0,
+        "stock_max_x": 50, "stock_max_y": 40, "stock_max_z": 22, "zero": "axes", "zero_x": 0, "zero_y": 0, "zero_z": 20});
+    execute_with(&mut host, "setup", &setup.to_string()).unwrap();
+    host.model = false;
+    let mut host = host.design;
+    let line = |host: &mut Design, entry: &str, field: &str, values: Value| hook(host, entry, values)[field]["hint"].as_str().map(str::to_owned);
+    let job = |v: Value| {
+        let mut v = v;
+        v["job"] = json!("Platte");
+        v
+    };
+    assert_eq!(
+        line(&mut host, "sketch", "end", job(json!({"start": "stock", "start_offset": 0.5, "end": "depth", "depth": 3}))).as_deref(),
+        Some("Start Z 2,5 (Rohteil-Oberkante +0,5) → Ende Z -0,5 (3 mm tiefer)")
+    );
+    assert_eq!(
+        line(&mut host, "model-face", "end", job(json!({"start": "face", "start_offset": -1, "end": "pick"}))).as_deref(),
+        Some("Start Fläche / Skizzenebene -1 → Ende angeklickte Höhe")
+    );
+    assert_eq!(
+        line(&mut host, "sketch-slot", "end", job(json!({"start": "value", "top": 4, "end": "depth"}))).as_deref(),
+        Some("Start Z 4 → Ende Tiefe fehlt")
+    );
+    // A chamfer's end is greyed: the line is on "Start bei".
+    assert_eq!(
+        line(&mut host, "sketch-edge", "start", job(json!({"kind": "chamfer", "start": "body", "end": "depth"}))).as_deref(),
+        Some("Start Körper-Oberkante → Ende aus der Fasenbreite")
+    );
+    // Without a job the stock is unknown.
+    assert_eq!(
+        line(&mut host, "sketch", "end", json!({"start": "stock", "end": "depth", "depth": 2})).as_deref(),
+        Some("Start Rohteil-Oberkante → Ende 2 mm tiefer")
+    );
+    // Other entries, and a call without `start`: no line.
+    assert!(line(&mut host, "rect", "end", job(json!({"start": "stock", "end": "depth"}))).is_none());
+    assert!(line(&mut host, "sketch", "end", job(json!({"depth": 2}))).is_none());
 }

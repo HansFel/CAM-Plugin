@@ -862,3 +862,44 @@ slot by the row number and key its path names (`slot_of`).
 `package.ps1 -Test` now runs the listener and workspace cases on a copy limited to 900,000 fuel, 10 %
 below the app's budget, and with a fourth case, `panel-listener-viele`: 25 rows (22 rectangle
 contours), about the most the listener hands over, which needs about 845,000.
+
+FCam 0.53.0: corners and the X direction picked on the model. In `setup`'s fields "X / Y / Z
+anklicken" an edge now gives the end it was clicked near, so a corner of the part sets that axis of
+the zero; SolidCraft lets a plugin's field pick edges, faces and sketch points but no vertex, and
+an edge pick carries the point it was clicked at. Across the axis the end is the edge's own
+coordinate, as before; a slanted or curved edge, refused before, now gives its end. A whole circle
+still gives its centre, and an edge without a click point (a script) behaves as before.
+New: "X-Richtung" (`x_axis`, `auto` or `+x` … `-z`) and "X-Richtung anklicken" (`x_axis_pick`): the
+model direction the machine's X runs along, for a part turned on the table. A picked straight edge
+along a model axis turns setup +X towards the end it was clicked near; Y follows as Z × X. With the
+six tool directions that gives all 24 right-handed signed permutations (`turn::Frame`), so every
+coordinate stays exact; slanted edges are refused, as is an X along the tool's axis. The job keeps
+`x_axis` only when it differs from the orientation's own X (`Frame::new`). A setup with operations
+keeps its X direction as it keeps its tool direction. The tree, the setup sheet and the program
+header say "X entlang +Y des Modells". Host case `setup-x-richtung`.
+
+FCam 0.54.0: one height scheme for every milling operation. "Aus Skizze" (contour and pocket, also
+on model edges and faces), "Nut", "Fase / Gravur" and "Planen" now ask "Start bei" (`start`):
+Rohteil-Oberkante (the default), Körper-Oberkante, Fläche / Skizzenebene, angeklickt or Z-Wert,
+with "Versatz Start" (`start_offset`) above (+) or below (−) the first three; and "Ende bei"
+(`end`): Fläche / Skizzenebene, angeklickt or Tiefe ab Start ("Planen" defaults to the face, the
+others to the depth; a chamfer has no end, its depth comes from its width). The choices are
+resolved each time the operation is planned (`heights::apply`), so a start at the stock's top
+follows the stock: `job::fill` hands the setup's stock top in the turned frame to the plan
+(`stock_top_z`), and an operation outside a job cannot start there. They become the fields the
+entries already took (`top_z`, `bottom_z`, `top`, `depth`) and two new ones, `top_offset` (the top
+that far above the operation's own plane) and `bottom_plane` (down to that plane), which the sketch
+entries resolve against the sketch plane or the picked edges' height and "Planen" against each
+face. "Planen" no longer has "Aufmaß oben" (`stock_top`; refused next to `start`). The app fills
+the manifest's defaults into a script's call too, so a script now starts at the stock's top unless
+it says `start` (the old "Planen" is `start: face`, `start_offset: 1`, `end: face`; the host cases
+`model-face*` say so). An operation kept in a job without `start` plans exactly as before, and an
+edit form opens it with the choices it planned with
+(`heights::legacy_choices`; for "Planen" Start bei Fläche + `stock_top`, Tiefe ab Start
+`stock_top + depth`). `top_at` and `depth_at` are now on all four entries. The manifest shares the
+new fields through `$defs`; it leaves 11 KiB free instead of 13.
+The dialog hook shows the result under „Ende bei“ (on a chamfer under „Start bei“), e.g. "Start
+Z 2,5 (Rohteil-Oberkante +0,5) → Ende Z -0,5 (3 mm tiefer)". The hook never reads the model, so
+it gives numbers only where the job alone does: a typed Z, or a stock with its own sizes (box,
+round bar, tube: `stock::own_shape`, without the check against the model) and a zero that needs
+no model; otherwise it names the choice ("Start Rohteil-Oberkante → Ende 2 mm tiefer").

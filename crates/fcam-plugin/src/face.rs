@@ -73,6 +73,12 @@ pub(crate) const FACE_KEYS: &[&str] = &[
     "keep_clear",
     "stock_top",
     "depth",
+    "top",
+    "top_z",
+    "top_offset",
+    "bottom_z",
+    "bottom_plane",
+    "depth_from_top",
     "margin",
     "tool_number",
     "tool_diameter",
@@ -112,9 +118,28 @@ pub(crate) struct FaceInput {
     /// How far above the body's top the stock starts (mm); default 1.
     #[serde(default = "one_mm")]
     stock_top: f64,
-    /// How far below the body's top the face is finished (mm); default 0.
+    /// How far below the body's top the face is finished (mm); default 0. With `depth_from_top`:
+    /// how far below the start.
     #[serde(default)]
     depth: f64,
+    /// The start as work Z ("Start bei Z-Wert", FCam 0.54); wins over `stock_top`.
+    #[serde(default)]
+    top: Option<f64>,
+    /// The start as model Z in the setup's frame (stock or body top, or picked); wins over `top`.
+    #[serde(default)]
+    top_z: Option<f64>,
+    /// The start this far above each face ("Start bei Fläche"); wins over `stock_top`.
+    #[serde(default)]
+    top_offset: Option<f64>,
+    /// The finished face as model Z in the setup's frame ("Ende bei angeklickt").
+    #[serde(default)]
+    bottom_z: Option<f64>,
+    /// The faces are finished at their own height ("Ende bei Fläche").
+    #[serde(default)]
+    bottom_plane: bool,
+    /// `depth` is below the start, not below the face ("Ende bei Tiefe ab Start").
+    #[serde(default)]
+    depth_from_top: bool,
     /// How far the stock's outline reaches past the body's exact box (mm); default 0.
     #[serde(default)]
     margin: f64,
@@ -181,6 +206,40 @@ impl Direction {
     }
 }
 
+/// Where facing starts and ends over a face at work Z `face`: `above` it and `below` it, unless the
+/// start (`top`) or the finish (`bottom`) is given as work Z, or `below` counts from the start.
+#[derive(Clone, Copy)]
+struct Level {
+    above: f64,
+    below: f64,
+    top: Option<f64>,
+    bottom: Option<f64>,
+    from_top: bool,
+}
+
+impl Level {
+    /// The start and the finished height over a face at work Z `face`; the start must be higher.
+    fn at(&self, face: f64) -> Result<(f64, f64), EntryError> {
+        let top = self.top.unwrap_or(face + self.above);
+        let bottom = match (self.bottom, self.from_top) {
+            (Some(bottom), _) => bottom,
+            (None, true) => top - self.below,
+            (None, false) => face - self.below,
+        };
+        if !(top.is_finite() && bottom.is_finite() && top > bottom + 1e-9) {
+            return Err(refuse(
+                "start",
+                format!(
+                    "der Start Z {} liegt nicht über dem Ende Z {}; einen höheren Start oder ein tieferes Ende wählen",
+                    crate::job::mm(top),
+                    crate::job::mm(bottom)
+                ),
+            ));
+        }
+        Ok((top, bottom))
+    }
+}
+
 fn one_mm() -> f64 {
     1.0
 }
@@ -213,8 +272,22 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     if input.body.trim().is_empty() || input.body.len() > 128 {
         return Err(refuse("body", "the body needs 1 to 128 characters"));
     }
-    let stock_top = non_negative("stock_top", input.stock_top)?;
-    let depth = non_negative("depth", input.depth)?;
+    let stock_top = match input.top_offset {
+        Some(offset) if offset.is_finite() => offset,
+        Some(_) => return Err(refuse("start_offset", "der Versatz ist eine endliche Zahl")),
+        None => non_negative("stock_top", input.stock_top)?,
+    };
+    let depth = if input.bottom_plane { 0.0 } else { non_negative("depth", input.depth)? };
+    let level = Level {
+        above: stock_top,
+        below: depth,
+        top: match (input.top_z, input.top) {
+            (Some(z), _) => Some(z - input.zero_z),
+            (None, top) => top,
+        },
+        bottom: input.bottom_z.map(|z| z - input.zero_z),
+        from_top: input.depth_from_top,
+    };
     let margin = non_negative("margin", input.margin)?;
     if !(input.tool_diameter.is_finite() && input.tool_diameter > 0.0) {
         return Err(refuse("tool_diameter", "the tool diameter must be above 0 mm"));
@@ -222,7 +295,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     if [input.zero_x, input.zero_y, input.zero_z].iter().any(|v| !v.is_finite()) {
         return Err(refuse("zero_x", "the work zero must be three finite numbers"));
     }
-    if !(stock_top + depth > 0.0) {
+    if level.top.is_none() && level.bottom.is_none() && !level.from_top && !(stock_top + depth > 0.0) {
         return Err(refuse("stock_top", "the top must be above the finished face: give `stock_top` or `depth` above 0"));
     }
     // The flute length is the cut's height, known once the body is; the tool's kind and corner
@@ -243,7 +316,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
     }
     let names = input.faces.as_ref().map(FaceNames::names).unwrap_or_default();
     if !names.is_empty() {
-        let settings = Settings { stock_top, depth, stepover, overrun, stepdown, feed, rpm, highest };
+        let settings = Settings { level, stepover, overrun, stepdown, feed, rpm, highest };
         return area_plan(host, &input, &names, settings);
     }
     if input.finish_edges {
@@ -254,10 +327,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
         return Err(EntryError::host("document.inspect", format!("the box of `{}` is not finite", input.body)));
     }
     let body_top = bbox.max[2];
-    let (top, bottom) = (body_top + stock_top - input.zero_z, body_top - depth - input.zero_z);
-    if !(top > bottom) {
-        return Err(refuse("stock_top", "the start height must be above the finished face"));
-    }
+    let (top, bottom) = level.at(body_top - input.zero_z)?;
     let (lo, hi) = (
         Vec2 { x: bbox.min[0] - margin - input.zero_x, y: bbox.min[1] - margin - input.zero_y },
         Vec2 { x: bbox.max[0] + margin - input.zero_x, y: bbox.max[1] + margin - input.zero_y },
@@ -285,8 +355,7 @@ pub(crate) fn face_plan(host: &mut dyn Host, input: FaceInput) -> Result<Planned
 
 /// The checked numbers [`face_plan`] hands [`area_plan`].
 struct Settings {
-    stock_top: f64,
-    depth: f64,
+    level: Level,
     stepover: f64,
     overrun: f64,
     stepdown: f64,
@@ -313,11 +382,12 @@ fn area_plan(host: &mut dyn Host, input: &FaceInput, names: &[String], s: Settin
     let inspected: Inspected =
         host_reply("document.inspect", host.run("document.inspect", json!({"bodies": true, "measure": true, "timeline": false}))?)?;
     // The cut's height is the same at every level: one tool for all.
-    let flute_length = input.flute_length.unwrap_or_else(|| (s.stock_top + s.depth).max(1.0) + 5.0);
+    let first = outlines.first().map_or(0.0, |o| o.z - input.zero_z);
+    let (highest_top, first_bottom) = s.level.at(first)?;
+    let flute_length = input.flute_length.unwrap_or_else(|| (highest_top - first_bottom).max(1.0) + 5.0);
     let tool = crate::milling_tool(input.tool_number, ToolKind::FlatEndmill, input.tool_diameter, flute_length, input.corner_radius)?;
     let stepover = crate::area_stepover(&tool, input.stepover.map(|_| s.stepover), 0.7)?;
     let params = FaceParams { stepover, overrun: s.overrun, angle: input.direction.radians(input.angle)?, strategy: input.strategy };
-    let highest_top = outlines.first().map_or(0.0, |o| o.z - input.zero_z) + s.stock_top;
     let clearance = (s.highest - input.zero_z + CLEARANCE_GAP).max(highest_top + RETRACT_GAP + 8.0);
     let mut moves = Vec::new();
     let mut others: Vec<String> = Vec::new();
@@ -350,7 +420,7 @@ fn area_plan(host: &mut dyn Host, input: &FaceInput, names: &[String], s: Settin
             }
         }
         let face_z = outline.z - input.zero_z;
-        let (top, bottom) = (face_z + s.stock_top, face_z - s.depth);
+        let (top, bottom) = s.level.at(face_z)?;
         let heights = Heights { clearance, retract: top + RETRACT_GAP, top, bottom };
         let cut = Cut { heights, feeds: Feeds { cut: s.feed, plunge: s.feed / 3.0 }, stepdown: s.stepdown };
         let area = FaceArea { regions, walls: outline.walls.into_iter().map(work).collect(), keepouts, finish_edges: input.finish_edges };
