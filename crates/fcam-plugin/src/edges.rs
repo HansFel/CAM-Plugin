@@ -765,6 +765,81 @@ fn face_outline(
     Ok(FaceOutline { z, regions, walls, above })
 }
 
+/// What of `body` stands above height `z`, seen from above (model coordinates, FCam 0.54.1): one
+/// area per face of it that faces up and reaches above `z`, planar or curved (a chamfer, a blend),
+/// but no vertical wall and no face pointing down. Facing the whole stock down to a face keeps the
+/// tool out of them ([`fcam_core::Island`]). A face whose edges do not close into an outline
+/// counts as the box around its edges, which keeps more than needed, never less.
+pub(crate) fn islands_above(host: &mut dyn Host, body: &str, z: f64) -> Result<Vec<Region2>, EntryError> {
+    let reply: EdgeList = host_reply("model.edges", host.run("model.edges", json!({"body": body}))?)?;
+    if reply.edges.len() > MAX_EDGES * 10 {
+        return Err(refuse("faces", format!("`{body}` hat mehr als {} Kanten", MAX_EDGES * 10)));
+    }
+    let faces = body_faces(host, body);
+    if faces.is_empty() {
+        return Err(EntryError::host("model.faces", format!("keine Flächen von `{body}`")));
+    }
+    let tops = |e: &EdgeRow| [e.start, Some(e.mid), e.end].into_iter().flatten().collect::<Vec<[f64; 3]>>();
+    let mut out = Vec::new();
+    for face in &faces {
+        let Some(name) = face.name.as_deref() else { continue };
+        let up = match (face.plane_normal, &face.cylinder) {
+            (Some(n), _) => n[2] > 1e-6,
+            // A wall round a vertical axis seen from above is a line; a lying one is a rounded top.
+            (None, Some(c)) => c.axis[2].abs() < 1.0 - 1e-6,
+            // A cone (chamfer round a boss, the tip of a bore) or another surface.
+            (None, None) => true,
+        };
+        if !up {
+            continue;
+        }
+        let rows: Vec<&EdgeRow> =
+            reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part) == name))).collect();
+        let points: Vec<[f64; 3]> = rows.iter().flat_map(|e| tops(e)).collect();
+        if points.is_empty() || !points.iter().any(|p| p[2] > z + SAME) {
+            continue;
+        }
+        let mut segs: Vec<(String, Seg2)> = Vec::new();
+        for row in &rows {
+            let zs: Vec<f64> = tops(row).iter().map(|p| p[2]).collect();
+            let flat = zs.iter().all(|v| (v - zs[0]).abs() <= SAME);
+            let exact = if flat { edge_seg(row).ok().or_else(|| cylinder_seg(row, &faces)) } else { None };
+            match (exact, row.start, row.end) {
+                (Some(seg), _, _) => segs.push((row.index.to_string(), seg)),
+                (None, Some(a), Some(b)) => {
+                    let (a, m, b) = (Vec2 { x: a[0], y: a[1] }, Vec2 { x: row.mid[0], y: row.mid[1] }, Vec2 { x: b[0], y: b[1] });
+                    segs.push((format!("{}a", row.index), Seg2::Line { a, b: m }));
+                    segs.push((format!("{}b", row.index), Seg2::Line { a: m, b }));
+                }
+                _ => {}
+            }
+        }
+        // Seen from above, a face with no area (a wall that is not quite vertical) is no island.
+        let closed = match chains_of(segs, false) {
+            Ok((Chains::Closed(found), _)) => Some(found),
+            _ => None,
+        };
+        match closed {
+            Some(found) => out.extend(found),
+            None => {
+                let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                for p in &points {
+                    for k in 0..2 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                if hi[0] - lo[0] > SAME && hi[1] - lo[1] > SAME {
+                    let c = [Vec2 { x: lo[0], y: lo[1] }, Vec2 { x: hi[0], y: lo[1] }, Vec2 { x: hi[0], y: hi[1] }, Vec2 { x: lo[0], y: hi[1] }];
+                    let segs = (0..4).map(|k| Seg2::Line { a: c[k], b: c[(k + 1) % 4] }).collect();
+                    out.push(Region2 { outer: Loop2 { segs }, holes: Vec::new() });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Open chains of edges cut as open contours, the tool on `open_side`, as the `sketch` entry cuts
 /// open chains of curves. A pocket, tabs and a ramp need a closed contour.
 fn open_plan(

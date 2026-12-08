@@ -605,8 +605,9 @@ pub(crate) fn fill(
     if crate::heights::ENTRIES.contains(&entry) && params.get("start").and_then(Value::as_str) == Some(crate::heights::START_STOCK) {
         let s = job.setups.iter().position(|x| x.name == setup.name).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
         let shape = setup_stock(host, job, s)?;
-        let top = crate::sheet::stock_in_work(&shape, [0.0; 3], setup.frame()).1[2];
-        params.insert(crate::heights::STOCK_TOP_Z.into(), json!(top));
+        let (lo, hi) = crate::sheet::stock_in_work(&shape, [0.0; 3], setup.frame());
+        params.insert(crate::heights::STOCK_TOP_Z.into(), json!(hi[2]));
+        params.insert(crate::heights::STOCK_XY.into(), json!([lo[0], lo[1], hi[0], hi[1]]));
     }
     let number = match params.get("tool_number") {
         None => 1,

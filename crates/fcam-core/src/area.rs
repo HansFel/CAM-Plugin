@@ -11,6 +11,10 @@
 //! - at least the tool's radius plus its gap from every keep-out segment (the edges above the
 //!   face, seen from above).
 //!
+//! - outside every island (something standing above the face seen from above, such as the
+//!   part's higher material when the whole stock is faced down to a face), by the tool's radius
+//!   plus the island's gap: an island's inside is closed to the tool, not only its outline.
+//!
 //! A run of a lane or ring that comes no nearer the faces than the tool's radius cuts nothing
 //! and is left out. Where a keep-out that is not an edge of the faces ends a run before the
 //! overrun does, the run is *shortened*, and the place is reported.
@@ -45,6 +49,15 @@ pub struct Keepout {
     pub gap: f64,
 }
 
+/// An area the tool keeps `gap` clear of, its inside included (FCam 0.54.1): what stands above
+/// the face, seen from above, where the faces' outline does not bound it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Island {
+    pub region: Region2,
+    /// Room between the tool and the island (mm), 0 or more.
+    pub gap: f64,
+}
+
 /// The faces to face, in work XY.
 #[derive(Clone, Debug, Default)]
 pub struct FaceArea {
@@ -54,6 +67,8 @@ pub struct FaceArea {
     pub walls: Vec<Seg2>,
     /// Everything above the face.
     pub keepouts: Vec<Keepout>,
+    /// Areas above the face the tool stays out of; a run they end is not reported as shortened.
+    pub islands: Vec<Island>,
     /// After the passes, one round along the outline with the tool inside it, at every depth.
     pub finish_edges: bool,
 }
@@ -71,6 +86,7 @@ struct Room {
     faces: Shape,
     walls: Vec<Piece>,
     keepouts: Vec<(Piece, f64)>,
+    islands: Vec<(Shape, f64)>,
     /// The tool's radius.
     r: f64,
     /// How far from the faces the centre may go: radius plus overrun.
@@ -82,6 +98,7 @@ struct Room {
 enum Limit {
     Reach,
     Wall,
+    Island,
     /// A keep-out, and its distance from the faces' outline.
     Keepout(f64),
 }
@@ -104,6 +121,14 @@ impl Room {
             let m = wall - outline - 1e-6;
             if m < best.0 {
                 best = (m, Limit::Wall);
+            }
+        }
+        for (shape, gap) in &self.islands {
+            let d = shape.dist(p);
+            let inside = d <= 1e-9 || shape.inside(p, d);
+            let m = if inside { -d } else { d } - self.r - gap;
+            if m < best.0 {
+                best = (m, Limit::Island);
             }
         }
         for (piece, gap) in &self.keepouts {
@@ -169,7 +194,15 @@ pub fn face_area(area: &FaceArea, tool: &Tool, params: &FaceParams, cut: &Cut) -
             }
         }
     }
-    let room = Room { faces, walls, keepouts, r, reach: r + params.overrun };
+    if area.islands.iter().any(|i| !(i.gap.is_finite() && (0.0..=MAX_COORD).contains(&i.gap))) {
+        return invalid("the gap to what stands above the face must be 0 or more");
+    }
+    let islands = area
+        .islands
+        .iter()
+        .map(|i| Shape::from_regions(std::slice::from_ref(&i.region), 0.01).map(|shape| (shape, i.gap)))
+        .collect::<Result<Vec<_>>>()?;
+    let room = Room { faces, walls, keepouts, islands, r, reach: r + params.overrun };
     let mut candidates = match params.strategy {
         FaceStrategy::Zigzag | FaceStrategy::OneWay => lanes(&room, params)?,
         FaceStrategy::SpiralIn | FaceStrategy::SpiralOut => rings(&room, params)?,

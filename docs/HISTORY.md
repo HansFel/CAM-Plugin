@@ -903,3 +903,16 @@ Z 2,5 (Rohteil-Oberkante +0,5) → Ende Z -0,5 (3 mm tiefer)". The hook never re
 it gives numbers only where the job alone does: a typed Z, or a stock with its own sizes (box,
 round bar, tube: `stock::own_shape`, without the check against the model) and a zero that needs
 no model; otherwise it names the choice ("Start Rohteil-Oberkante → Ende 2 mm tiefer").
+
+FCam 0.54.1: "Planen" from the stock's top faces the whole stock. With picked faces it cleared
+only their outline (overrun past open edges, inside at walls), so from the stock's top down to
+the base of a part with bosses it cut pocket-like rings around them and left the stock outside
+the face standing. Now `job::fill` also hands the setup's stock in XY to the plan (`stock_xy`,
+`stock_area` for `model-face` with "Start bei Rohteil-Oberkante"), and each height of the picked
+faces is faced over the whole stock rectangle, from the stock's top down to it. What stands higher
+is an island the tool keeps out of, its inside included (`fcam_core::Island` in `FaceArea`, new):
+every face of the body that faces up and reaches above the height, planar or curved
+(`edges::islands_above`; a face whose edges do not close counts as their box), the tool's edge on
+it, and other bodies `keep_clear` away. Without a picked face the body's top is faced over the
+stock rectangle instead of the body's box. The other starts keep facing the faces' outline.
+Host case `model-face-rohteil-flaeche`.

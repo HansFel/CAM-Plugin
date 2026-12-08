@@ -2867,6 +2867,7 @@ mod tests {
                 "direction" => json!("angle"),
                 "canned_cycles" | "coolant" | "climb" | "left_hand" | "finish_edges" | "bottom_plane" | "depth_from_top" => json!(true),
                 "faces" => json!(["F1:top"]),
+                "stock_area" => json!([0.0, 0.0, 10.0, 10.0]),
                 "tool_number" => json!(1),
                 _ => json!(1.0),
             }

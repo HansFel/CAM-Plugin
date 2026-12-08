@@ -136,6 +136,7 @@ pub(crate) const TOPICS: &[Topic] = &[
             ("", "„andere Nummer“ schaltet „Werkzeugnummer“ frei; „automatisch“ lässt FCam beim Bohren wählen."),
             ("Start bei", "Wo der Schnitt beginnt: Rohteil-Oberkante (Standard, folgt dem Rohteil) oder Körper-Oberkante,"),
             ("", "Fläche / Skizzenebene, angeklickt (Fläche, Kante, Punkt) oder Z-Wert."),
+            ("Planen", "Ab Rohteil-Oberkante fräst es das ganze Rohteil bis auf die Höhe der Fläche, um Höheres herum."),
             ("Versatz Start", "Über (+) oder unter (−) dem gewählten Start, z. B. 0,5 mm über der Rohteil-Oberkante."),
             ("Ende bei", "Wo der Schnitt endet: auf der Fläche / Skizzenebene, angeklickt (Fläche, Kante, Punkt) oder Tiefe ab Start."),
             ("Zustellung", "Wie tief jeder Durchgang geht."),

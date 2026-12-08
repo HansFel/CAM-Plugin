@@ -23,6 +23,11 @@ pub(crate) const ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "m
 /// The field `job::fill` puts the setup's stock top in (model Z in the setup's turned frame).
 pub(crate) const STOCK_TOP_Z: &str = "stock_top_z";
 
+/// The field `job::fill` puts the setup's stock in XY in, `[x_min, y_min, x_max, y_max]` (model
+/// coordinates in the setup's turned frame). "Planen" from the stock's top faces all of it
+/// (`stock_area`, FCam 0.54.1).
+pub(crate) const STOCK_XY: &str = "stock_xy";
+
 /// The value of `start` for the stock's top, the dialog's default.
 pub(crate) const START_STOCK: &str = "stock";
 
@@ -97,6 +102,7 @@ fn number(fields: &Map<String, Value>, key: &str) -> Result<Option<f64>, EntryEr
 pub(crate) fn apply(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<(), EntryError> {
     let stock_top = number(fields, STOCK_TOP_Z)?;
     fields.remove(STOCK_TOP_Z);
+    let stock_xy = fields.remove(STOCK_XY);
     if !ENTRIES.contains(&entry) {
         return Ok(());
     }
@@ -122,6 +128,12 @@ pub(crate) fn apply(host: &mut dyn Host, entry: &str, fields: &mut Map<String, V
                     refuse("start", "„Start bei Rohteil-Oberkante“ braucht einen Job mit Aufspannung; im Job planen oder einen anderen Start wählen")
                 })?;
                 set_top_z(fields, z + offset);
+                // "Planen" from the stock's top takes all of the stock down, not only the faces.
+                if entry == "model-face"
+                    && let Some(area) = stock_xy
+                {
+                    fields.insert("stock_area".into(), area);
+                }
             }
             Start::Body => {
                 let body = text(fields, "body")?;
