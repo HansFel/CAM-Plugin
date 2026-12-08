@@ -6,6 +6,7 @@
 # (path in $env:SOLIDCRAFT_CLI, or on PATH).
 # -Fenster also builds FCam-Fenster as target\package\fcam-fenster-<version>-windows-x64.exe, the
 # second file of a release (an .exe, not a .zip: "Install from URL…" takes the only plugin zip).
+# With $env:FCAM_ABLAGE set, the zip and FCam-Fenster (then always built) are copied there.
 param([switch]$Test, [switch]$Fenster)
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -47,13 +48,31 @@ try {
     $archive.Dispose()
 }
 "package: $zip"
-if ($Fenster) {
+# $env:FCAM_ABLAGE: a folder that gets the plugin zip and fcam-fenster.exe after every package.
+# Each is copied under a temporary name and renamed, so a sync client never sees half a file;
+# Unblock-File drops a Zone.Identifier (downloaded mark), so Windows opens it without a prompt.
+function Copy-ToAblage([string]$from, [string]$name) {
+    if (-not (Test-Path $env:FCAM_ABLAGE)) { "ablage: $env:FCAM_ABLAGE does not exist"; exit 1 }
+    $target = Join-Path $env:FCAM_ABLAGE $name
+    Copy-Item $from "$target.part" -Force
+    try {
+        Move-Item "$target.part" $target -Force
+    } catch {
+        Remove-Item "$target.part" -ErrorAction SilentlyContinue
+        "ablage: $target is in use, not replaced"; exit 1
+    }
+    Unblock-File $target
+    "ablage: $target"
+}
+if ($env:FCAM_ABLAGE) { Copy-ToAblage $zip "fcam-$version.zip" }
+if ($Fenster -or $env:FCAM_ABLAGE) {
     cargo build --release -p fcam-fenster
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $exe = "target\package\fcam-fenster-$version-windows-x64.exe"
     Copy-Item target\release\fcam-fenster.exe $exe -Force
     "fenster: $exe"
 }
+if ($env:FCAM_ABLAGE) { Copy-ToAblage target\release\fcam-fenster.exe 'fcam-fenster.exe' }
 if ($Test) {
     $cli = if ($env:SOLIDCRAFT_CLI) { $env:SOLIDCRAFT_CLI } else { 'solidcraft-cli' }
     & $cli plugin check $zip
