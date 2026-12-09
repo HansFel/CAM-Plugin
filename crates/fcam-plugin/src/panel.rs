@@ -1,4 +1,4 @@
-//! FCam's docked panels (`ui@0.1`, SolidCraft 0.53).
+//! FCam's docked panels (`ui@0.1`, SolidCraft 0.53; opening heights and a hidden help since 0.59).
 //!
 //! The panels and workspaces are declared in `runtime.ui` of `plugin/plugin.json`, which the host
 //! lists at install, and again by `ui-provider.describe`, which must return the same declarations.
@@ -69,6 +69,12 @@ pub(crate) struct PanelSpec {
     #[serde(default = "shown")]
     #[cfg_attr(test, serde(skip_serializing_if = "is_shown"))]
     pub(crate) initially_visible: bool,
+    /// The height in points the panel opens at when the host first docks it (SolidCraft 0.59,
+    /// FCam 0.55.0); without it, 320. The user's own resizing wins afterwards. Like
+    /// `initially_visible`, the host takes it from plugin.json, not from the WIT declarations.
+    #[serde(default)]
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    pub(crate) default_height: Option<f32>,
     pub(crate) layout: Layout,
 }
 
@@ -369,6 +375,13 @@ const TOOLBAR: &[(&str, &str)] = &[
 /// The jobs table's columns: data key and title.
 pub(crate) const COLUMNS: &[(&str, &str)] = &[("name", "Name"), ("kind", "Art"), ("tool", "Werkzeug"), ("info", "Details"), ("state", "Status")];
 
+/// The heights in points the side panels open at (SolidCraft 0.59, FCam 0.55.0): the tools and
+/// machines lists and the help open smaller than the host's 320, so the jobs panel, which keeps
+/// the host's height, gets the most of the right column.
+pub(crate) const TOOLS_HEIGHT: f32 = 220.0;
+pub(crate) const MACHINES_HEIGHT: f32 = 180.0;
+pub(crate) const HELP_HEIGHT: f32 = 260.0;
+
 /// The panels and workspaces of `plugin.json`'s `runtime.ui`, as `ui-provider.describe` returns
 /// them.
 #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
@@ -401,7 +414,9 @@ pub(crate) fn declarations() -> Declarations {
     tools.layout.nodes.push(Node { widget: Widget::Form(FormSpec { bind: lists::FILTER.into(), fields }) });
     tools.layout.nodes.push(table);
     tools.layout.nodes[0] = Node { widget: Widget::Group(vec![1, 2, 3]) };
-    let machines = table_panel(lists::MACHINES_PANEL, "FCam Maschinen", lists::MACHINES_TOOLBAR, lists::ROWS, lists::COLUMNS, jobs::OPEN);
+    tools.default_height = Some(TOOLS_HEIGHT);
+    let mut machines = table_panel(lists::MACHINES_PANEL, "FCam Maschinen", lists::MACHINES_TOOLBAR, lists::ROWS, lists::COLUMNS, jobs::OPEN);
+    machines.default_height = Some(MACHINES_HEIGHT);
     let ribbon = RIBBON
         .iter()
         .map(|(tab, groups)| RibbonTab {
@@ -451,9 +466,11 @@ fn help_panel() -> PanelSpec {
         id: help::HELP_PANEL.into(),
         title: "FCam Hilfe".into(),
         zones: vec![DockZone::Right, DockZone::Bottom],
-        // Docked from the start again (FCam 0.52.1): SolidCraft 0.55 never opened the hidden help
-        // that the workspace placed, whatever „FCam Hilfe“ asked (0.51.0 to 0.52.0).
-        initially_visible: true,
+        // Hidden until „FCam Hilfe“ opens it (FCam 0.55.0). SolidCraft 0.55 never opened a hidden
+        // panel the workspace placed, so FCam 0.52.1 to 0.54.1 docked it from the start;
+        // SolidCraft 0.59 opens it on `show-panel` (#26946).
+        initially_visible: false,
+        default_height: Some(HELP_HEIGHT),
         layout: Layout { root: 0, nodes },
     }
 }
@@ -474,6 +491,7 @@ fn table_panel(id: &str, title: &str, toolbar: &[(&str, &str)], bind: &str, colu
         title: title.into(),
         zones: vec![DockZone::Right, DockZone::Bottom],
         initially_visible: true,
+        default_height: None,
         layout: Layout {
             root: 0,
             nodes: vec![Node { widget: Widget::Group(vec![1, 2]) }, Node { widget: Widget::Toolbar(toolbar) }, Node { widget: Widget::Table(table) }],

@@ -89,12 +89,16 @@ if ($Test) {
     robocopy $dir $listener /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
     $global:LASTEXITCODE = 0
     Get-ChildItem "$listener\tests\*.json" | Where-Object { $_.BaseName -notin 'panel-listener', 'panel-listener-alt', 'panel-listener-viele', 'panel-workspace' } | Remove-Item
-    $limited = Get-Content "$dir\plugin.json" -Raw | ConvertFrom-Json
+    $limited = Get-Content "$dir\plugin.json" -Raw -Encoding UTF8 | ConvertFrom-Json
     $limited.runtime.limits.fuel = 900000
     [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$listener\plugin.json"), ($limited | ConvertTo-Json -Depth 100 -Compress))
     # Entries without a case there still run once with their defaults and may fail on the small
     # budget; only the four cases count.
+    # SolidCraft 0.59 also names the failed cases on stderr (upstream #26996), which Windows
+    # PowerShell turns into a terminating error under 'Stop'.
+    $ErrorActionPreference = 'Continue'
     $report = & $cli plugin test $listener --json 2>$null | Out-String
+    $ErrorActionPreference = 'Stop'
     $global:LASTEXITCODE = 0
     $cases = ($report.Substring(0, $report.LastIndexOf('}') + 1) | ConvertFrom-Json).cases |
         Where-Object { $_.name -in 'panel-listener', 'panel-listener-alt', 'panel-listener-viele', 'panel-workspace' }

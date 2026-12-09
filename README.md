@@ -130,7 +130,7 @@ action in the app.
 `https://github.com/HansFel/CAM-Plugin` einfügen, `fcam-<version>.zip` wählen. Beim Installieren
 einen Ordner für `cam` wählen (Lesen und Schreiben): Dort liegen Werkzeugbibliothek,
 Maschinenliste und geschriebene Programme. Oder die Zip von den Releases laden und mit *Install
-plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.53.
+plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.59.
 
 **FCam-Fenster** ist ein eigenes Fenster neben SolidCraft. Es zeigt Werkzeugbahnen in 2D und 3D,
 die Abtragssimulation und den G-Code, schreibt Programme auch direkt in den Programmordner einer

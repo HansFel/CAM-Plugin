@@ -31,7 +31,7 @@ pub(crate) const TOPICS: &[Topic] = &[
         intro: "FCam macht aus dem Modell NC-Programme. Der Weg: Maschine (wenn du willst), Aufspannung, Werkzeuge, Bearbeitungen, Bahnen ansehen, Programm schreiben, an der Maschine prüfen.",
         bind: "/start",
         rows: &[
-            ("Version", concat!("FCam ", env!("CARGO_PKG_VERSION"), ", für SolidCraft 0.55 oder neuer")),
+            ("Version", concat!("FCam ", env!("CARGO_PKG_VERSION"), ", für SolidCraft 0.59 oder neuer")),
             ("FCam", "CAM in SolidCraft: 2,5D-Fräsen und Plasmaschneiden, NC-Programme aus dem Modell."),
             ("Arbeitsbereich", "„Fertigung“ hat alle FCam-Befehle im Menüband und die FCam-Panels rechts."),
             ("1. Maschine", "Menü „Maschine“: Verfahrwege, Drehzahl, Steuerung, Programmordner. Kann man auch weglassen."),

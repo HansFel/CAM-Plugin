@@ -916,3 +916,20 @@ every face of the body that faces up and reaches above the height, planar or cur
 it, and other bodies `keep_clear` away. Without a picked face the body's top is faced over the
 stock rectangle instead of the body's box. The other starts keep facing the faces' outline.
 Host case `model-face-rohteil-flaeche`.
+
+FCam 0.55.0 needs SolidCraft 0.59.0 (`"min_host_version": "0.59.0"`) and uses three of its plugin
+changes. The help panel starts hidden again (`"initially_visible": false`) and opens when
+„FCam Hilfe“ calls `show-panel`: SolidCraft 0.55 kept a hidden panel that the workspace placed
+closed for good, so FCam 0.52.1 to 0.54.1 docked the help from the start, and 0.59 fixed that
+together with the zero-height section a newly docked panel got (upstream #26946, both reported
+from FCam). The tools, machines and help panels declare the height they open at
+(`"default_height"`, upstream #27293/#27406/#27463): 220, 180 and 260 points instead of the host's
+320, so the jobs panel gets the most of the right column. Like `initially_visible`, the host
+takes the height from plugin.json, not from `describe`; `PanelSpec` mirrors it, and the manifest
+test checks that both say the same. SolidCraft 0.59 takes a plugin.json of up to 128 KiB instead
+of 64 KiB (upstream #28774): the size tests use the new cap and keep a quarter of it free
+(plugin.json is 54 KB). The help, the manifest's description and the README name 0.59.
+`scripts\package.ps1 -Test` reads plugin.json as UTF-8 for the listener's limited copy: Windows
+PowerShell read it as ANSI, so the copy's ribbon said "FrÃ¤sen" and SolidCraft 0.59 refused it as
+different from `describe`. The 0.59 CLI also names the failed cases on stderr, which no longer
+stops the script.

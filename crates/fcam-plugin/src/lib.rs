@@ -2538,9 +2538,9 @@ mod tests {
     #[test]
     fn the_manifest_names_every_entry_and_fits_the_hosts_limits() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // SolidCraft 0.45 refuses a plugin.json over 64 KiB, and entry names other than
-        // lowercase letters, digits and inner hyphens.
-        assert!(MANIFEST.len() <= 64 * 1024, "plugin.json is {} bytes", MANIFEST.len());
+        // SolidCraft refuses a plugin.json over its cap (64 KiB from 0.45, 128 KiB from 0.59), and
+        // entry names other than lowercase letters, digits and inner hyphens.
+        assert!(MANIFEST.len() <= MANIFEST_CAP, "plugin.json is {} bytes", MANIFEST.len());
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         // The app (0.48.1; not its `plugin check`) refuses a description over 240 printable characters.
         let description = manifest["description"].as_str().unwrap();
@@ -2567,6 +2567,10 @@ mod tests {
         assert_eq!(manifest["id"], PLUGIN_ID);
     }
 
+    /// The largest plugin.json SolidCraft takes: 128 KiB since 0.59 (upstream #28774), which
+    /// FCam needs since 0.55.0; 64 KiB from 0.45 to 0.58.
+    const MANIFEST_CAP: usize = 128 * 1024;
+
     #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
@@ -2576,9 +2580,10 @@ mod tests {
         // since FCam 0.49.2). FCam has the host's 32 entries since 0.48.0, so what is left only
         // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7), 13 KiB
         // since facing picked faces and the dog bone (FCam 0.50.0), 11 KiB since every milling
-        // entry has „Start bei“ and „Ende bei“ (FCam 0.54.0).
-        let free = 64 * 1024 - MANIFEST.len();
-        assert!(free >= 11 * 1024, "plugin.json leaves only {free} bytes free");
+        // entry has „Start bei“ and „Ende bei“ (FCam 0.54.0). SolidCraft 0.59 doubled the cap
+        // to 128 KiB (FCam 0.55.0): a quarter of it stays free.
+        let free = MANIFEST_CAP - MANIFEST.len();
+        assert!(free >= 32 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
