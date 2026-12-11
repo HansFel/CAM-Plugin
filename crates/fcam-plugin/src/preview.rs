@@ -327,41 +327,121 @@ pub(crate) fn paths_data(host: &mut dyn Host, request: &PathsRequest) -> Value {
     }
 }
 
+/// One tool an operation cuts with, as the window's view lists it.
+#[derive(Serialize)]
+struct ToolRef {
+    number: u32,
+    diameter: f64,
+}
+
+/// One run of moves at one feed mode, as the window's view draws it.
+#[derive(Serialize)]
+struct Run {
+    rapid: bool,
+    points: Vec<[f64; 3]>,
+}
+
+/// One operation in the window's view. `number` and `name` always; `skip`, `error`, `tools`,
+/// `runs`, `bytes` and `complete` only when they apply. `bytes` counts the encoded JSON of
+/// `runs`, so the reply's real size is known, not just a point count (DATA-01).
+#[derive(Serialize)]
+struct DisplayOperation {
+    number: usize,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ToolRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs: Option<Vec<Run>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+    /// `Some(false)` when the operation's runs were omitted (over the point budget).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+}
+
+/// The window's frame of reference: the setup's resolved zero and the frame's axes.
+#[derive(Serialize)]
+struct WorkFrame {
+    zero: [f64; 3],
+    axes: [[f64; 3]; 3],
+}
+
+/// The whole reply of [`paths_data`]: the bounded, typed display contract. Both display adapters
+/// — the sketch preview (chains within [`ARC_TOLERANCE`]) and this view (runs within
+/// [`VIEW_TOLERANCE`]) — are sampled from the same [`job::plan_setup`] moves, so they represent
+/// the same planned toolpath within their declared display errors.
+#[derive(Serialize)]
+struct PathsData {
+    job: String,
+    setup: String,
+    orientation: String,
+    work_frame: WorkFrame,
+    stock: Value,
+    operations: Vec<DisplayOperation>,
+    points: usize,
+    /// Encoded JSON bytes of `operations`: the actual size of the moves payload.
+    bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<Value>,
+}
+
 fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryError> {
     let job = job::load(host, &request.job)?;
     let s = job.setup_index(request.setup.as_deref())?;
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    let zero = job::setup_zero(host, &job, s)?;
+    // The same planned moves the posted program gets, from the shared seam.
+    let planned_setup = job::plan_setup(host, &job, s)?;
+    let zero = planned_setup.zero;
     // The stock is drawn when it resolves; a job without a model has none to show. A requested
     // simulation reports that failure instead of silently pretending there was no stock.
-    let stock_shape = job::setup_stock(host, &job, s);
+    let stock_shape = match &planned_setup.stock {
+        Some(shape) => Ok(*shape),
+        None => job::setup_stock(host, &job, s),
+    };
     let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.frame())).unwrap_or(Value::Null);
     let mut left = MAX_VIEW_POINTS;
-    let mut operations = Vec::new();
+    let mut operations: Vec<DisplayOperation> = Vec::new();
     let mut planned_operations = Vec::new();
     let mut incomplete = false;
-    for (i, op) in setup.operations.iter().enumerate() {
-        let number = i + 1;
-        let mut row = json!({"number": number, "name": op.name});
+    for op in &planned_setup.operations {
+        let number = op.number;
         if op.skip {
-            row["skip"] = json!(true);
-            operations.push(row);
+            operations.push(DisplayOperation {
+                number,
+                name: op.name.clone(),
+                skip: Some(true),
+                error: None,
+                tools: None,
+                runs: None,
+                bytes: None,
+                complete: None,
+            });
             continue;
         }
-        let mut params = op.params.clone();
-        let planned = job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
-            .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params));
-        match planned {
-            Err(e) => {
+        match &op.result {
+            Some(Err(e)) => {
                 incomplete = true;
-                row["error"] = json!(e.reason);
+                operations.push(DisplayOperation {
+                    number,
+                    name: op.name.clone(),
+                    skip: None,
+                    error: Some(e.reason.clone()),
+                    tools: None,
+                    runs: None,
+                    bytes: None,
+                    complete: Some(false),
+                });
             }
-            Ok(planned) => {
+            Some(Ok(planned)) => {
                 let mut runs = Vec::new();
                 let mut tools = Vec::new();
                 let mut too_many = false;
                 for o in &planned.program.operations {
-                    tools.push(json!({"number": o.tool.number, "diameter": o.tool.diameter}));
+                    tools.push(ToolRef { number: o.tool.number, diameter: o.tool.diameter });
                     match o.path.checked_points(VIEW_TOLERANCE, left) {
                         Ok(points) => {
                             left = left.saturating_sub(points.len());
@@ -374,18 +454,31 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                         }
                     }
                 }
-                row["tools"] = json!(tools);
-                if too_many {
-                    row["error"] = json!(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})"));
+                let (error, runs, bytes) = if too_many {
+                    (Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})")), None, None)
                 } else {
-                    row["runs"] = json!(runs);
+                    let bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
+                    (None, Some(runs), Some(bytes))
+                };
+                if too_many {
+                    incomplete = true;
                 }
                 if request.simulate {
-                    planned_operations.push((number, op.name.clone(), planned.program));
+                    planned_operations.push((number, op.name.clone(), planned.program.clone()));
                 }
+                operations.push(DisplayOperation {
+                    number,
+                    name: op.name.clone(),
+                    skip: None,
+                    error,
+                    tools: Some(tools),
+                    runs,
+                    bytes,
+                    complete: Some(!too_many),
+                });
             }
+            None => {}
         }
-        operations.push(row);
     }
     let simulation = if request.simulate {
         Some(match stock_shape {
@@ -396,16 +489,19 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     } else {
         None
     };
-    Ok(json!({
-        "job": job.name,
-        "setup": setup.name,
-        "orientation": setup.frame().label(),
-        "work_frame": {"zero": zero, "axes": setup.frame().matrix()},
-        "stock": stock,
-        "operations": operations,
-        "points": MAX_VIEW_POINTS - left,
-        "simulation": simulation,
-    }))
+    let bytes = serde_json::to_vec(&operations).map(|b| b.len()).unwrap_or(0);
+    let data = PathsData {
+        job: job.name,
+        setup: setup.name.clone(),
+        orientation: setup.frame().label(),
+        work_frame: WorkFrame { zero, axes: setup.frame().matrix() },
+        stock,
+        operations,
+        points: MAX_VIEW_POINTS - left,
+        bytes,
+        simulation,
+    };
+    serde_json::to_value(data).map_err(|e| refuse("paths", e.to_string()))
 }
 
 /// Most cells the automatic simulation grid aims for. The window runs this off its UI thread.
@@ -538,7 +634,7 @@ fn round3(v: f64) -> f64 {
 
 /// The points split into runs at feed and rapid; each run starts where its first move began (the
 /// point before it), so the runs join up when drawn.
-fn runs_of(points: &[(Vec3, bool)]) -> Vec<Value> {
+fn runs_of(points: &[(Vec3, bool)]) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < points.len() {
@@ -552,7 +648,7 @@ fn runs_of(points: &[(Vec3, bool)]) -> Vec<Value> {
             i += 1;
         }
         if run.len() >= 2 {
-            runs.push(json!({"rapid": !cutting, "points": run}));
+            runs.push(Run { rapid: !cutting, points: run });
         }
     }
     runs

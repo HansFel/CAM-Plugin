@@ -4,6 +4,20 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.57.0 — Shared planning seam and guided setup rows
+
+Posted programs and the FCam-Fenster view now plan through one shared seam (`plan_setup`): each
+operation of a setup is planned once, in order, against the current model, and the post and the
+window read the same moves from it; a failing operation is named in its own place. The window's
+paths reply is a typed, bounded display contract that counts the encoded JSON bytes of the moves
+next to the points and marks each operation complete or not. The jobs panel rows show the height
+semantics of "Start bei"/"Ende bei" and flag an operation whose tool the job does not have; the
+overview lists per-setup problems (unknown machine, no or all-skipped operations) and a
+per-operation problem (missing or incompatible tool). The motion planner and posts are unchanged:
+the existing motion and read-back tests pass unmodified, and new tests pin that the seam, the
+sketch preview and the window view represent the same planned moves within their declared display
+errors.
+
 ## 0.56.0 — Context-aware preview and program snapshots
 
 The jobs panel previews the selected setup or operation and opens output for the selected setup

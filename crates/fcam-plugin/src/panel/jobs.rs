@@ -161,7 +161,18 @@ fn rows_of(job: &JobView) -> Vec<Row> {
             state: if setup.name == job.current { "aktuell".into() } else { String::new() },
         });
         for (n, (op, id)) in setup.ops.iter().zip(op_ids(&job.name, &setup.name, &setup.ops)).enumerate() {
-            let detail = op.summary.detail();
+            let detail = op.summary.detail(&op.entry);
+            // UX-03: a missing prerequisite is shown on the row where the user fixes it. The
+            // panel reads no machine list, so only the job's own tools are checked here; the
+            // plan names a machine's tool set when it refuses.
+            let missing_tool = !job.tools.iter().any(|t| u64::from(t.number) == op.tool);
+            let mut state: Vec<String> = Vec::new();
+            if op.skip {
+                state.push("übersprungen".to_owned());
+            }
+            if missing_tool {
+                state.push(format!("T{} fehlt", op.tool));
+            }
             rows.push(Row {
                 id,
                 indent: 2,
@@ -169,7 +180,7 @@ fn rows_of(job: &JobView) -> Vec<Row> {
                 kind: op_kind(op),
                 tool: format!("T{}", op.tool),
                 info: detail.trim_start_matches(" · ").to_owned(),
-                state: if op.skip { "übersprungen".into() } else { String::new() },
+                state: state.join(" · "),
             });
         }
     }

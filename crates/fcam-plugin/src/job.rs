@@ -17,7 +17,7 @@ use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
 use crate::turn::{Frame, Orientation, Turned};
 use crate::zero::{self, AxisFrom, BoxSide, ZeroMode, ZeroSetup};
-use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
+use crate::{EntryError, Host, Planned, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1809,7 +1809,7 @@ pub(crate) fn op_tool(op: &OperationRecord) -> u64 {
 /// What the tree says of an operation besides its name and tool: its depth (or that it is picked
 /// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
 pub(crate) fn op_detail(op: &OperationRecord) -> String {
-    OpSummary::of(&op.params).detail()
+    OpSummary::of(&op.params).detail(&op.entry)
 }
 
 /// The fields of an operation [`op_detail`] tells of; the panel reads them alone from the saved
@@ -1823,6 +1823,12 @@ pub(crate) struct OpSummary {
     pub(crate) stock_to_leave: Option<f64>,
     pub(crate) floor_stock: Option<f64>,
     pub(crate) finish: bool,
+    /// "Start bei" / "Ende bei" (FCam 0.54) as the panel reads them, for the height semantics.
+    pub(crate) start: Option<String>,
+    pub(crate) start_offset: Option<f64>,
+    pub(crate) end: Option<String>,
+    pub(crate) top: Option<f64>,
+    pub(crate) kind: Option<String>,
 }
 
 impl OpSummary {
@@ -1837,18 +1843,39 @@ impl OpSummary {
             stock_to_leave: number("stock_to_leave"),
             floor_stock: number("floor_stock"),
             finish: params.get("finish").and_then(Value::as_bool) == Some(true),
+            start: params.get("start").and_then(Value::as_str).map(str::to_owned).filter(|s| !s.is_empty()),
+            start_offset: number("start_offset"),
+            end: params.get("end").and_then(Value::as_str).map(str::to_owned).filter(|s| !s.is_empty()),
+            top: number("top"),
+            kind: params.get("kind").and_then(Value::as_str).map(str::to_owned),
         }
     }
 
-    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing.
-    pub(crate) fn detail(&self) -> String {
+    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing. With "Start bei"/"Ende bei" the height
+    /// semantics follow (UX-03): ` · Start Rohteil-Oberkante → Ende 5 mm tiefer`.
+    pub(crate) fn detail(&self, entry: &str) -> String {
         let mut parts = Vec::new();
+        // With "Start bei"/"Ende bei" the heights say the depth themselves, once.
+        let heights = match (&self.start, &self.end) {
+            (Some(start), Some(end)) => crate::heights::summary_fields(
+                start,
+                self.start_offset.unwrap_or(0.0),
+                self.top,
+                end,
+                self.depth,
+                None,
+                entry == "sketch-edge" && self.kind.as_deref() != Some("engrave"),
+            ),
+            _ => None,
+        };
         if self.top_picked {
             parts.push("Oberkante am Modell".to_owned());
         }
         if self.bottom_picked {
             parts.push("Tiefe bis Modell".to_owned());
-        } else if let Some(d) = self.depth.filter(|d| *d > 0.0) {
+        } else if heights.is_none()
+            && let Some(d) = self.depth.filter(|d| *d > 0.0)
+        {
             parts.push(format!("Tiefe {}", mm(d)));
         }
         if let Some(s) = self.stepdown {
@@ -1864,6 +1891,9 @@ impl OpSummary {
         }
         if self.finish {
             parts.push("Schlichtgang".to_owned());
+        }
+        if let Some(heights) = heights {
+            parts.push(heights);
         }
         parts.iter().map(|p| format!(" · {p}")).collect()
     }
@@ -2245,21 +2275,39 @@ pub(crate) fn program_file(job: &JobFile, s: usize) -> String {
     format!("{stem}.{ending}")
 }
 
-/// Posts every operation of setup `s` that isn't skipped as one program: each planned again
-/// against the current model, in order, with a tool change wherever the tool changes.
-pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
+/// One operation of a setup as [`plan_setup`] planned it: the one seam the posted program
+/// ([`post_job`]) and the window's view ([`crate::preview::paths_data`]) both read their moves
+/// from, so the two cannot drift apart.
+pub(crate) struct PlannedOp {
+    pub(crate) number: usize,
+    pub(crate) name: String,
+    pub(crate) entry: String,
+    pub(crate) skip: bool,
+    /// The operation's tool number and sheet detail, kept from its record.
+    pub(crate) tool: u64,
+    pub(crate) detail: String,
+    /// `None` when the operation is skipped; `Some(Err)` when it did not plan.
+    pub(crate) result: Option<Result<Planned, EntryError>>,
+}
+
+/// A whole setup as planned: the resolved zero and stock, and every operation's plan in order.
+pub(crate) struct PlannedSetup {
+    pub(crate) zero: [f64; 3],
+    /// The stock resolved against the model as it is now, when the setup needs one.
+    pub(crate) stock: Option<StockShape>,
+    pub(crate) operations: Vec<PlannedOp>,
+}
+
+/// Plans every operation of setup `s` against the model as it is now, in order: the shared
+/// setup/operation planning path. Skipped operations stay in the list as skipped; an operation
+/// that does not plan says why in its own place without stopping the others.
+pub(crate) fn plan_setup(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<PlannedSetup, EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    let mut operations = Vec::new();
-    let mut listed = Vec::new();
-    let mut canned: Option<(bool, usize)> = None;
     // The stock is checked against the model as it is now, and gives a stock zero its corner.
-    let shape = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
-    let zero = zero::current_with(host, &setup.zero, shape.as_ref())?;
-    // What the setup sheet lists beside the program: every operation, the skipped ones too.
-    let mut sheet_operations = Vec::new();
-    let mut travel: Option<([f64; 3], [f64; 3])> = None;
-    let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    let stock = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
+    let zero = zero::current_with(host, &setup.zero, stock.as_ref())?;
     let count = setup.operations.len();
+    let mut operations = Vec::with_capacity(count);
     for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
         // A long job shows how far it is in the app's operations panel, and stops when cancelled
@@ -2268,12 +2316,48 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
             return Err(refuse("job", format!("abgebrochen vor Bearbeitung {number} von {count}; nichts geschrieben")));
         }
         host.progress(i as f32 / count as f32, &format!("Bearbeitung {number} von {count}: {}", op.name));
+        let head = PlannedOp {
+            number,
+            name: op.name.clone(),
+            entry: op.entry.clone(),
+            skip: op.skip,
+            tool: op_tool(op),
+            detail: op_detail(op),
+            result: None,
+        };
         if op.skip {
-            let tool = u32::try_from(op_tool(op)).unwrap_or(u32::MAX);
+            operations.push(head);
+            continue;
+        }
+        let mut params = op.params.clone();
+        let result = fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params)
+            .and_then(|()| crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params));
+        operations.push(PlannedOp { result: Some(result), ..head });
+    }
+    Ok(PlannedSetup { zero, stock, operations })
+}
+
+/// Posts every operation of setup `s` that isn't skipped as one program: each planned again
+/// against the current model, in order, with a tool change wherever the tool changes.
+pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
+    let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let crate::job::PlannedSetup { zero, stock: shape, operations: planned_ops } = plan_setup(host, job, s)?;
+    let mut operations = Vec::new();
+    let mut listed = Vec::new();
+    let mut canned: Option<(bool, usize)> = None;
+    // What the setup sheet lists beside the program: every operation, the skipped ones too.
+    let mut sheet_operations = Vec::new();
+    let mut travel: Option<([f64; 3], [f64; 3])> = None;
+    let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    for op in planned_ops {
+        let number = op.number;
+        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
+        if op.skip {
+            let tool = u32::try_from(op.tool).unwrap_or(u32::MAX);
             sheet_operations.push(SheetOperation {
                 number,
                 name: op.name.clone(),
-                detail: op_detail(op),
+                detail: op.detail.clone(),
                 tools: vec![tool],
                 skip: true,
                 seconds: None,
@@ -2281,10 +2365,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
             });
             continue;
         }
-        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
-        let mut params = op.params.clone();
-        fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params).map_err(at)?;
+        let planned = op.result.unwrap().map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
                 Some((other, first)) if other != c => {
@@ -2327,7 +2408,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         sheet_operations.push(SheetOperation {
             number,
             name: op.name.clone(),
-            detail: op_detail(op),
+            detail: op.detail.clone(),
             tools: tools.clone(),
             skip: false,
             seconds: Some(seconds),
@@ -2822,6 +2903,40 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     Value::Object(form)
 }
 
+/// What is missing on a setup before it can run, as action-specific problems the user fixes on
+/// that setup (UX-03): a machine that is not in the list, no operations, or all skipped.
+fn setup_problems(job: &JobFile, setup: &Setup) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(name) = job.runs_on(setup)
+        && job.machine_of(setup).is_none()
+    {
+        problems.push(format!("Maschine `{name}` ist nicht in der Maschinenliste (`cam/{}`)", crate::machines::MACHINES_FILE));
+    }
+    if setup.operations.is_empty() {
+        problems.push("keine Bearbeitungen angelegt".to_owned());
+    } else if setup.operations.iter().all(|op| op.skip) {
+        problems.push("alle Bearbeitungen sind übersprungen".to_owned());
+    }
+    problems
+}
+
+/// The first prerequisite of an operation that does not hold (UX-03): its tool missing from the
+/// job and the machine's set, or of a kind the entry cannot cut with. `None` when it can plan.
+fn op_problem(job: &JobFile, setup: &Setup, op: &OperationRecord) -> Option<String> {
+    let number = u32::try_from(op_tool(op)).ok()?;
+    let Some(tool) = job.tool_in(setup, number) else {
+        let set = job.runs_on(setup).map(|m| format!(" noch im Werkzeugsatz der Maschine `{m}`")).unwrap_or_default();
+        return Some(format!("T{number} ist weder im Job `{}`{set} noch in der Werkzeugliste", job.name));
+    };
+    let kinds = tool_kinds(&op.entry, &op.params);
+    if !kinds.contains(&tool.kind) {
+        let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
+        Some(format!("T{number} ist ein {}; hier passt {}", kind_name(tool.kind), wanted.join(" oder ")))
+    } else {
+        None
+    }
+}
+
 /// A job as the overview's data: each setup with its fully prefilled form and operations, each
 /// operation with the entry and fields its form opens with (`ui.start` `plugin.edit`), then tools.
 fn job_data_of(job: &JobFile) -> Value {
@@ -2853,7 +2968,7 @@ fn job_data_of(job: &JobFile) -> Value {
                 .iter()
                 .enumerate()
                 .map(|(n, op)| {
-                    json!({
+                    let mut row = json!({
                         "number": n + 1,
                         "name": op.name,
                         "entry": op.entry,
@@ -2862,7 +2977,12 @@ fn job_data_of(job: &JobFile) -> Value {
                         "skip": op.skip,
                         "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
                         "form": form_params(&job.name, &setup.name, n + 1, op),
-                    })
+                    });
+                    // UX-03: the operation's prerequisite problem, where the user fixes it.
+                    if let Some(problem) = op_problem(job, setup, op) {
+                        row["problem"] = json!(problem);
+                    }
+                    row
                 })
                 .collect();
             // The tools it cuts with, each where it is kept: its machine's tool set or the job.
@@ -2881,7 +3001,7 @@ fn job_data_of(job: &JobFile) -> Value {
                 })
                 .collect();
             json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup),
-                "machine": setup.machine, "runs_on": job.runs_on(setup), "tools": tools, "operations": operations})
+                "machine": setup.machine, "runs_on": job.runs_on(setup), "problems": setup_problems(job, setup), "tools": tools, "operations": operations})
         })
         .collect();
     json!({"name": job.name, "machine": job.machine, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Owner::Job(&job.name))).collect::<Vec<_>>()})

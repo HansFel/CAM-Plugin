@@ -546,3 +546,38 @@ fn a_cell_path_names_its_row_and_column() {
         assert_eq!(slot_of(other), None, "{other}");
     }
 }
+
+#[test]
+fn an_operation_row_shows_its_height_semantics_and_a_missing_tool() {
+    // UX-03: "Start bei"/"Ende bei" in the row's info, a tool the job does not have in its state.
+    let mut app = platte();
+    let mut job = app.storage.job("Platte");
+    let params = &mut job["setups"][0]["operations"][0]["params"];
+    params["start"] = json!("stock");
+    params["end"] = json!("depth");
+    job["setups"][0]["operations"][1]["params"]["tool_number"] = json!(7);
+    app.storage.put_job("Platte", job);
+    run(&mut app, REFRESH, json!({"panel": "jobs", "event": "press", "path": REFRESH})).unwrap();
+    let info = |name: &str| {
+        let i = app.rows().iter().position(|r| r.1 == name).unwrap();
+        match app.panels.cell(JOBS_PANEL, &format!("{ROWS}/{i}/info")) {
+            Some(Cell::Text(t)) => t.clone(),
+            other => panic!("no info for {name}: {other:?}"),
+        }
+    };
+    let state = |name: &str| {
+        let i = app.rows().iter().position(|r| r.1 == name).unwrap();
+        match app.panels.cell(JOBS_PANEL, &format!("{ROWS}/{i}/state")) {
+            Some(Cell::Text(t)) => t.clone(),
+            _ => String::new(),
+        }
+    };
+    assert!(info("1 Rectangle contour").contains("Start Rohteil-Oberkante → Ende"), "{}", info("1 Rectangle contour"));
+    assert!(state("2 Hole pattern").contains("T7 fehlt"), "{}", state("2 Hole pattern"));
+    // The fast lite reading shows the same as the long one.
+    let current = serde_json::to_vec(&app.storage.document).unwrap();
+    let cells = cells(&current).unwrap();
+    // Row 2 is the first operation: its info cell carries the height semantics.
+    let info = cells.iter().find(|(p, _)| p == &format!("{ROWS}/2/info")).map(|(_, c)| c.clone());
+    assert!(matches!(info, Some(Cell::Text(ref t)) if t.contains("Start Rohteil-Oberkante")), "{info:?}");
+}

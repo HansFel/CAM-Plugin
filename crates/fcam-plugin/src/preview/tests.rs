@@ -644,3 +644,41 @@ fn the_overview_adds_the_paths_only_when_asked() {
     let out = crate::job::overview(&mut host, asked).unwrap();
     assert_eq!(out["data"]["paths"]["operations"][0]["name"], "Kontur");
 }
+
+#[test]
+fn the_view_counts_the_encoded_bytes_and_marks_each_operation_complete() {
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5), rect_op("Aus", true, 2.5)]));
+    let out = paths(&mut host, None);
+    let ops = out["operations"].as_array().unwrap();
+    // DATA-01: the reply's real encoded size, not just a point count.
+    let encoded = serde_json::to_vec(&out["operations"]).unwrap().len();
+    assert_eq!(out["bytes"].as_u64().unwrap() as usize, encoded, "{out}");
+    assert_eq!(ops[0]["complete"], json!(true));
+    assert_eq!(ops[0]["bytes"].as_u64().unwrap() as usize, serde_json::to_vec(&ops[0]["runs"]).unwrap().len());
+    assert!(ops[1].get("complete").is_none() && ops[1].get("bytes").is_none(), "a skipped operation has neither: {}", ops[1]);
+    assert_eq!(out["points"].as_u64().unwrap() as usize, run_points(&ops[0]).len() - ops[0]["runs"].as_array().unwrap().len() + 1);
+}
+
+#[test]
+fn the_sketch_preview_and_the_window_view_show_the_same_moves_within_their_tolerances() {
+    // DATA-01: both display adapters sample the same planned moves — the sketch at 0.01 mm chord
+    // error in model coordinates, the window at 0.02 mm in work coordinates, rounded to 0.01 mm.
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5)]));
+    let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
+    let sketch = line3d_points(&host);
+    let out = paths(&mut host, None);
+    // The sketch draws cutting chains only (no rapids); the view lists rapids too, so compare
+    // the cutting runs of the view.
+    let view: Vec<[f64; 3]> = run_points(&out["operations"][0]).into_iter().filter(|(_, rapid)| !rapid).map(|(p, _)| p).collect();
+    assert!(!sketch.is_empty() && !view.is_empty());
+    // The zero is (10, 20, 5): model = work + zero, so the extents agree within 0.02 + 0.005.
+    let zero = out["work_frame"]["zero"].as_array().unwrap();
+    let z: Vec<f64> = zero.iter().map(|v| v.as_f64().unwrap()).collect();
+    for axis in 0..3 {
+        let s_min = sketch.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min);
+        let s_max = sketch.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max);
+        let v_min = view.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min) + z[axis];
+        let v_max = view.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max) + z[axis];
+        assert!((s_min - v_min).abs() <= 0.025 && (s_max - v_max).abs() <= 0.025, "axis {axis}: sketch {s_min}..{s_max}, view {v_min}..{v_max}");
+    }
+}

@@ -261,8 +261,32 @@ pub(crate) fn summary(entry: &str, values: &Map<String, Value>, stock_top: Optio
     if !ENTRIES.contains(&entry) {
         return None;
     }
-    let start = start_of(text(values, "start").ok()??.as_str()).ok()?;
-    let offset = number(values, "start_offset").ok().flatten().unwrap_or(0.0);
+    let start = text(values, "start").ok()??;
+    let end = text(values, "end").ok()??;
+    summary_fields(
+        &start,
+        number(values, "start_offset").ok().flatten().unwrap_or(0.0),
+        number(values, "top").ok().flatten(),
+        &end,
+        number(values, "depth").ok().flatten(),
+        stock_top,
+        entry == "sketch-edge" && values.get("kind").and_then(Value::as_str) != Some("engrave"),
+    )
+}
+
+/// The height summary from plain fields, the same words as [`summary`] — for readers that hold
+/// the fields already (the jobs panel's lite records) and have no values map. `None` without
+/// both a `start` and an `end`, like [`summary`].
+pub(crate) fn summary_fields(
+    start: &str,
+    offset: f64,
+    top: Option<f64>,
+    end: &str,
+    depth: Option<f64>,
+    stock_top: Option<f64>,
+    chamfer: bool,
+) -> Option<String> {
+    let start = start_of(start).ok()?;
     let shifted = |name: &str| if offset == 0.0 { name.to_owned() } else { format!("{name} {}", signed(offset)) };
     let (start_text, start_z) = match start {
         Start::Stock => match stock_top {
@@ -272,19 +296,18 @@ pub(crate) fn summary(entry: &str, values: &Map<String, Value>, stock_top: Optio
         Start::Body => (shifted("Körper-Oberkante"), None),
         Start::Face => (shifted("Fläche / Skizzenebene"), None),
         Start::Pick => ("angeklickte Höhe".to_owned(), None),
-        Start::Value => match number(values, "top").ok().flatten() {
+        Start::Value => match top {
             Some(z) => (format!("Z {}", crate::job::mm(z)), Some(z)),
             None => ("Z-Wert fehlt".to_owned(), None),
         },
     };
-    let chamfer = entry == "sketch-edge" && values.get("kind").and_then(Value::as_str) != Some("engrave");
     let end_text = if chamfer {
         "aus der Fasenbreite".to_owned()
     } else {
-        match end_of(text(values, "end").ok()??.as_str()).ok()? {
+        match end_of(end).ok()? {
             End::Face => "Fläche / Skizzenebene".to_owned(),
             End::Pick => "angeklickte Höhe".to_owned(),
-            End::Depth => match (number(values, "depth").ok().flatten().filter(|d| *d > 0.0), start_z) {
+            End::Depth => match (depth.filter(|d| *d > 0.0), start_z) {
                 (Some(d), Some(z)) => format!("Z {} ({} mm tiefer)", crate::job::mm(z - d), crate::job::mm(d)),
                 (Some(d), None) => format!("{} mm tiefer", crate::job::mm(d)),
                 (None, _) => "Tiefe fehlt".to_owned(),

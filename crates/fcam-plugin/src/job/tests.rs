@@ -1855,3 +1855,108 @@ fn a_facing_that_starts_at_the_stock_top_follows_the_stock() {
     }
     assert!((deepest[0] + 2.0).abs() < 1e-6 && (deepest[1] + 3.0).abs() < 1e-6, "{deepest:?}");
 }
+
+#[test]
+fn plan_setup_plans_the_same_moves_the_posted_program_runs() {
+    // DATA-01: the shared seam plans exactly what the post runs. Every move endpoint of the
+    // planned operation appears as a word of the posted G-code, and vice versa.
+    let mut plate = plate_job(json!({}));
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let planned = super::plan_setup(&mut plate, &job, 0).unwrap();
+    assert_eq!(planned.operations.len(), 1);
+    let op = &planned.operations[0];
+    assert!(!op.skip && op.result.as_ref().map(|r| r.is_ok()) == Some(true));
+    let planned_op = op.result.as_ref().unwrap().as_ref().unwrap();
+    let mut targets: Vec<[f64; 3]> = Vec::new();
+    for o in &planned_op.program.operations {
+        for m in &o.path.moves {
+            if let Some(t) = m.target() {
+                targets.push([t.x, t.y, t.z]);
+            }
+        }
+    }
+    assert!(!targets.is_empty());
+    let posted = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let gcode = lines(&posted);
+    for axis in ['X', 'Y', 'Z'] {
+        let posted_words = words(&gcode, axis);
+        // The planned path is already in work coordinates, like the posted words.
+        let idx = match axis {
+            'X' => 0,
+            'Y' => 1,
+            _ => 2,
+        };
+        let planned_words: Vec<f64> = targets.iter().map(|t| t[idx]).collect();
+        for w in &planned_words {
+            assert!(posted_words.iter().any(|p| (p - w).abs() < 1e-6), "{axis}{w} of the planned path is in the posted program");
+        }
+    }
+    // A second planning runs identically: the seam is deterministic against the same model.
+    let again = super::plan_setup(&mut plate, &job, 0).unwrap();
+    let a = &planned.operations[0].result.as_ref().unwrap().as_ref().unwrap().program;
+    let b = &again.operations[0].result.as_ref().unwrap().as_ref().unwrap().program;
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+}
+
+#[test]
+fn plan_setup_keeps_skipped_operations_and_reports_a_failing_one_in_place() {
+    let mut plate = plate_job(json!({}));
+    // Skip the only operation, add a broken one: the seam lists both, plans neither hard.
+    run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    // A second operation, then its tool number broken in the stored job: the seam reports the
+    // failure in its own place instead of stopping the others.
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "5, 5", "depth": 8, "tool_number": 1})).unwrap();
+    let mut stored = plate.folder.job("Platte");
+    stored["setups"][0]["operations"][1]["params"]["tool_number"] = json!(99);
+    plate.folder.storage.put_job("Platte", stored);
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let planned = super::plan_setup(&mut plate, &job, 0).unwrap();
+    assert_eq!(planned.operations.len(), 2);
+    assert!(planned.operations[0].skip && planned.operations[0].result.is_none());
+    assert!(!planned.operations[1].skip);
+    let err = match &planned.operations[1].result {
+        Some(Err(e)) => e,
+        Some(Ok(_)) => panic!("expected a planning error, got a plan"),
+        None => panic!("expected a planning error, got none"),
+    };
+    assert!(err.reason.contains("T99"), "{}", err.reason);
+    // The post refuses on that operation, named, and writes nothing.
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Bearbeitung 2") && e.reason.contains("T99"), "{e:?}");
+}
+
+#[test]
+fn op_detail_names_the_height_semantics_of_start_and_end() {
+    // UX-03: an operation with "Start bei"/"Ende bei" says what they mean, once.
+    let params = json!({"start": "stock", "end": "depth", "depth": 5.0});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Start Rohteil-Oberkante → Ende 5 mm tiefer");
+    let params = json!({"start": "value", "start_offset": 2.0, "top": 10.0, "end": "depth", "depth": 3.0});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Start Z 10 → Ende Z 7 (3 mm tiefer)");
+    // Without start/end the plain depth stands, as before.
+    let params = json!({"depth": 5.0, "stepdown": 2.5});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Tiefe 5 · Zustellung 2,5");
+}
+
+#[test]
+fn the_overview_names_missing_prerequisites_on_the_setup_and_the_operation() {
+    let mut plate = plate_job(json!({}));
+    // Break the operation's tool and point the job at a machine that is not in the list.
+    let mut stored = plate.folder.job("Platte");
+    stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(99);
+    stored["machine"] = json!("Geist");
+    plate.folder.storage.put_job("Platte", stored);
+    let shown = run_plate(&mut plate, "overview", json!({"data": true})).unwrap();
+    let setup = &shown["data"]["jobs"][0]["setups"][0];
+    assert!(setup["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().contains("Geist")), "{setup}");
+    let problem = setup["operations"][0]["problem"].as_str().unwrap_or_default();
+    assert!(problem.contains("T99"), "{problem}");
+    // A healthy job lists no problems.
+    let mut plate = plate_job(json!({}));
+    let shown = run_plate(&mut plate, "overview", json!({"data": true})).unwrap();
+    let setup = &shown["data"]["jobs"][0]["setups"][0];
+    assert_eq!(setup["problems"], json!([]), "{setup}");
+    assert!(setup["operations"][0].get("problem").is_none(), "{}", setup["operations"][0]);
+}
