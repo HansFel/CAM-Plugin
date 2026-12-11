@@ -478,6 +478,14 @@ impl Host for Tracked<'_> {
 
 fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
+    // Reuse normal edit entries for panel events: the host permits only 32 declared entries.
+    if matches!(entry, "preview" | "job") && params.get("panel").is_some() {
+        if params["panel"] != panel::JOBS_PANEL || params["event"] != "press" {
+            return Err(refuse("panel", "Preview and output require a press in the FCam jobs panel."));
+        }
+        let reply = panel::jobs::run(host, entry, params)?;
+        return serde_json::to_string(&reply).map_err(|e| refuse("result", e.to_string()));
+    }
     let mut save = true;
     let mut replace: Option<usize> = None;
     let mut picks_before: Option<(serde_json::Map<String, Value>, Vec<String>)> = None;

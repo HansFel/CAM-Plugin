@@ -943,6 +943,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             set_machine(host, &mut job, Some(machine))?;
         }
         finish_setup(host, &mut job, 0, &input, None)?;
+        crate::preview::clear_context(host, &job.name, None)?;
         save(host, &job)?;
         return Ok(summary(&job));
     }
@@ -958,6 +959,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         if count > 0 {
             return Err(refuse("remove", format!("`{name}` hat {count} Bearbeitungen; entferne sie zuerst mit „Job“")));
         }
+        crate::preview::clear_context(host, &job.name, Some(&name))?;
         job.setups.remove(i);
         if job.current == name {
             job.current = job.setups.first().map(|s| s.name.clone()).unwrap_or_default();
@@ -2116,6 +2118,7 @@ fn copy_job(host: &mut dyn Host, from: &str, to: Option<&str>, rename: bool) -> 
     }
     job.name = to.to_owned();
     if rename {
+        crate::preview::clear_context(host, &old, None)?;
         host.run(STORAGE_PATCH, json!({"patch": {JOBS: {old.as_str(): null}}}))?;
     }
     save(host, &job)?;
@@ -2138,6 +2141,7 @@ fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
             format!("diese Konstruktion hat keinen Job `{name}`; ein Job aus FCam bis 0.13 liegt als `cam/{path}` im Ordner und wird dort gelöscht"),
         ));
     }
+    crate::preview::clear_context(host, name, None)?;
     host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: null}}}))?;
     let rest: Vec<&String> = jobs.into_iter().flat_map(|jobs| jobs.keys()).filter(|k| k.as_str() != name).collect();
     Ok(json!({"deleted": name, "jobs": rest}))

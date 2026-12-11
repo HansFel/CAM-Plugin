@@ -25,6 +25,8 @@ pub(crate) const UP: &str = "panel-up";
 pub(crate) const DOWN: &str = "panel-down";
 pub(crate) const SKIP: &str = "panel-skip";
 pub(crate) const REMOVE: &str = "panel-remove";
+pub(crate) const PREVIEW: &str = "preview";
+pub(crate) const POST: &str = "job";
 
 /// The second toolbar (FCam 0.46.0): a new operation on the picked setup. Each button is its own
 /// entry (a button's event names only its entry): entry, label, and the operation entry whose
@@ -523,6 +525,30 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
                 Ok(json!({"job": job.name, "tool": number}))
             }
         },
+        PREVIEW | POST => {
+            let (job_name, setup_name, number) = match picked(&params)? {
+                row @ RowRef::Op { .. } => {
+                    let f = find_op(host, &row)?;
+                    (f.job, f.setup, Some(f.number))
+                }
+                RowRef::Setup { job, setup } => (job, setup, None),
+                RowRef::Job { job: name } => {
+                    let job = job::load(host, &name)?;
+                    (job.name.clone(), job.current()?.name.clone(), None)
+                }
+                RowRef::Tool { .. } => return Err(refuse("row", "Select a job, setup or operation for preview or output.")),
+            };
+            let job = job::load(host, &job_name)?;
+            job.setup_index(Some(&setup_name))?;
+            if entry == POST {
+                // Open the normal output form with explicit context; merely viewing never changes the current setup.
+                open(host, "job", json!({"job": job_name, "setup": setup_name, "kind": "post"}))?;
+                Ok(json!({"job": job_name, "setup": setup_name, "entry": "job"}))
+            } else {
+                let fields = json!({"job": job_name, "setup": setup_name, "number": number});
+                crate::preview::preview(host, serde_json::from_value(fields).map_err(|e| refuse("params", e.to_string()))?)
+            }
+        }
         UP | DOWN => {
             let row = picked(&params)?;
             let f = find_op(host, &row)?;

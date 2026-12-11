@@ -11,6 +11,9 @@ pub const VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Overview {
+    /// Unabridged input data for conservative program-snapshot provenance, excluding views.
+    #[serde(skip)]
+    pub program_inputs: Value,
     pub format: String,
     pub version: u32,
     /// The design's identity and revision the data belongs to; sent back as `expected_design`.
@@ -458,6 +461,7 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
         return Err(t!("this FCam gives no tree data: install FCam 0.26 or newer").to_owned());
     };
     let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| t!("tree data not readable: {e}", e = e))?;
+    overview.program_inputs = json!({"jobs": data["jobs"], "library": data["library"], "machines": data["machines"]});
     if overview.format != FORMAT {
         return Err(t!("tree data in the wrong format `{format}`", format = overview.format));
     }

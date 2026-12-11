@@ -1,0 +1,9 @@
+{
+  "entry": "preview",
+  "description": "Explicit setup context is accepted without changing the current setup.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {
+    "job": "Platte",
+    "setup": "Aufspannung 1"
+  }
+}

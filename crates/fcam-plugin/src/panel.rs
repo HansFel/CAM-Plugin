@@ -392,7 +392,12 @@ pub(crate) fn declarations() -> Declarations {
     let table = jobs.layout.nodes.pop().expect("the table");
     jobs.layout.nodes.push(Node { widget: Widget::Toolbar(add) });
     jobs.layout.nodes.push(table);
-    jobs.layout.nodes[0] = Node { widget: Widget::Group(vec![1, 2, 3]) };
+    let output = [("Preview sketch", jobs::PREVIEW), ("Write program…", jobs::POST)]
+        .into_iter()
+        .map(|(label, entry)| ButtonSpec { label: label.into(), icon: None, entry: entry.into() })
+        .collect();
+    jobs.layout.nodes.push(Node { widget: Widget::Toolbar(output) });
+    jobs.layout.nodes[0] = Node { widget: Widget::Group(vec![1, 2, 4, 3]) };
     // Their rows open with the jobs panel's entry too: the event names the panel.
     let mut tools = table_panel(lists::TOOLS_PANEL, "FCam Werkzeuge", lists::TOOLS_TOOLBAR, lists::ROWS, lists::COLUMNS, jobs::OPEN);
     // The filter between the toolbar and the table (FCam 0.48.0).

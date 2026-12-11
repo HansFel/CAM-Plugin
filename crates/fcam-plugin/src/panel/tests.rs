@@ -56,6 +56,8 @@ fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
 
 #[test]
 fn the_panels_stay_within_the_hosts_limits() {
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    assert!(manifest["runtime"]["entries"].as_array().unwrap().len() <= 32, "SolidCraft permits at most 32 plugin entries");
     // SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`.
     let d = declarations();
     assert!(d.panels.len() <= 8);

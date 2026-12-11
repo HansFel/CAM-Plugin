@@ -4,6 +4,18 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.56.0 — Context-aware preview and program snapshots
+
+The jobs panel previews the selected setup or operation and opens output for the selected setup
+without changing the current setup. Both buttons reuse existing entries to respect the host's
+32-entry limit. The Paths form can remove FCam-owned preview sketches. Preview sketches
+are explicitly saved snapshots; ownership includes the job/setup and is cleaned with their
+removal or job rename. FCam-Fenster records program provenance, marks stale/unavailable snapshots,
+and recalculates and checks source, machine and read-back before machine-folder output. Explicit
+snapshot saving remains available. The guide distinguishes sketch preview, simulation and NC
+read-back. Packaging with `-Test` always stays local even when `FCAM_ABLAGE` is set; an integration
+check tests this with an isolated destination. The motion planner and posts are unchanged.
+
 2.5D CAM for SolidCraft, written from scratch: contour, pocket, facing, slot, drilling and
 tapping, helix and thread milling, plasma cutting, holding tabs and lead-ins. Programs are posted
 for LinuxCNC (and other controls as data) and read back against the toolpaths they were written

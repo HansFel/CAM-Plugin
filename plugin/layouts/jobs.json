@@ -6,6 +6,7 @@
         "group": [
           1,
           2,
+          4,
           3
         ]
       }
@@ -128,6 +129,22 @@
           "on_select": null,
           "on_edit": "panel-open"
         }
+      }
+    },
+    {
+      "widget": {
+        "toolbar": [
+          {
+            "label": "Preview sketch",
+            "icon": null,
+            "entry": "preview"
+          },
+          {
+            "label": "Write program…",
+            "icon": null,
+            "entry": "job"
+          }
+        ]
       }
     }
   ]

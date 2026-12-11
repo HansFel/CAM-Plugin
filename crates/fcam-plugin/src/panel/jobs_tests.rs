@@ -157,6 +157,32 @@ fn the_panel_shows_the_job_its_setup_operations_and_tools_indented() {
 }
 
 #[test]
+fn output_uses_the_selected_setup_without_changing_the_active_setup() {
+    let mut app = platte();
+    run(&mut app, "setup", json!({"job":"Platte","name":"Other"})).unwrap();
+    let selected = RowRef::Setup { job: "Platte".into(), setup: "Aufspannung 1".into() }.id();
+    let out = press(&mut app, POST, &selected).unwrap();
+    assert_eq!(out["setup"], "Aufspannung 1");
+    assert_eq!(app.forms.last(), Some(&("job".into(), json!({"job":"Platte","setup":"Aufspannung 1","kind":"post"}))));
+    assert_eq!(crate::job::load(&mut app, "Platte").unwrap().current, "Other");
+    let before = app.storage.document.clone();
+    assert!(press(&mut app, POST, &RowRef::Tool { job: "Platte".into(), number: 1 }.id()).is_err());
+    assert!(run(&mut app, PREVIEW, json!({})).is_err());
+    assert_eq!(app.storage.document, before);
+}
+
+#[test]
+fn output_refuses_a_stale_operation_row_and_never_uses_its_old_number() {
+    let mut app = platte();
+    let old = app.row("1 Rectangle contour");
+    press(&mut app, REMOVE, &old).unwrap();
+    let before = app.forms.len();
+    assert!(press(&mut app, POST, &old).is_err());
+    assert!(press(&mut app, PREVIEW, &old).is_err());
+    assert_eq!(app.forms.len(), before);
+}
+
+#[test]
 fn moving_up_and_down_reorders_the_written_program_and_the_row_keeps_its_id() {
     let mut app = platte();
     let holes = app.row("2 Hole pattern");

@@ -30,6 +30,9 @@ impl Host for Fake {
         match command {
             "document.inspect" => Ok(json!({"name": "T", "bodies": self.bodies, "timeline": self.timeline})),
             "sketch.create" => {
+                if self.timeline.iter().any(|row| row["name"] == args["name"]) {
+                    return Err(EntryError::host(command, "another feature has this name"));
+                }
                 self.next_id += 1;
                 let id = self.next_id;
                 self.timeline.push(json!({"id": id, "name": args["name"], "type": "Sketch"}));
@@ -194,15 +197,17 @@ fn a_sketch_fcam_did_not_create_survives_every_preview() {
         host_with(json!([rect_op("Rectangle contour", false, 2.5)])).with_timeline(json!([{"id": 7, "name": "FCam Platte", "type": "Sketch"}]));
     let first = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
     assert_eq!(first["id"], json!(8), "the new sketch is the next id");
+    assert_eq!(first["sketch"], "FCam Platte (preview 2)");
     assert_eq!(first["kept"], json!([7]), "the user's sketch is named as kept");
-    assert!(first["note"].as_str().unwrap_or_default().contains("von Hand löschen"), "{first}");
+    assert!(first["kept_note"].as_str().unwrap_or_default().contains("Remove them manually"), "{first}");
+    assert!(first["note"].as_str().unwrap_or_default().contains("snapshot"), "{first}");
     assert!(host.calls.iter().all(|(c, a)| c != "timeline.delete" || a["feature"] != json!(7)));
     // The second call deletes exactly the first preview (8), not the user's sketch (7).
     let second = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
     let deletes: Vec<u64> = host.calls.iter().filter(|(c, _)| c == "timeline.delete").filter_map(|(_, a)| a["feature"].as_u64()).collect();
     assert_eq!(deletes, vec![8], "only the recorded preview went");
     assert_eq!(second["kept"], json!([7]));
-    assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(9));
+    assert_eq!(host.storage.document["previews"]["FCam Platte (preview 2)"], json!(9));
     assert_eq!(host.timeline.len(), 2, "the user's sketch and the new preview: {:?}", host.timeline);
 }
 
@@ -240,7 +245,7 @@ fn the_job_data_is_unchanged_after_a_preview() {
     let _ = preview_call(&mut host, json!({"job": "Platte"})).unwrap();
     assert_eq!(host.storage.document["jobs"], jobs, "the preview patches only its own key");
     assert_eq!(host.storage.document["previews"]["FCam Platte"], json!(2));
-    assert_eq!(host.storage.writes, 2, "one record per successful preview");
+    assert_eq!(host.storage.writes, 3, "replacement clears its old ownership before recording the new ID in the same host transaction");
 }
 
 #[test]
@@ -277,7 +282,163 @@ fn too_many_points_are_refused() {
     let mut host = host_with(json!([rect_op("Rectangle contour", false, 0.01)]));
     let e = preview_call(&mut host, json!({"job": "Platte"})).unwrap_err();
     assert_eq!(e.field, "number");
-    assert!(e.reason.contains("zu viele Punkte"), "{}", e.reason);
+    assert!(e.reason.contains("20,000 points"), "{}", e.reason);
+}
+
+#[test]
+fn chunk_seams_keep_every_segment_without_bridging_separate_runs() {
+    let mut host = host_with(json!([]));
+    let long: Vec<_> = (0..1001).map(|i| [f64::from(i), 2.0, -4.0]).collect();
+    let separate = vec![[2000.0, 3.0, -5.0], [2001.0, 3.0, -5.0]];
+    super::draw_chains(&mut host, 42, &[long.clone(), separate.clone()]).unwrap();
+    let chunks: Vec<Vec<[f64; 3]>> = host
+        .calls
+        .iter()
+        .map(|(command, args)| {
+            assert_eq!(command, "sketch.line3d");
+            assert_eq!(args["sketch"], 42);
+            serde_json::from_value(args["points"].clone()).unwrap()
+        })
+        .collect();
+    assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [500, 500, 3, 2]);
+    let segments: Vec<_> = chunks.iter().flat_map(|c| c.windows(2).map(|s| [s[0], s[1]])).collect();
+    let expected: Vec<_> = [long, separate].iter().flat_map(|c| c.windows(2).map(|s| [s[0], s[1]])).collect();
+    assert_eq!(segments, expected);
+}
+
+#[test]
+fn the_exact_point_budget_is_complete_and_the_next_point_is_refused() {
+    use fcam_core::{Move, Toolpath};
+    use solidcore_record::Vec3;
+    let mut moves = vec![Move::Rapid { to: Vec3::new(0.0, 0.0, -2.0) }];
+    moves.extend((1..super::MAX_POINTS).map(|i| Move::Feed { to: Vec3::new(i as f64, 0.0, -2.0), feed: 100.0 }));
+    let mut path = Toolpath::new(moves);
+    let mut chains = Vec::new();
+    let mut count = 0;
+    super::chains_of(&path, [0.0; 3], crate::turn::Orientation::PlusZ.into(), false, &mut chains, &mut count).unwrap();
+    assert_eq!(count, super::MAX_POINTS);
+    assert_eq!(chains.len(), 1);
+    assert_eq!(chains[0].first(), Some(&[0.0, 0.0, -2.0]));
+    assert_eq!(chains[0].last(), Some(&[19999.0, 0.0, -2.0]));
+    path.moves.push(Move::Feed { to: Vec3::new(20000.0, 0.0, -2.0), feed: 100.0 });
+    let error = super::chains_of(&path, [0.0; 3], crate::turn::Orientation::PlusZ.into(), false, &mut Vec::new(), &mut 0).unwrap_err();
+    assert_eq!(error.field, "number");
+}
+
+#[test]
+fn selected_preview_follows_the_operation_after_reorder_with_duplicate_names() {
+    use crate::panel::jobs;
+    let shallow = rect_op("Same", false, 5.0);
+    let mut deep = shallow.clone();
+    deep["params"]["depth"] = json!(8.0);
+    let mut host = host_with(json!([shallow, deep]));
+    let mut job = crate::job::load(&mut host, "Platte").unwrap();
+    crate::job::save(&mut host, &job).unwrap();
+    let rows = jobs::run(&mut host, jobs::REFRESH, json!({})).unwrap();
+    let row = rows["rows"].as_array().unwrap().iter().find(|r| r["name"] == "2 Same").unwrap()["id"].clone();
+    job.setups[0].operations.swap(0, 1);
+    let mut other = job.clone();
+    other.name = "Other job".into();
+    other.setups[0].operations[0].params["depth"] = json!(12.0);
+    crate::job::save(&mut host, &other).unwrap();
+    crate::job::save(&mut host, &job).unwrap();
+    let out = jobs::run(&mut host, jobs::PREVIEW, json!({"row":row})).unwrap();
+    assert_eq!(out["job"], "Platte");
+    assert_eq!(out["number"], 1);
+    assert_eq!(line3d_points(&host).iter().map(|p| p[2]).fold(f64::INFINITY, f64::min), -3.0, "zero Z5 minus depth 8");
+    job.setups[0].operations[0].skip = true;
+    crate::job::save(&mut host, &job).unwrap();
+    let kept = host.timeline.clone();
+    assert!(jobs::run(&mut host, jobs::PREVIEW, json!({"row":row})).is_err());
+    assert_eq!(host.timeline, kept);
+}
+
+#[test]
+fn an_explicit_setup_draws_the_same_cut_in_all_24_frames_without_changing_the_current_setup() {
+    use crate::turn::{Frame, Orientation::*};
+    let directions = [PlusX, MinusX, PlusY, MinusY, PlusZ, MinusZ];
+    let mut frames = 0;
+    for tool in directions {
+        for x in directions {
+            let Ok(frame) = Frame::new(tool, Some(x)) else { continue };
+            frames += 1;
+            let mut host = host_with(json!([rect_op("Same name", false, 2.5)]));
+            let mut job = crate::job::load(&mut host, "Platte").unwrap();
+            let current = job.current.clone();
+            let mut other = job.setups[0].clone();
+            other.name = "Other".into();
+            other.orientation = tool;
+            other.x_axis = Some(x);
+            other.zero.at = [50.0, 60.0, 70.0];
+            job.setups.push(other);
+            crate::job::save(&mut host, &job).unwrap();
+            let out = preview_call(&mut host, json!({"job":"Platte", "setup":"Other"})).unwrap();
+            assert_eq!(out["setup"], "Other");
+            assert_eq!(out["snapshot"], true);
+            assert_eq!(crate::job::load(&mut host, "Platte").unwrap().current, current);
+            let points: Vec<_> = line3d_points(&host).into_iter().map(|p| frame.to_setup([p[0] - 50.0, p[1] - 60.0, p[2] - 70.0])).collect();
+            for (axis, low, high) in [(0, -3.0, 43.0), (1, -3.0, 33.0)] {
+                assert!((points.iter().map(|p| p[axis]).fold(f64::INFINITY, f64::min) - low).abs() < 1e-8);
+                assert!((points.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max) - high).abs() < 1e-8);
+            }
+            assert!((points.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min) + 5.0).abs() < 1e-8);
+            assert!(points.iter().any(|p| (p[2] + 2.5).abs() < 1e-8));
+        }
+    }
+    assert_eq!(frames, 24);
+}
+
+#[test]
+fn removing_a_setup_preview_clears_all_its_snapshots_but_keeps_user_sketches() {
+    let mut host = host_with(json!([rect_op("Contour", false, 2.5)])).with_timeline(json!([{"id": 9, "name": "FCam Platte", "type": "Sketch"}]));
+    preview_call(&mut host, json!({"job":"Platte"})).unwrap();
+    preview_call(&mut host, json!({"job":"Platte", "number":1})).unwrap();
+    // Removal does not plan: it works even when the operation was subsequently broken.
+    let mut job = crate::job::load(&mut host, "Platte").unwrap();
+    job.setups[0].operations[0].params.insert("depth".into(), json!(-1));
+    crate::job::save(&mut host, &job).unwrap();
+    let out = preview_call(&mut host, json!({"job":"Platte","action":"remove"})).unwrap();
+    assert_eq!(out["removed"], 2);
+    assert_eq!(host.timeline, vec![json!({"id":9,"name":"FCam Platte","type":"Sketch"})]);
+    assert_eq!(preview_call(&mut host, json!({"job":"Platte","action":"remove"})).unwrap()["removed"], 0);
+}
+
+#[test]
+fn renaming_and_deleting_jobs_clean_only_their_recorded_snapshots() {
+    let mut host = host_with(json!([rect_op("Contour", false, 2.5)]));
+    let job = crate::job::load(&mut host, "Platte").unwrap();
+    crate::job::save(&mut host, &job).unwrap();
+    preview_call(&mut host, json!({"job":"Platte"})).unwrap();
+    crate::job::job(&mut host, serde_json::from_value(json!({"job":"Platte","kind":"rename_job","name":"Renamed"})).unwrap()).unwrap();
+    assert!(host.timeline.is_empty());
+    preview_call(&mut host, json!({"job":"Renamed"})).unwrap();
+    crate::job::job(&mut host, serde_json::from_value(json!({"job":"Renamed","kind":"delete"})).unwrap()).unwrap();
+    assert!(host.timeline.is_empty());
+}
+
+#[test]
+fn colliding_preview_names_never_transfer_snapshot_ownership() {
+    let mut host = host_with(json!([rect_op("Contour", false, 2.5)]));
+    let mut first = crate::job::load(&mut host, "Platte").unwrap();
+    first.name = "A".into();
+    first.setups[0].name = "B".into();
+    first.current = "B".into();
+    let mut sibling = first.setups[0].clone();
+    sibling.name = "C".into();
+    first.setups.push(sibling);
+    crate::job::save(&mut host, &first).unwrap();
+    let mut second = first.clone();
+    second.name = "A B".into();
+    second.setups.truncate(1);
+    crate::job::save(&mut host, &second).unwrap();
+    let a = preview_call(&mut host, json!({"job":"A"})).unwrap();
+    let b = preview_call(&mut host, json!({"job":"A B"})).unwrap();
+    assert_eq!(a["sketch"], "FCam A B");
+    assert_eq!(b["sketch"], "FCam A B (preview 2)");
+    assert_eq!(host.timeline.len(), 2);
+    preview_call(&mut host, json!({"job":"A","action":"remove"})).unwrap();
+    assert_eq!(host.timeline.len(), 1);
+    assert_eq!(host.timeline[0]["id"], b["id"]);
 }
 
 #[test]

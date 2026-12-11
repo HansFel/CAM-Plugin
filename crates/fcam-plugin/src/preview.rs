@@ -1,23 +1,22 @@
 //! `preview`: draw a job's planned toolpaths into the model as a 3D sketch.
 //!
-//! Plugins get viewport overlays only with a later plugin phase, but SolidCraft v0.43.0 can already
-//! draw 3D curves in a sketch with 3D on (`sketch.line3d`, `sketch.arc3d`). So this edit entry
-//! draws the job's toolpaths as one new sketch per call, named `FCam <job>` (or `FCam <job> <n>`
-//! for one operation). Work coordinates go back to model coordinates by adding the setup's zero.
+//! The current host draws these paths with `sketch.line3d`, not a transient viewport overlay.
+//! This edit entry creates or replaces a saved snapshot of an explicit setup or operation.
+//! Work coordinates return to model coordinates through the setup frame and resolved zero.
 //! Feed moves become polylines, split into chains at every rapid; arcs become polylines within
 //! 0.01 mm (`Toolpath::points`), which keeps one code path for chains and splitting — the chord
 //! error is far below what is drawn. With `rapids` the rapid moves are drawn too.
 //!
 //! FCam deletes only sketches it created itself: the feature id `sketch.create` returns is
-//! recorded in FCam's design document (`{"previews": {"<preview name>": <id>}}`, a separate key
-//! from the jobs) and the next call deletes that id and nothing else. A sketch of the same name
+//! recorded with its job/setup/operation context in `preview_snapshots`. The legacy `previews`
+//! name-to-ID map remains readable; neither map infers ownership from name prefixes. A same-name
 //! that FCam did not record — one the user made or named that way, or a preview from FCam 0.17
 //! before the record existed — is left standing and named in the reply. The record and the
 //! deletion are in the same transaction as the drawing; the host commits it only when the entry
 //! succeeds, so a refused call changes nothing.
 
 use fcam_core::{Move, Program, SimReport, ToolKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
@@ -35,6 +34,23 @@ const ARC_TOLERANCE: f64 = 0.01;
 /// The key of FCam's preview records in the design document: `<preview name>` -> feature id.
 /// Separate from the job's `jobs` key, so `job::save` and the preview never overwrite each other.
 const PREVIEWS: &str = "previews";
+/// Context belongs to the feature ID, not its editable display name.
+const SNAPSHOTS: &str = "preview_snapshots";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Snapshot {
+    job: String,
+    setup: String,
+    number: Option<usize>,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum PreviewAction {
+    #[default]
+    Show,
+    Remove,
+}
 
 /// `preview`: the job's toolpaths drawn as a 3D sketch in the model.
 #[derive(Deserialize)]
@@ -43,6 +59,11 @@ pub(crate) struct PreviewInput {
     /// The job to show; by default `job`.
     #[serde(default = "default_job")]
     job: String,
+    /// Omitted: the current setup. Viewing another setup does not make it current.
+    #[serde(default)]
+    setup: Option<String>,
+    #[serde(default)]
+    action: PreviewAction,
     /// One operation, counted from 1; by default every operation that is not skipped.
     number: Option<usize>,
     /// Draw the rapid moves too; by default only the moves at feed.
@@ -59,8 +80,21 @@ fn default_job() -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value, EntryError> {
     let job = job::load(host, &input.job)?;
-    // The current setup's operations: the ones the job's list shows first.
-    let setup = job.current()?;
+    let index = job.setup_index(input.setup.as_deref())?;
+    let setup = &job.setups[index];
+    let snapshot = Snapshot { job: job.name.clone(), setup: setup.name.clone(), number: input.number };
+    let job_name = if job.setups.len() > 1 { format!("{} {}", job.name, setup.name) } else { job.name.clone() };
+    let name = match input.number {
+        Some(n) => format!("FCam {job_name} {n}"),
+        None => format!("FCam {job_name}"),
+    };
+    if input.action == PreviewAction::Remove {
+        let removed =
+            remove_matching(host, |s| s.job == snapshot.job && s.setup == snapshot.setup && (input.number.is_none() || s.number == input.number))?;
+        // Legacy records contain only a display name and ID. Never infer ownership by prefix.
+        let legacy = remove_legacy(host, &name)?;
+        return Ok(json!({"job": job.name, "setup": setup.name, "removed": removed + legacy}));
+    }
     let ops = &setup.operations;
     let chosen: Vec<(usize, &OperationRecord)> = match input.number {
         Some(n) => {
@@ -86,7 +120,6 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
 
     // Plan every chosen operation against the current model, as the job's post does.
     // The zero as the post finds it, a zero on the stock box included.
-    let index = job.setups.iter().position(|s| std::ptr::eq(s, setup)).unwrap_or(0);
     let zero = job::setup_zero(host, &job, index)?;
     let mut chains: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut points = 0usize;
@@ -100,17 +133,24 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         }
     }
     if points > MAX_POINTS {
-        return Err(refuse("number", "zu viele Punkte; einzelne Bearbeitung zeigen"));
+        return Err(point_limit());
     }
 
     // One new sketch per call, on XY, 3D on; only an earlier preview FCam recorded goes first. A
     // job with several setups names the setup too.
-    let job_name = if job.setups.len() > 1 { format!("{} {}", job.name, setup.name) } else { job.name.clone() };
-    let name = match input.number {
-        Some(n) => format!("FCam {job_name} {n}"),
-        None => format!("FCam {job_name}"),
-    };
-    let (replaced, kept) = replace_own(host, &name)?;
+    let replaced = remove_matching(host, |s| s.job == snapshot.job && s.setup == snapshot.setup && s.number == snapshot.number)?
+        + remove_legacy(host, &name)?
+        > 0;
+    let inspected = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
+    let kept: Vec<u64> =
+        inspected["timeline"].as_array().into_iter().flatten().filter(|row| row["name"] == name).filter_map(|row| row["id"].as_u64()).collect();
+    let requested_name = name;
+    let mut name = requested_name.clone();
+    let mut suffix = 2;
+    while inspected["timeline"].as_array().into_iter().flatten().any(|row| row["name"] == name) {
+        name = format!("{requested_name} (preview {suffix})");
+        suffix += 1;
+    }
     let created = host.run("sketch.create", json!({"plane": "XY", "name": name, "project_edges": false}))?;
     let id = created
         .get("sketch")
@@ -118,64 +158,94 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         .ok_or_else(|| EntryError::host("sketch.create", "its reply has no `sketch` (the new feature's id)"))?;
     // `sketch.options` acts on the sketch just created and takes no sketch field.
     host.run("sketch.options", json!({"sketch_3d": true}))?;
-    for chain in &chains {
-        let mut start = 0;
-        while start + 1 < chain.len() {
-            let end = (start + MAX_LINE_POINTS).min(chain.len());
-            host.run("sketch.line3d", json!({"sketch": name, "points": &chain[start..end]}))?;
-            // Overlap one point, so the chunks join into one polyline.
-            start = end - 1;
-        }
-    }
+    draw_chains(host, id, &chains)?;
     host.run("sketch.finish", json!({}))?;
     // Record what FCam created, in the same transaction: the next call replaces exactly this id.
-    host.run("storage.patch", json!({"patch": {PREVIEWS: {name.clone(): id}}}))?;
-    let mut reply = json!({"sketch": name, "id": id, "operations": chosen.len(), "chains": chains.len(), "points": points});
+    host.run("storage.patch", json!({"patch": {PREVIEWS: {name.clone(): id}, SNAPSHOTS: {id.to_string(): snapshot}}}))?;
+    let mut reply = json!({"sketch": name, "id": id, "job": job.name, "setup": setup.name,
+        "number": input.number, "snapshot": true, "operations": chosen.len(), "chains": chains.len(), "points": points,
+        "note": "Preview sketch: a snapshot of planned tool-centre paths. Recreate it after changing the model, setup or tools. Use FCam-Fenster for simulation."});
     if replaced {
         reply["replaced"] = json!(true);
     }
     if !kept.is_empty() {
         reply["kept"] = json!(kept);
-        reply["note"] = json!(if kept.len() == 1 {
-            format!(
-                "`{name}` bleibt stehen: diesen Sketch hat FCam nicht angelegt (etwa eine Vorschau aus FCam 0.17); er lässt sich von Hand löschen"
-            )
-        } else {
-            format!(
-                "{} Sketches namens `{name}` bleiben stehen: FCam hat sie nicht angelegt (etwa Vorschauen aus FCam 0.17); sie lassen sich von Hand löschen",
-                kept.len()
-            )
-        });
+        reply["kept_note"] = json!(format!(
+            "{} existing features named `{requested_name}` were kept because they are not owned by this preview. Remove them manually if no longer needed.",
+            kept.len()
+        ));
     }
     Ok(reply)
 }
 
-/// Deletes the sketch a previous call recorded for `name` — and only that one. Returns whether
-/// such a sketch was there to delete, and the ids of same-named features FCam did not create (a
-/// user sketch, or a preview from FCam 0.17 before the record existed); those stay.
-fn replace_own(host: &mut dyn Host, name: &str) -> Result<(bool, Vec<u64>), EntryError> {
-    let document = job::read_document(host)?;
-    let own = document.get(PREVIEWS).and_then(Value::as_object).and_then(|previews| previews.get(name)).and_then(Value::as_u64);
-    let inspected: Value = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
-    let rows: &[Value] = inspected.get("timeline").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    // The record is the proof of ownership: the id is deleted even if it was renamed since, and a
-    // same-named feature FCam did not record is only listed. A recorded id the design no longer
-    // has is dropped — the patch below writes the new one under the same name.
-    let mut listed = false;
-    let mut kept = Vec::new();
-    for row in rows {
-        let Some(id) = row.get("id").and_then(Value::as_u64) else { continue };
-        if own == Some(id) {
-            listed = true;
-        } else if row.get("name").and_then(Value::as_str) == Some(name) {
-            kept.push(id);
+fn draw_chains(host: &mut dyn Host, sketch: u64, chains: &[Vec<[f64; 3]>]) -> Result<(), EntryError> {
+    for chain in chains {
+        let mut start = 0;
+        while start + 1 < chain.len() {
+            let end = (start + MAX_LINE_POINTS).min(chain.len());
+            // Use the returned ID: a user sketch can have exactly the same display name.
+            host.run("sketch.line3d", json!({"sketch": sketch, "points": &chain[start..end]}))?;
+            // Overlap one point, so the chunks join into one polyline.
+            start = end - 1;
         }
     }
-    let replaced = own.is_some() && listed;
-    if let Some(id) = own.filter(|_| replaced) {
-        host.run("timeline.delete", json!({"feature": id}))?;
+    Ok(())
+}
+
+/// Deletes only the recorded legacy ID for this exact name, unless newer context owns that ID.
+/// Returns the number of existing features removed; unrecorded same-name sketches stay.
+fn remove_legacy(host: &mut dyn Host, name: &str) -> Result<usize, EntryError> {
+    let document = job::read_document(host)?;
+    let own = document.get(PREVIEWS).and_then(Value::as_object).and_then(|previews| previews.get(name)).and_then(Value::as_u64);
+    let Some(id) = own.filter(|id| document[SNAPSHOTS].get(id.to_string()).is_none()) else { return Ok(0) };
+    remove_ids(host, &document, &[id])
+}
+
+fn remove_matching(host: &mut dyn Host, matches: impl Fn(&Snapshot) -> bool) -> Result<usize, EntryError> {
+    let document = job::read_document(host)?;
+    let ids: Vec<u64> = document[SNAPSHOTS]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, value)| {
+            let snapshot: Snapshot = serde_json::from_value(value.clone()).ok()?;
+            matches(&snapshot).then(|| id.parse().ok()).flatten()
+        })
+        .collect();
+    remove_ids(host, &document, &ids)
+}
+
+/// Cleanup is part of the owning job/setup edit and its undo transaction. Legacy records without
+/// context are left for explicit removal by their recorded name; no prefix guesses are safe.
+pub(crate) fn clear_context(host: &mut dyn Host, job: &str, setup: Option<&str>) -> Result<usize, EntryError> {
+    remove_matching(host, |s| s.job == job && setup.is_none_or(|name| s.setup == name))
+}
+
+fn remove_ids(host: &mut dyn Host, document: &Value, ids: &[u64]) -> Result<usize, EntryError> {
+    if ids.is_empty() {
+        return Ok(0);
     }
-    Ok((replaced, kept))
+    let inspected = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
+    let mut removed = 0;
+    let mut patch = json!({});
+    for id in ids {
+        if inspected["timeline"].as_array().into_iter().flatten().any(|row| row["id"].as_u64() == Some(*id)) {
+            host.run("timeline.delete", json!({"feature": id}))?;
+            removed += 1;
+        }
+        patch[SNAPSHOTS][id.to_string()] = Value::Null;
+        for (name, value) in document[PREVIEWS].as_object().into_iter().flatten() {
+            if value.as_u64() == Some(*id) {
+                patch[PREVIEWS][name] = Value::Null;
+            }
+        }
+    }
+    host.run("storage.patch", json!({"patch": patch}))?;
+    Ok(removed)
+}
+
+fn point_limit() -> EntryError {
+    refuse("number", "Preview exceeds 20,000 points; select one operation or use FCam-Fenster. No partial preview was created.")
 }
 
 /// The path's points as chains in model coordinates, split at every rapid. `points` counts all
@@ -188,7 +258,7 @@ fn chains_of(
     chains: &mut Vec<Vec<[f64; 3]>>,
     points: &mut usize,
 ) -> Result<(), EntryError> {
-    let pts = path.checked_points(ARC_TOLERANCE, MAX_POINTS).map_err(|_| refuse("number", "zu viele Punkte; einzelne Bearbeitung zeigen"))?;
+    let pts = path.checked_points(ARC_TOLERANCE, MAX_POINTS).map_err(|_| point_limit())?;
     let mut i = 0;
     while i < pts.len() {
         let cutting = pts[i].1;

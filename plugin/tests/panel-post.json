@@ -1,0 +1,13 @@
+{
+  "entry": "job",
+  "description": "No selection leaves the design unchanged and explains what to select.",
+  "design": "fixtures/platte-kontur.sc",
+  "params": {
+    "panel": "jobs",
+    "event": "press",
+    "path": "job"
+  },
+  "expect": {
+    "error": "invalid_input"
+  }
+}
