@@ -1995,3 +1995,122 @@ fn prerequisite_codes_match_their_english_fallback_and_effective_tool() {
     assert_eq!(detail["actual"], "flat_endmill");
     assert!(detail["expected"].as_array().unwrap().contains(&json!("drill")));
 }
+
+/// The posted program's motion blocks in order: (G number, target X/Y/Z, arc centre I/J when
+/// given, modal feed F), with modal G and modal position tracked, as a controller reads them.
+fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>, Option<f64>)> {
+    let mut g = 0u8;
+    let mut pos = [0.0; 3];
+    let mut feed = None;
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.trim_start();
+        if line.starts_with('(') || line.starts_with(';') || line.is_empty() {
+            continue;
+        }
+        let word = |letter: char| -> Option<f64> { line.split_whitespace().find_map(|w| w.strip_prefix(letter)?.parse::<f64>().ok()) };
+        if let Some(gv) = word('G') {
+            let v = gv as u8;
+            if (0..=4).contains(&v) {
+                g = v;
+            }
+        }
+        if let Some(f) = word('F') {
+            feed = Some(f);
+        }
+        let ij = match (word('I'), word('J')) {
+            (Some(i), Some(j)) => Some((i, j)),
+            _ => None,
+        };
+        for (a, letter) in [(0, 'X'), (1, 'Y'), (2, 'Z')] {
+            if let Some(v) = word(letter) {
+                pos[a] = v;
+            }
+        }
+        if (0..=3).contains(&g) && line.split_whitespace().any(|w| "XYZIJ".contains(w.chars().next().unwrap_or(' '))) {
+            out.push((g, pos, ij, feed));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
+    // DATA-01 proof: plan_setup's ordered moves (rapid/feed/arc with target and centre) are
+    // exactly the posted program's G0/G1/G2/G3 blocks, in order.
+    let mut folder = platte();
+    let tool = json!({"job": "Platte", "number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000});
+    run(&mut folder, "tool", tool).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "stepdown": 2.5, "depth": 5}))).unwrap();
+    let job = super::load(&mut folder, "Platte").unwrap();
+    let planned = super::plan_setup(&mut folder, &job, 0).unwrap();
+
+    // The planned moves in order, with kind, target, arc centre and feed.
+    let mut moves: Vec<(char, [f64; 3], Option<[f64; 2]>, Option<f64>)> = Vec::new();
+    for op in &planned.operations {
+        let planned_op = op.result.as_ref().unwrap().as_ref().unwrap();
+        for o in &planned_op.program.operations {
+            let mut from = [0.0; 3];
+            for m in &o.path.moves {
+                match m {
+                    fcam_core::Move::Rapid { to } => moves.push(('R', [to.x, to.y, to.z], None, None)),
+                    fcam_core::Move::Feed { to, feed } => moves.push(('F', [to.x, to.y, to.z], None, Some(*feed))),
+                    fcam_core::Move::Arc { to, center, ccw, feed } => {
+                        moves.push((if *ccw { 'A' } else { 'a' }, [to.x, to.y, to.z], Some([center.x, center.y]), Some(*feed)))
+                    }
+                    fcam_core::Move::Dwell { .. } => moves.push(('D', from, None, None)),
+                }
+                if let Some(t) = m.target() {
+                    from = [t.x, t.y, t.z];
+                }
+            }
+        }
+    }
+    assert!(
+        moves.iter().any(|m| m.0 == 'R') && moves.iter().any(|m| m.0 == 'F') && moves.iter().any(|m| m.0 == 'A' || m.0 == 'a'),
+        "rapids, feeds and arcs: {moves:?}"
+    );
+
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let blocks = motion_blocks(&lines(&posted));
+    // The post opens with a rapid to the program's start from the machine origin; align there.
+    let first = moves[0].1;
+    let start = blocks
+        .iter()
+        .position(|(g, t, _, _)| *g == 0 && (0..3).all(|a| (t[a] - first[a]).abs() < 0.001))
+        .unwrap_or_else(|| panic!("no posted block at the first planned move {first:?}: {blocks:?}"));
+    let blocks = &blocks[start..];
+    assert_eq!(blocks.len(), moves.len(), "one posted motion block per planned move, in order:\n{blocks:?}\n{moves:?}");
+    let mut prev = [0.0; 3];
+    for (block, m) in blocks.iter().zip(&moves) {
+        let (g, target, ij, posted_feed) = block;
+        let (kind, mtarget, center, feed) = m;
+        let expected_g = match kind {
+            'R' => 0,
+            'F' => 1,
+            'A' => 3,
+            'a' => 2,
+            _ => continue,
+        };
+        assert_eq!(*g, expected_g, "move {m:?} posted as G{g}");
+        for a in 0..3 {
+            assert!((target[a] - mtarget[a]).abs() < 0.001, "G{g} axis {a}: posted {} planned {}", target[a], mtarget[a]);
+        }
+        if let (Some(ij), Some(c)) = (ij, center) {
+            // I/J are the arc centre relative to the move's start, as the post writes them.
+            assert!(
+                (prev[0] + ij.0 - c[0]).abs() < 0.001 && (prev[1] + ij.1 - c[1]).abs() < 0.001,
+                "arc centre: I{}/J{} from {:?} vs {c:?}",
+                ij.0,
+                ij.1,
+                prev
+            );
+        }
+        if let Some(feed) = feed {
+            // The post writes the feed in its own decimals (one here), so allow the rounding.
+            let posted = posted_feed.unwrap_or_else(|| panic!("move {m:?} has no posted feed in its block"));
+            assert!((posted - feed).abs() <= 0.05 + 1e-9, "feed: posted {posted} planned {feed} for {m:?}");
+        }
+        prev = *target;
+    }
+}

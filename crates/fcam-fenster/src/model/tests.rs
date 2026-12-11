@@ -259,6 +259,45 @@ fn the_paths_of_fcam_028_are_read_with_the_tree() {
 }
 
 #[test]
+fn the_paths_contract_and_design_revision_are_checked_before_drawing() {
+    let paths = |contract: Value, design: Value| {
+        json!({"data": {"format": "fcam-overview", "version": 1,
+            "design": {"document_id": "d1", "revision": 7}, "jobs": [],
+            "paths": {"contract": contract, "design": design, "job": "Platte",
+                "operations": [{"number": 1, "name": "Kontur",
+                    "runs": [{"rapid": true, "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]}]}]}}})
+    };
+    // The contract this window reads and the tree's own revision: drawn.
+    let o = parse(&paths(json!({"name": PATHS_CONTRACT, "version": PATHS_VERSION}), json!({"document_id": "d1", "revision": 7}))).unwrap();
+    let shown = o.paths.unwrap();
+    assert!(shown.contract.is_some() && shown.operations.len() == 1 && shown.error.is_none(), "{shown:?}");
+    // A newer contract is refused, and its possibly changed fields are not drawn.
+    let o = parse(&paths(json!({"name": PATHS_CONTRACT, "version": PATHS_VERSION + 1}), json!({"document_id": "d1", "revision": 7}))).unwrap();
+    let refused = o.paths.unwrap();
+    assert!(refused.error.as_deref().is_some_and(|e| e.contains("newer FCam")), "{refused:?}");
+    assert!(refused.operations.is_empty() && refused.simulation.is_none());
+    // An unknown contract name is refused too.
+    let o = parse(&paths(json!({"name": "something-else", "version": 1}), json!({"document_id": "d1", "revision": 7}))).unwrap();
+    assert!(o.paths.unwrap().error.as_deref().is_some_and(|e| e.contains("unknown format")));
+    // A paths payload planned from another revision is not shown as current.
+    let o = parse(&paths(json!({"name": PATHS_CONTRACT, "version": 1}), json!({"document_id": "d1", "revision": 6}))).unwrap();
+    let stale = o.paths.unwrap();
+    assert!(stale.error.as_deref().is_some_and(|e| e.contains("different design revisions")), "{stale:?}");
+    assert!(stale.operations.is_empty());
+}
+
+#[test]
+fn paths_replies_without_a_contract_still_read_as_before() {
+    // Migration: an older FCam gives no contract; the fields this window already knows stay readable.
+    let old = json!({"data": {"format": "fcam-overview", "version": 1, "jobs": [],
+        "paths": {"job": "Platte", "operations": [{"number": 1, "name": "Kontur",
+            "runs": [{"rapid": true, "points": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]}]}]}}});
+    let paths = parse(&old).unwrap().paths.unwrap();
+    assert!(paths.contract.is_none() && paths.error.is_none());
+    assert_eq!(paths.operations[0].runs[0].points.len(), 2);
+}
+
+#[test]
 fn the_overview_asks_for_the_paths_only_while_they_are_shown() {
     use crate::worker::{PathsFor, overview_params};
     assert_eq!(overview_params(None, false), json!({"data": true}));

@@ -4,6 +4,16 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.57.2 — Integrated planning, display and prerequisite corrections
+
+This version combines the DATA-01 follow-up with the prerequisite and simulation corrections.
+Sketch previews, the window view and posted programs share the same ordered planning result;
+tests compare motion targets, rapid/feed/arc kinds, arc centres and feed rates. The window
+validates the display contract and design revision, and display point/byte limits remain
+independent of exact stock simulation. Machine tool sets and localized setup/operation
+diagnostics retain the 0.57.1 corrections. Both sets of regression tests are included, and
+the plugin and FCam-Fenster are built together as a matching 0.57.2 pair.
+
 ## 0.57.1 — Correct prerequisite and simulation status
 
 Reaching the toolpath display limit no longer marks an otherwise fully planned stock simulation
@@ -27,7 +37,13 @@ overview lists per-setup problems (unknown machine, no or all-skipped operations
 per-operation problem (missing or incompatible tool). The motion planner and posts are unchanged:
 the existing motion and read-back tests pass unmodified, and new tests pin that the seam, the
 sketch preview and the window view represent the same planned moves within their declared display
-errors.
+errors. The sketch preview plans through the same seam as well, so sketch, window and post all
+show the same moves; the paths reply names its display contract (`fcam-paths` version 1) and the
+design revision it was planned from, and enforces a byte budget (768 KiB of moves) next to the
+point budget, omitting an operation with an error when either is exceeded. The window checks the
+contract's name and version and that the paths' design revision matches the tree's before drawing;
+an older reply without a contract stays readable. A drawing omitted by a display budget no longer
+marks the exact simulation incomplete.
 
 ## 0.56.0 — Context-aware preview and program snapshots
 
