@@ -1962,10 +1962,11 @@ fn the_overview_names_missing_prerequisites_on_the_setup_and_the_operation() {
 }
 
 /// The posted program's motion blocks in order: (G number, target X/Y/Z, arc centre I/J when
-/// given), with modal G and modal position tracked, as a controller reads them.
-fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>)> {
+/// given, modal feed F), with modal G and modal position tracked, as a controller reads them.
+fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>, Option<f64>)> {
     let mut g = 0u8;
     let mut pos = [0.0; 3];
+    let mut feed = None;
     let mut out = Vec::new();
     for line in lines {
         let line = line.trim_start();
@@ -1979,6 +1980,9 @@ fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>)> {
                 g = v;
             }
         }
+        if let Some(f) = word('F') {
+            feed = Some(f);
+        }
         let ij = match (word('I'), word('J')) {
             (Some(i), Some(j)) => Some((i, j)),
             _ => None,
@@ -1989,7 +1993,7 @@ fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>)> {
             }
         }
         if (0..=3).contains(&g) && line.split_whitespace().any(|w| "XYZIJ".contains(w.chars().next().unwrap_or(' '))) {
-            out.push((g, pos, ij));
+            out.push((g, pos, ij, feed));
         }
     }
     out
@@ -2006,20 +2010,20 @@ fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
     let job = super::load(&mut folder, "Platte").unwrap();
     let planned = super::plan_setup(&mut folder, &job, 0).unwrap();
 
-    // The planned moves in order, with kind, target and arc centre.
-    let mut moves: Vec<(char, [f64; 3], Option<[f64; 2]>)> = Vec::new();
+    // The planned moves in order, with kind, target, arc centre and feed.
+    let mut moves: Vec<(char, [f64; 3], Option<[f64; 2]>, Option<f64>)> = Vec::new();
     for op in &planned.operations {
         let planned_op = op.result.as_ref().unwrap().as_ref().unwrap();
         for o in &planned_op.program.operations {
             let mut from = [0.0; 3];
             for m in &o.path.moves {
                 match m {
-                    fcam_core::Move::Rapid { to } => moves.push(('R', [to.x, to.y, to.z], None)),
-                    fcam_core::Move::Feed { to, .. } => moves.push(('F', [to.x, to.y, to.z], None)),
-                    fcam_core::Move::Arc { to, center, ccw, .. } => {
-                        moves.push((if *ccw { 'A' } else { 'a' }, [to.x, to.y, to.z], Some([center.x, center.y])))
+                    fcam_core::Move::Rapid { to } => moves.push(('R', [to.x, to.y, to.z], None, None)),
+                    fcam_core::Move::Feed { to, feed } => moves.push(('F', [to.x, to.y, to.z], None, Some(*feed))),
+                    fcam_core::Move::Arc { to, center, ccw, feed } => {
+                        moves.push((if *ccw { 'A' } else { 'a' }, [to.x, to.y, to.z], Some([center.x, center.y]), Some(*feed)))
                     }
-                    fcam_core::Move::Dwell { .. } => moves.push(('D', from, None)),
+                    fcam_core::Move::Dwell { .. } => moves.push(('D', from, None, None)),
                 }
                 if let Some(t) = m.target() {
                     from = [t.x, t.y, t.z];
@@ -2038,14 +2042,14 @@ fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
     let first = moves[0].1;
     let start = blocks
         .iter()
-        .position(|(g, t, _)| *g == 0 && (0..3).all(|a| (t[a] - first[a]).abs() < 0.001))
+        .position(|(g, t, _, _)| *g == 0 && (0..3).all(|a| (t[a] - first[a]).abs() < 0.001))
         .unwrap_or_else(|| panic!("no posted block at the first planned move {first:?}: {blocks:?}"));
     let blocks = &blocks[start..];
     assert_eq!(blocks.len(), moves.len(), "one posted motion block per planned move, in order:\n{blocks:?}\n{moves:?}");
     let mut prev = [0.0; 3];
     for (block, m) in blocks.iter().zip(&moves) {
-        let (g, target, ij) = block;
-        let (kind, mtarget, center) = m;
+        let (g, target, ij, posted_feed) = block;
+        let (kind, mtarget, center, feed) = m;
         let expected_g = match kind {
             'R' => 0,
             'F' => 1,
@@ -2066,6 +2070,11 @@ fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
                 ij.1,
                 prev
             );
+        }
+        if let Some(feed) = feed {
+            // The post writes the feed in its own decimals (one here), so allow the rounding.
+            let posted = posted_feed.unwrap_or_else(|| panic!("move {m:?} has no posted feed in its block"));
+            assert!((posted - feed).abs() <= 0.05 + 1e-9, "feed: posted {posted} planned {feed} for {m:?}");
         }
         prev = *target;
     }

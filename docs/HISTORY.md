@@ -19,7 +19,10 @@ sketch preview and the window view represent the same planned moves within their
 errors. The sketch preview plans through the same seam as well, so sketch, window and post all
 show the same moves; the paths reply names its display contract (`fcam-paths` version 1) and the
 design revision it was planned from, and enforces a byte budget (768 KiB of moves) next to the
-point budget, omitting an operation with an error when either is exceeded.
+point budget, omitting an operation with an error when either is exceeded. The window checks the
+contract's name and version and that the paths' design revision matches the tree's before drawing;
+an older reply without a contract stays readable. A drawing omitted by a display budget no longer
+marks the exact simulation incomplete.
 
 ## 0.56.0 — Context-aware preview and program snapshots
 

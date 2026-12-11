@@ -325,10 +325,17 @@ pub(crate) struct PathsRequest {
 /// setup's frame with its zero at 0, as the program is written), every operation in order with
 /// its runs of moves, each run at feed or rapid. It is data and never fails the overview: a job
 /// or setup that is not there says so in `error`, and an operation that does not plan says why
-/// in its own place, so the others still show. Over [`MAX_VIEW_POINTS`] the remaining operations
-/// say so instead of their runs.
+/// in its own place, so the others still show. Over [`MAX_VIEW_POINTS`] or [`MAX_VIEW_BYTES`] the
+/// remaining operations say so instead of their runs, while the exact plans are still simulated:
+/// the drawing budget and simulation completeness are independent (DATA-01).
 pub(crate) fn paths_data(host: &mut dyn Host, request: &PathsRequest) -> Value {
-    match paths_of(host, request) {
+    paths_data_with(host, request, MAX_VIEW_POINTS, MAX_VIEW_BYTES)
+}
+
+/// [`paths_data`] with explicit display budgets, so a test can reach the limits without building
+/// a payload of megabytes.
+fn paths_data_with(host: &mut dyn Host, request: &PathsRequest, max_points: usize, max_bytes: usize) -> Value {
+    match paths_of(host, request, max_points, max_bytes) {
         Ok(value) => value,
         Err(e) => json!({"job": request.job, "setup": request.setup, "error": e.reason}),
     }
@@ -365,7 +372,7 @@ struct DisplayOperation {
     runs: Option<Vec<Run>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bytes: Option<usize>,
-    /// `Some(false)` when the operation's runs were omitted (over the point budget).
+    /// `Some(false)` when the operation's runs were omitted (over a display budget).
     #[serde(skip_serializing_if = "Option::is_none")]
     complete: Option<bool>,
 }
@@ -409,7 +416,7 @@ struct PathsData {
     simulation: Option<Value>,
 }
 
-fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryError> {
+fn paths_of(host: &mut dyn Host, request: &PathsRequest, max_points: usize, max_bytes: usize) -> Result<Value, EntryError> {
     let job = job::load(host, &request.job)?;
     let s = job.setup_index(request.setup.as_deref())?;
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
@@ -424,11 +431,13 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     };
     let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.frame())).unwrap_or(Value::Null);
     let design = host.design_token();
-    let mut left = MAX_VIEW_POINTS;
-    let mut bytes_left = MAX_VIEW_BYTES;
+    let mut points_left = max_points;
+    let mut bytes_left = max_bytes;
     let mut operations: Vec<DisplayOperation> = Vec::new();
     let mut planned_operations = Vec::new();
-    let mut incomplete = false;
+    // Only a failed exact plan makes the simulation incomplete. A drawing the display budget
+    // omitted still has its exact plan simulated (DATA-01).
+    let mut plan_incomplete = false;
     for op in &planned_setup.operations {
         let number = op.number;
         if op.skip {
@@ -446,7 +455,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         }
         match &op.result {
             Some(Err(e)) => {
-                incomplete = true;
+                plan_incomplete = true;
                 operations.push(DisplayOperation {
                     number,
                     name: op.name.clone(),
@@ -464,26 +473,27 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                 let mut over = None;
                 for o in &planned.program.operations {
                     tools.push(ToolRef { number: o.tool.number, diameter: o.tool.diameter });
-                    match o.path.checked_points(VIEW_TOLERANCE, left) {
+                    match o.path.checked_points(VIEW_TOLERANCE, points_left) {
                         Ok(points) => {
-                            left = left.saturating_sub(points.len());
+                            points_left = points_left.saturating_sub(points.len());
                             runs.extend(runs_of(&points));
                         }
                         Err(_) => {
-                            over = Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})"));
-                            left = 0;
+                            over = Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {max_points})"));
+                            points_left = 0;
                             break;
                         }
                     }
                 }
-                // Byte-limit semantics (DATA-01): the moves payload stays within
-                // MAX_VIEW_BYTES encoded bytes; an operation that would pass it is omitted
-                // with an error, exactly like one over the point budget.
+                // Byte-limit semantics (DATA-01): count the encoded moves, not just points. An
+                // operation that would pass the budget is omitted with an error, and the rest of
+                // the drawing follows the same exhausted budget, like the point budget.
                 let mut bytes = 0;
                 if over.is_none() {
                     bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
                     if bytes_left < bytes {
-                        over = Some(format!("zu viele Bytes für die Ansicht (zusammen höchstens {MAX_VIEW_BYTES})"));
+                        over = Some(format!("zu viele Bytes für die Ansicht (zusammen höchstens {max_bytes})"));
+                        bytes_left = 0;
                     }
                 }
                 let too_many = over.is_some();
@@ -493,10 +503,8 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                     bytes_left -= bytes;
                     (None, Some(runs), Some(bytes))
                 };
-                if too_many {
-                    incomplete = true;
-                }
                 if request.simulate {
+                    // The exact plans are simulated whether or not their drawing was omitted.
                     planned_operations.push((number, op.name.clone(), planned.program.clone()));
                 }
                 operations.push(DisplayOperation {
@@ -510,12 +518,12 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                     complete: Some(!too_many),
                 });
             }
-            None => {}
+            None => plan_incomplete = true,
         }
     }
     let simulation = if request.simulate {
         Some(match stock_shape {
-            Ok(shape) => simulate_stock(&shape, zero, setup.frame(), request.cell, &planned_operations, incomplete)
+            Ok(shape) => simulate_stock(&shape, zero, setup.frame(), request.cell, &planned_operations, plan_incomplete)
                 .unwrap_or_else(|e| json!({"error": e.reason, "complete": false})),
             Err(e) => json!({"error": e.reason, "complete": false}),
         })
@@ -532,7 +540,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         work_frame: WorkFrame { zero, axes: setup.frame().matrix() },
         stock,
         operations,
-        points: MAX_VIEW_POINTS - left,
+        points: max_points - points_left,
         bytes,
         simulation,
     };
@@ -553,7 +561,7 @@ fn simulate_stock(
     turn: Frame,
     requested_cell: Option<f64>,
     planned: &[(usize, String, Program)],
-    incomplete: bool,
+    plan_incomplete: bool,
 ) -> Result<Value, EntryError> {
     let shape = stock_in_work(shape, zero, turn)?;
     let (min, max) = shape.min_max();
@@ -608,7 +616,7 @@ fn simulate_stock(
             "too_deep": report.too_deep,
         }));
     }
-    if incomplete {
+    if plan_incomplete {
         warnings.push("Simulation unvollständig: mindestens eine Bearbeitung konnte nicht geplant werden".to_owned());
     }
     let (positions, _normals, indices) = stock.mesh(MAX_SIM_TRIANGLES);
@@ -618,7 +626,7 @@ fn simulate_stock(
     Ok(json!({
         "cell": cell,
         "removed": removed,
-        "complete": !incomplete,
+        "complete": !plan_incomplete,
         "operations": rows,
         "warnings": warnings,
         "mesh": {"positions": positions, "triangles": triangles},

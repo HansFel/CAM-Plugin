@@ -681,27 +681,93 @@ fn the_sketch_preview_and_the_window_view_show_the_same_moves_within_their_toler
         let v_max = view.iter().map(|p| p[axis]).fold(f64::NEG_INFINITY, f64::max) + z[axis];
         assert!((s_min - v_min).abs() <= 0.025 && (s_max - v_max).abs() <= 0.025, "axis {axis}: sketch {s_min}..{s_max}, view {v_min}..{v_max}");
     }
+    // Every planned cutting move's endpoint is drawn by both adapters, in the seam's order. The
+    // window rounds to 0.01 mm and the sketch's chord tolerance is 0.01 mm, so allow 0.012.
+    let job = crate::job::load(&mut host, "Platte").unwrap();
+    let planned = crate::job::plan_setup(&mut host, &job, 0).unwrap();
+    let cuts: Vec<[f64; 3]> = planned
+        .operations
+        .iter()
+        .filter_map(|op| op.result.as_ref().and_then(|r| r.as_ref().ok()))
+        .flat_map(|p| &p.program.operations)
+        .flat_map(|o| &o.path.moves)
+        .filter(|m| m.feed().is_some())
+        .filter_map(|m| m.target().map(|t| [t.x, t.y, t.z]))
+        .collect();
+    assert!(!cuts.is_empty(), "the fixture cuts");
+    let close = |a: &[f64; 3], b: &[f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 0.012);
+    let mut at = 0;
+    for cut in &cuts {
+        let model = [cut[0] + z[0], cut[1] + z[1], cut[2] + z[2]];
+        at = sketch[at..]
+            .iter()
+            .position(|p| close(p, &model))
+            .map(|i| at + i)
+            .unwrap_or_else(|| panic!("the sketch lacks the planned cut {cut:?} after point {at}"))
+            + 1;
+    }
+    let mut at = 0;
+    for cut in &cuts {
+        at = view[at..]
+            .iter()
+            .position(|p| close(p, cut))
+            .map(|i| at + i)
+            .unwrap_or_else(|| panic!("the view lacks the planned cut {cut:?} after point {at}"))
+            + 1;
+    }
 }
 
 #[test]
-fn the_view_names_its_display_contract_and_stays_within_the_byte_budget() {
-    // DATA-01: the reply says which contract it is, and the moves payload stays within the
-    // documented byte limit (the point budget alone no longer bounds the reply).
+fn the_view_names_its_display_contract_and_budgets_the_encoded_moves() {
+    // DATA-01: the reply says which contract it is, and the encoded moves (not just points) stay
+    // within the documented byte limit.
     let mut host = host_with(json!([rect_op("Kontur", false, 2.5)]));
     let out = paths(&mut host, None);
     assert_eq!(out["contract"], json!({"name": super::PATHS_CONTRACT, "version": super::PATHS_CONTRACT_VERSION}), "{out}");
-    assert!(out["bytes"].as_u64().unwrap() as usize <= super::MAX_VIEW_BYTES);
+    let budgeted: usize = out["operations"].as_array().unwrap().iter().filter_map(|op| op["bytes"].as_u64()).map(|b| b as usize).sum();
+    assert!(budgeted <= super::MAX_VIEW_BYTES, "{budgeted} <= {}", super::MAX_VIEW_BYTES);
     assert!(out["design"].is_null(), "the fake host gives no design token: {out}");
 }
 
 #[test]
-fn an_operation_over_the_byte_budget_is_omitted_like_one_over_the_points() {
-    // DATA-01 byte-limit semantics: with almost no byte budget left, the next operation says so
-    // instead of sending a truncated payload.
+fn a_display_budget_omits_the_drawing_but_still_simulates_the_exact_plan() {
+    // DATA-01: display completeness and simulation completeness are independent. A point budget
+    // too small for the drawing omits its runs, yet the exact plan is still simulated from stock.
+    let contour = rect_op("Kontur", false, 2.5);
+    let job = json!({"format": "fcam-job", "version": 4, "name": "Platte", "current": "Aufspannung 1",
+        "tools": [{"number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000}],
+        "setups": [{"name": "Aufspannung 1", "post": "linuxcnc", "coolant": false,
+            "zero": {"mode": "axes", "at": [0.0, 0.0, 0.0]},
+            "stock": {"kind": "box", "min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]},
+            "operations": [contour]}]});
+    let mut host = host_with(json!([])).with_document(json!({"jobs": {"Platte": job}}));
+    host.bodies = json!([{"name": "Body1", "bbox": {"min": [0.0, 0.0, -10.0], "max": [40.0, 30.0, 0.0]}}]);
+    let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: true, cell: Some(1.0) };
+    let out = super::paths_data_with(&mut host, &request, 1, super::MAX_VIEW_BYTES);
+    let op = &out["operations"][0];
+    assert!(op["error"].as_str().is_some_and(|e| e.contains("Punkte")), "{op}");
+    assert_eq!(op["complete"], json!(false));
+    assert!(op.get("runs").is_none(), "no truncated drawing: {op}");
+    assert_eq!(out["simulation"]["complete"], json!(true), "the exact plan was simulated: {out}");
+    assert!(out["simulation"].get("error").is_none(), "{out}");
+}
+
+#[test]
+fn an_operation_over_the_byte_budget_is_omitted_without_truncating() {
+    // DATA-01 byte-limit semantics: with almost no byte budget, an operation says so instead of
+    // sending a truncated payload, and the following drawings are omitted too.
     let mut host = host_with(json!([rect_op("Kontur", false, 2.5), rect_op("Danach", false, 2.5)]));
     let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: false, cell: None };
-    let out = super::paths_data(&mut host, &request);
+    let out = super::paths_data_with(&mut host, &request, super::MAX_VIEW_POINTS, 1);
     let ops = out["operations"].as_array().unwrap();
-    assert!(ops[0]["runs"].as_array().is_some_and(|r| !r.is_empty()), "{ops:?}");
-    assert!(out["bytes"].as_u64().unwrap() as usize <= super::MAX_VIEW_BYTES);
+    assert_eq!(ops.len(), 2);
+    for op in ops {
+        assert!(op["error"].as_str().is_some_and(|e| e.contains("Bytes")), "{op}");
+        assert_eq!(op["complete"], json!(false));
+        assert!(op.get("runs").is_none(), "no truncated drawing: {op}");
+    }
+    // The same reply at the real budget draws both operations.
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5), rect_op("Danach", false, 2.5)]));
+    let out = super::paths_data(&mut host, &request);
+    assert!(out["operations"].as_array().unwrap().iter().all(|op| op["runs"].as_array().is_some_and(|r| !r.is_empty())), "{out}");
 }

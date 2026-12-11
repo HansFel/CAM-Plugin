@@ -8,6 +8,10 @@ use serde_json::{Value, json};
 
 pub const FORMAT: &str = "fcam-overview";
 pub const VERSION: u32 = 1;
+/// The display contract of the `paths` payload (FCam 0.57 on), so a reply from a newer plugin
+/// is not reinterpreted as if its fields still meant the same.
+pub const PATHS_CONTRACT: &str = "fcam-paths";
+pub const PATHS_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Overview {
@@ -72,6 +76,12 @@ impl WorkFrame {
 /// them for its program. They are not read back from a written program.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Paths {
+    /// The display contract's name and version (FCam 0.57 on); older replies have none.
+    #[serde(default)]
+    pub contract: Option<PathsContract>,
+    /// The design revision the moves were planned from, when the plugin gives one.
+    #[serde(default)]
+    pub design: Option<Value>,
     pub job: String,
     #[serde(default)]
     pub setup: Option<String>,
@@ -99,6 +109,35 @@ pub struct Paths {
     /// The opt-in height-field material-removal simulation of the same planned operations.
     #[serde(default)]
     pub simulation: Option<Simulation>,
+}
+
+/// The name and version of the `paths` display contract, so a reader can tell which fields exist.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathsContract {
+    pub name: String,
+    pub version: u32,
+}
+
+impl Paths {
+    /// Checks the contract and provenance before anything is drawn. An absent contract is an
+    /// older FCam whose fields this window already reads; a newer or unknown one is refused
+    /// instead of silently reinterpreting it. `overview_design` is the tree's own design token.
+    fn validate(&self, overview_design: Option<&Value>) -> Result<(), String> {
+        if let Some(contract) = &self.contract {
+            if contract.name != PATHS_CONTRACT {
+                return Err(t!("toolpaths in an unknown format “{name}”: update FCam-Fenster", name = contract.name));
+            }
+            if contract.version > PATHS_VERSION {
+                return Err(t!("toolpaths from a newer FCam (contract version {version}): update FCam-Fenster", version = contract.version));
+            }
+        }
+        if let (Some(tree), Some(paths)) = (overview_design, self.design.as_ref())
+            && tree != paths
+        {
+            return Err(t!("toolpaths and tree data are from different design revisions: reload the toolpaths").to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// What the planned operations removed from the stock, and the stock left as display triangles.
@@ -467,6 +506,21 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
     }
     if overview.version > VERSION {
         return Err(t!("tree data from a newer FCam (version {version}): update FCam-Fenster", version = overview.version));
+    }
+    // A paths reply names its display contract and the design revision it was planned from
+    // (FCam 0.57 on). Refuse a newer/unknown contract and a mismatch before drawing anything;
+    // an older reply without a contract stays readable (migration).
+    let overview_design = overview.design.clone();
+    if let Some(paths) = overview.paths.as_mut()
+        && let Err(e) = paths.validate(overview_design.as_ref())
+    {
+        paths.error = Some(e);
+        paths.operations.clear();
+        paths.stock = None;
+        paths.model = None;
+        paths.model_error = None;
+        paths.simulation = None;
+        paths.points = 0;
     }
     // A simulated stock that fails its bounds is dropped and said so; the tree, the toolpaths and
     // the simulation's numbers still show. Nothing draws host indices it has not checked.
