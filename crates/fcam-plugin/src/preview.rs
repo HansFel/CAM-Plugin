@@ -22,8 +22,8 @@ use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
 use super::stock::StockShape;
-use super::turn::{Frame, Turned};
-use super::{EntryError, Host, entry_keys, plan_entry, refuse};
+use super::turn::Frame;
+use super::{EntryError, Host, refuse};
 
 /// Most points one call draws, over all operations.
 const MAX_POINTS: usize = 20_000;
@@ -118,16 +118,17 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         }
     };
 
-    // Plan every chosen operation against the current model, as the job's post does.
-    // The zero as the post finds it, a zero on the stock box included.
-    let zero = job::setup_zero(host, &job, index)?;
+    // Plan every chosen operation against the current model through the shared seam, so the
+    // sketch, the window's view and the post all draw and run the same planned moves. The zero
+    // comes with it, a zero on the stock box included.
+    let planned_setup = job::plan_setup(host, &job, index)?;
+    let zero = planned_setup.zero;
     let mut chains: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut points = 0usize;
     for (number, op) in &chosen {
-        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
-        let mut params = op.params.clone();
-        job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params).map_err(at)?;
+        let at = |e: &EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e.clone() };
+        // The chosen operations are never skipped, so each has a plan or its own error.
+        let planned = planned_setup.operations[number - 1].result.as_ref().unwrap().as_ref().map_err(at)?;
         for operation in &planned.program.operations {
             chains_of(&operation.path, zero, setup.frame(), input.rapids, &mut chains, &mut points)?;
         }
@@ -291,9 +292,15 @@ fn world(p: Vec3, zero: [f64; 3], turn: Frame) -> [f64; 3] {
     [m[0] + zero[0], m[1] + zero[1], m[2] + zero[2]]
 }
 
-/// Most points the FCam window's toolpath view gets for one setup. A point with two decimals is
-/// about 25 bytes of JSON, so the paths stay well under the 1 MiB a plugin's result may have.
+/// Most points the FCam window's toolpath view gets for one setup.
 pub(crate) const MAX_VIEW_POINTS: usize = 25_000;
+/// Most encoded bytes of moves the view gets for one setup: the host's result limit is 1 MiB,
+/// and the reply also carries the stock and the simulation, so the moves keep headroom (DATA-01).
+/// An operation that would pass this limit is omitted with an error, like one over the points.
+pub(crate) const MAX_VIEW_BYTES: usize = 768 * 1024;
+/// The display contract's name and version, so the window can tell which fields this reply has.
+pub(crate) const PATHS_CONTRACT: &str = "fcam-paths";
+pub(crate) const PATHS_CONTRACT_VERSION: u32 = 1;
 /// Chord error for arcs in the window's view (mm): below a screen pixel at any useful zoom.
 const VIEW_TOLERANCE: f64 = 0.02;
 
@@ -370,14 +377,27 @@ struct WorkFrame {
     axes: [[f64; 3]; 3],
 }
 
+/// Which display contract a reply is: name and version, so a reader can tell which fields exist.
+#[derive(Serialize)]
+struct Contract {
+    name: &'static str,
+    version: u32,
+}
+
 /// The whole reply of [`paths_data`]: the bounded, typed display contract. Both display adapters
 /// — the sketch preview (chains within [`ARC_TOLERANCE`]) and this view (runs within
 /// [`VIEW_TOLERANCE`]) — are sampled from the same [`job::plan_setup`] moves, so they represent
 /// the same planned toolpath within their declared display errors.
 #[derive(Serialize)]
 struct PathsData {
+    /// Which contract this is (DATA-01): name and version of the display contract.
+    contract: Contract,
     job: String,
     setup: String,
+    /// The design's revision these moves were planned from, when the host provides one
+    /// (provenance; compare with the window's own program monitoring).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    design: Option<Value>,
     orientation: String,
     work_frame: WorkFrame,
     stock: Value,
@@ -403,7 +423,9 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
         None => job::setup_stock(host, &job, s),
     };
     let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.frame())).unwrap_or(Value::Null);
+    let design = host.design_token();
     let mut left = MAX_VIEW_POINTS;
+    let mut bytes_left = MAX_VIEW_BYTES;
     let mut operations: Vec<DisplayOperation> = Vec::new();
     let mut planned_operations = Vec::new();
     let mut incomplete = false;
@@ -439,7 +461,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
             Some(Ok(planned)) => {
                 let mut runs = Vec::new();
                 let mut tools = Vec::new();
-                let mut too_many = false;
+                let mut over = None;
                 for o in &planned.program.operations {
                     tools.push(ToolRef { number: o.tool.number, diameter: o.tool.diameter });
                     match o.path.checked_points(VIEW_TOLERANCE, left) {
@@ -448,16 +470,27 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                             runs.extend(runs_of(&points));
                         }
                         Err(_) => {
-                            too_many = true;
+                            over = Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})"));
                             left = 0;
                             break;
                         }
                     }
                 }
+                // Byte-limit semantics (DATA-01): the moves payload stays within
+                // MAX_VIEW_BYTES encoded bytes; an operation that would pass it is omitted
+                // with an error, exactly like one over the point budget.
+                let mut bytes = 0;
+                if over.is_none() {
+                    bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
+                    if bytes_left < bytes {
+                        over = Some(format!("zu viele Bytes für die Ansicht (zusammen höchstens {MAX_VIEW_BYTES})"));
+                    }
+                }
+                let too_many = over.is_some();
                 let (error, runs, bytes) = if too_many {
-                    (Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})")), None, None)
+                    (over, None, None)
                 } else {
-                    let bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
+                    bytes_left -= bytes;
                     (None, Some(runs), Some(bytes))
                 };
                 if too_many {
@@ -491,8 +524,10 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
     };
     let bytes = serde_json::to_vec(&operations).map(|b| b.len()).unwrap_or(0);
     let data = PathsData {
+        contract: Contract { name: PATHS_CONTRACT, version: PATHS_CONTRACT_VERSION },
         job: job.name,
         setup: setup.name.clone(),
+        design,
         orientation: setup.frame().label(),
         work_frame: WorkFrame { zero, axes: setup.frame().matrix() },
         stock,

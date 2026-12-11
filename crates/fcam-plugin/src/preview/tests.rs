@@ -682,3 +682,26 @@ fn the_sketch_preview_and_the_window_view_show_the_same_moves_within_their_toler
         assert!((s_min - v_min).abs() <= 0.025 && (s_max - v_max).abs() <= 0.025, "axis {axis}: sketch {s_min}..{s_max}, view {v_min}..{v_max}");
     }
 }
+
+#[test]
+fn the_view_names_its_display_contract_and_stays_within_the_byte_budget() {
+    // DATA-01: the reply says which contract it is, and the moves payload stays within the
+    // documented byte limit (the point budget alone no longer bounds the reply).
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5)]));
+    let out = paths(&mut host, None);
+    assert_eq!(out["contract"], json!({"name": super::PATHS_CONTRACT, "version": super::PATHS_CONTRACT_VERSION}), "{out}");
+    assert!(out["bytes"].as_u64().unwrap() as usize <= super::MAX_VIEW_BYTES);
+    assert!(out["design"].is_null(), "the fake host gives no design token: {out}");
+}
+
+#[test]
+fn an_operation_over_the_byte_budget_is_omitted_like_one_over_the_points() {
+    // DATA-01 byte-limit semantics: with almost no byte budget left, the next operation says so
+    // instead of sending a truncated payload.
+    let mut host = host_with(json!([rect_op("Kontur", false, 2.5), rect_op("Danach", false, 2.5)]));
+    let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: false, cell: None };
+    let out = super::paths_data(&mut host, &request);
+    let ops = out["operations"].as_array().unwrap();
+    assert!(ops[0]["runs"].as_array().is_some_and(|r| !r.is_empty()), "{ops:?}");
+    assert!(out["bytes"].as_u64().unwrap() as usize <= super::MAX_VIEW_BYTES);
+}

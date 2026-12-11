@@ -16,7 +16,10 @@ overview lists per-setup problems (unknown machine, no or all-skipped operations
 per-operation problem (missing or incompatible tool). The motion planner and posts are unchanged:
 the existing motion and read-back tests pass unmodified, and new tests pin that the seam, the
 sketch preview and the window view represent the same planned moves within their declared display
-errors.
+errors. The sketch preview plans through the same seam as well, so sketch, window and post all
+show the same moves; the paths reply names its display contract (`fcam-paths` version 1) and the
+design revision it was planned from, and enforces a byte budget (768 KiB of moves) next to the
+point budget, omitting an operation with an error when either is exceeded.
 
 ## 0.56.0 — Context-aware preview and program snapshots
 
