@@ -460,9 +460,7 @@ fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryE
                     let bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
                     (None, Some(runs), Some(bytes))
                 };
-                if too_many {
-                    incomplete = true;
-                }
+                // Display capacity does not limit the exact program supplied to simulation.
                 if request.simulate {
                     planned_operations.push((number, op.name.clone(), planned.program.clone()));
                 }

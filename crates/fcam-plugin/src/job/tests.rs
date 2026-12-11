@@ -1960,3 +1960,38 @@ fn the_overview_names_missing_prerequisites_on_the_setup_and_the_operation() {
     assert_eq!(setup["problems"], json!([]), "{setup}");
     assert!(setup["operations"][0].get("problem").is_none(), "{}", setup["operations"][0]);
 }
+
+#[test]
+fn prerequisite_codes_match_their_english_fallback_and_effective_tool() {
+    let mut plate = plate_job(json!({}));
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let mut setup = job.setups[0].clone();
+    setup.machine = Some("Missing mill".into());
+    setup.operations.clear();
+    let problems = super::setup_problems(&job, &setup);
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems[0].1, json!({"code":"missing_machine", "machine":"Missing mill"}));
+    assert!(problems[0].0.starts_with("Machine \"Missing mill\""));
+    assert_eq!(problems[1].1, json!({"code":"no_operations"}));
+    setup.machine = None;
+    setup.operations = job.setups[0].operations.clone();
+    for op in &mut setup.operations {
+        op.skip = true;
+    }
+    let problems = super::setup_problems(&job, &setup);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].1, json!({"code":"all_skipped"}));
+    let mut op = setup.operations[0].clone();
+    op.params.insert("tool_number".into(), json!(99));
+    let (text, detail) = super::op_problem(&job, &setup, &op).unwrap();
+    assert!(text.starts_with("T99 is missing"));
+    assert_eq!(detail, json!({"code":"missing_tool", "number":99}));
+    let mut job = job;
+    job.tools[0].kind = fcam_core::ToolKind::FlatEndmill;
+    op.params.insert("tool_number".into(), json!(job.tools[0].number));
+    let (text, detail) = super::op_problem(&job, &setup, &op).unwrap();
+    assert!(text.contains("has kind flat_endmill"));
+    assert_eq!(detail["code"], "unsuitable_tool");
+    assert_eq!(detail["actual"], "flat_endmill");
+    assert!(detail["expected"].as_array().unwrap().contains(&json!("drill")));
+}

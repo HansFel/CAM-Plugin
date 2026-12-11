@@ -682,3 +682,48 @@ fn the_sketch_preview_and_the_window_view_show_the_same_moves_within_their_toler
         assert!((s_min - v_min).abs() <= 0.025 && (s_max - v_max).abs() <= 0.025, "axis {axis}: sketch {s_min}..{s_max}, view {v_min}..{v_max}");
     }
 }
+
+fn simulated_contours(operations: Value) -> Value {
+    let mut host = host_with(operations);
+    let mut job = crate::job::load(&mut host, "Platte").unwrap();
+    job.setups[0].stock = serde_json::from_value(json!({
+        "kind":"box", "min":[5.0,15.0,-5.0], "max":[55.0,55.0,5.0]
+    }))
+    .unwrap();
+    crate::job::save(&mut host, &job).unwrap();
+    host.bodies = json!([{"name":"Body1","bbox":{"min":[10.0,20.0,-5.0],"max":[50.0,50.0,5.0]}}]);
+    let request = super::PathsRequest { job: "Platte".into(), setup: None, simulate: true, cell: Some(1.0) };
+    super::paths_data(&mut host, &request)
+}
+
+#[test]
+fn display_capacity_does_not_make_exact_simulation_incomplete() {
+    let dense = simulated_contours(json!([rect_op("Dense contour", false, 0.005)]));
+    assert!(dense["operations"][0]["error"].as_str().unwrap_or_default().contains("zu viele Punkte"));
+    assert_eq!(dense["operations"][0]["complete"], false);
+    let sim = &dense["simulation"];
+    assert!(sim.get("error").is_none(), "{sim}");
+    assert_eq!(sim["operations"].as_array().unwrap().len(), 1);
+    assert_eq!(sim["complete"], true, "Display capacity does not limit exact simulation");
+    // Pin the exact dense contour's material removal on the 1 mm grid. Changing the stepdown
+    // would also change its entry ramps, so it would not be an equivalent simulation.
+    let removed = sim["removed"].as_f64().unwrap();
+    assert!((removed - 3980.2065121047062).abs() < 1e-6, "removed={removed}");
+    assert_eq!(sim["operations"][0]["removed"], sim["removed"]);
+}
+
+#[test]
+fn failed_planning_keeps_simulation_incomplete_but_skipped_operations_do_not() {
+    let valid = rect_op("Valid", false, 2.5);
+    let mut invalid = rect_op("Invalid", false, 2.5);
+    invalid["params"]["length"] = json!(-40);
+    let out = simulated_contours(json!([valid, invalid]));
+    assert!(out["operations"][1]["error"].is_string());
+    assert_eq!(out["simulation"]["complete"], false);
+    assert_eq!(out["simulation"]["operations"].as_array().unwrap().len(), 1);
+    let mut skipped = invalid;
+    skipped["skip"] = json!(true);
+    let out = simulated_contours(json!([valid, skipped]));
+    assert_eq!(out["simulation"]["complete"], true);
+    assert_eq!(out["simulation"]["operations"].as_array().unwrap().len(), 1);
+}

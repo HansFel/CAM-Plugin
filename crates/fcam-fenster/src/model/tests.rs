@@ -453,3 +453,48 @@ fn the_view_follows_the_current_setup_when_it_has_something_to_cut() {
     o.jobs[0].setups[1].operations.clear();
     assert_eq!(active_setup(&o), None);
 }
+
+#[test]
+fn prerequisite_messages_support_old_new_and_future_plugins() {
+    let mut data = sample();
+    let setup = &mut data["data"]["jobs"][0]["setups"][0];
+    setup["problems"] = json!(["Legacy setup problem", "Future setup problem"]);
+    setup["problem_details"] = json!([{"code":"no_operations"}, {"code":"future_code"}]);
+    setup["operations"][0]["problem"] = json!("Legacy tool problem");
+    let overview = parse(&data).unwrap();
+    let setup = &overview.jobs[0].setups[0];
+    assert_eq!(setup.problem_messages(), ["No operations yet. Add an operation to this setup.", "Future setup problem"]);
+    assert_eq!(setup.operations[0].problem_message().as_deref(), Some("Legacy tool problem"));
+    // Missing or malformed optional arguments fall back to the original host diagnostic.
+    for detail in [json!({"code":"future_tool"}), json!({"code":"missing_tool"}), json!({"code":"missing_tool", "number":"bad"})] {
+        data["data"]["jobs"][0]["setups"][0]["operations"][0]["problem_detail"] = detail;
+        let overview = parse(&data).unwrap();
+        assert_eq!(overview.jobs[0].setups[0].operations[0].problem_message().as_deref(), Some("Legacy tool problem"));
+    }
+    let old = parse(&sample()).unwrap();
+    assert!(old.jobs[0].setups[0].problem_messages().is_empty());
+    assert!(old.jobs[0].setups[0].operations[0].problem_message().is_none());
+}
+
+#[test]
+fn every_known_prerequisite_has_an_actionable_message() {
+    for (wire, expected) in [
+        (
+            json!({"code":"missing_machine", "machine":"Test mill"}),
+            "Machine \"Test mill\" is not in the machine list. Choose another machine or add it to the list.",
+        ),
+        (json!({"code":"no_operations"}), "No operations yet. Add an operation to this setup."),
+        (json!({"code":"all_skipped"}), "All operations are skipped. Include an operation to create a program."),
+        (
+            json!({"code":"missing_tool", "number":7}),
+            "T7 is missing from this setup. Choose an available tool or add it to the job or machine tool set.",
+        ),
+        (
+            json!({"code":"unsuitable_tool", "number":7, "actual":"drill", "expected":["flat_endmill", "ball_endmill"]}),
+            "T7 has kind drill; this operation needs flat_endmill or ball_endmill. Choose a compatible tool.",
+        ),
+    ] {
+        let problem: Problem = serde_json::from_value(wire).unwrap();
+        assert_eq!(problem.text().as_deref(), Some(expected));
+    }
+}

@@ -1013,6 +1013,9 @@ impl FcamWindow {
                         ui.weak(line);
                     }
                     self.setup_machine(ui, overview, job, setup);
+                    for problem in setup.problem_messages() {
+                        ui.colored_label(ui.visuals().warn_fg_color, problem);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if setup.form.is_object()
                             && ui
@@ -1266,6 +1269,10 @@ impl FcamWindow {
         if !op.detail.is_empty() {
             ui.weak(format!("    {}", op.detail));
         }
+        if let Some(problem) = op.problem_message() {
+            let message = if op.skip { t!("Before including this operation: {problem}", problem = problem) } else { problem };
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             if ui
@@ -1355,3 +1362,6 @@ fn copy_machine_menu(ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: O
 fn bring_tool(job: &Job, number: u32) -> Action {
     Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job(job.name.clone()), only: Some(number) }
 }
+
+#[cfg(test)]
+mod tests;

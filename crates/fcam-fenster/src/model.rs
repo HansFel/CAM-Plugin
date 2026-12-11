@@ -287,6 +287,11 @@ pub struct Setup {
     pub current: bool,
     #[serde(default)]
     pub about: Vec<String>,
+    /// Host diagnostics, retained for older plugins and unknown future diagnostic codes.
+    #[serde(default)]
+    pub problems: Vec<String>,
+    #[serde(default)]
+    pub problem_details: Vec<Problem>,
     /// The fully prefilled `setup` form for editing this setup without resetting its fields.
     #[serde(default)]
     pub form: Value,
@@ -322,9 +327,63 @@ pub struct Operation {
     pub skip: bool,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub problem_detail: Option<Problem>,
     /// The fields the entry's form opens with to change it in place.
     #[serde(default)]
     pub form: Value,
+}
+
+/// Additive overview diagnostics: translate known codes, preserve the host text otherwise.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Problem {
+    #[serde(default)]
+    pub code: String,
+    #[serde(flatten)]
+    pub args: serde_json::Map<String, Value>,
+}
+
+impl Problem {
+    fn text(&self) -> Option<String> {
+        Some(match self.code.as_str() {
+            "missing_machine" => t!(
+                "Machine \"{machine}\" is not in the machine list. Choose another machine or add it to the list.",
+                machine = self.args.get("machine")?.as_str()?
+            ),
+            "no_operations" => t!("No operations yet. Add an operation to this setup.").to_owned(),
+            "all_skipped" => t!("All operations are skipped. Include an operation to create a program.").to_owned(),
+            "missing_tool" => t!(
+                "T{number} is missing from this setup. Choose an available tool or add it to the job or machine tool set.",
+                number = self.args.get("number")?.as_u64()?
+            ),
+            "unsuitable_tool" => {
+                let expected = self.args.get("expected")?.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+                t!(
+                    "T{number} has kind {actual}; this operation needs {expected}. Choose a compatible tool.",
+                    number = self.args.get("number")?.as_u64()?,
+                    actual = self.args.get("actual")?.as_str()?,
+                    expected = expected.join(t!(" or "))
+                )
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Setup {
+    pub fn problem_messages(&self) -> Vec<String> {
+        (0..self.problems.len().max(self.problem_details.len()))
+            .filter_map(|i| self.problem_details.get(i).and_then(Problem::text).or_else(|| self.problems.get(i).cloned()))
+            .collect()
+    }
+}
+
+impl Operation {
+    pub fn problem_message(&self) -> Option<String> {
+        self.problem_detail.as_ref().and_then(Problem::text).or_else(|| self.problem.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

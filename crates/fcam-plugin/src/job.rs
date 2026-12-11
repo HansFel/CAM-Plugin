@@ -2905,33 +2905,41 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
 
 /// What is missing on a setup before it can run, as action-specific problems the user fixes on
 /// that setup (UX-03): a machine that is not in the list, no operations, or all skipped.
-fn setup_problems(job: &JobFile, setup: &Setup) -> Vec<String> {
+fn setup_problems(job: &JobFile, setup: &Setup) -> Vec<(String, Value)> {
     let mut problems = Vec::new();
     if let Some(name) = job.runs_on(setup)
         && job.machine_of(setup).is_none()
     {
-        problems.push(format!("Maschine `{name}` ist nicht in der Maschinenliste (`cam/{}`)", crate::machines::MACHINES_FILE));
+        problems.push((
+            format!("Machine \"{name}\" is not in the machine list. Choose another machine or add it to the list."),
+            json!({"code": "missing_machine", "machine": name}),
+        ));
     }
     if setup.operations.is_empty() {
-        problems.push("keine Bearbeitungen angelegt".to_owned());
+        problems.push(("No operations yet. Add an operation to this setup.".to_owned(), json!({"code": "no_operations"})));
     } else if setup.operations.iter().all(|op| op.skip) {
-        problems.push("alle Bearbeitungen sind übersprungen".to_owned());
+        problems.push(("All operations are skipped. Include an operation to create a program.".to_owned(), json!({"code": "all_skipped"})));
     }
     problems
 }
 
 /// The first prerequisite of an operation that does not hold (UX-03): its tool missing from the
 /// job and the machine's set, or of a kind the entry cannot cut with. `None` when it can plan.
-fn op_problem(job: &JobFile, setup: &Setup, op: &OperationRecord) -> Option<String> {
+fn op_problem(job: &JobFile, setup: &Setup, op: &OperationRecord) -> Option<(String, Value)> {
     let number = u32::try_from(op_tool(op)).ok()?;
     let Some(tool) = job.tool_in(setup, number) else {
-        let set = job.runs_on(setup).map(|m| format!(" noch im Werkzeugsatz der Maschine `{m}`")).unwrap_or_default();
-        return Some(format!("T{number} ist weder im Job `{}`{set} noch in der Werkzeugliste", job.name));
+        return Some((
+            format!("T{number} is missing from this setup. Choose an available tool or add it to the job or machine tool set."),
+            json!({"code": "missing_tool", "number": number}),
+        ));
     };
     let kinds = tool_kinds(&op.entry, &op.params);
     if !kinds.contains(&tool.kind) {
         let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
-        Some(format!("T{number} ist ein {}; hier passt {}", kind_name(tool.kind), wanted.join(" oder ")))
+        Some((
+            format!("T{number} has kind {}; this operation needs {}. Choose a compatible tool.", kind_name(tool.kind), wanted.join(" or ")),
+            json!({"code": "unsuitable_tool", "number": number, "actual": kind_name(tool.kind), "expected": wanted}),
+        ))
     } else {
         None
     }
@@ -2979,8 +2987,9 @@ fn job_data_of(job: &JobFile) -> Value {
                         "form": form_params(&job.name, &setup.name, n + 1, op),
                     });
                     // UX-03: the operation's prerequisite problem, where the user fixes it.
-                    if let Some(problem) = op_problem(job, setup, op) {
+                    if let Some((problem, detail)) = op_problem(job, setup, op) {
                         row["problem"] = json!(problem);
+                        row["problem_detail"] = detail;
                     }
                     row
                 })
@@ -3000,8 +3009,11 @@ fn job_data_of(job: &JobFile) -> Value {
                     row
                 })
                 .collect();
+            // Keep the text fields for older clients; additive details allow translated UI text.
+            let (problems, problem_details): (Vec<_>, Vec<_>) = setup_problems(job, setup).into_iter().unzip();
             json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup),
-                "machine": setup.machine, "runs_on": job.runs_on(setup), "problems": setup_problems(job, setup), "tools": tools, "operations": operations})
+                "machine": setup.machine, "runs_on": job.runs_on(setup), "problems": problems, "problem_details": problem_details,
+                "tools": tools, "operations": operations})
         })
         .collect();
     json!({"name": job.name, "machine": job.machine, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Owner::Job(&job.name))).collect::<Vec<_>>()})

@@ -14,6 +14,7 @@ struct App {
     scripted: bool,
     /// The bytes of FCam's document read through `get-document`.
     read: usize,
+    file_reads: usize,
     /// A listener's or a workspace hook's call: SolidCraft refuses `ui.clear-data` there.
     listening: bool,
 }
@@ -29,6 +30,7 @@ impl Host for App {
     }
 
     fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.file_reads += 1;
         self.files.get(path).cloned().ok_or_else(|| EntryError::host("files.read-file", format!("{grant}: {path}: no such file")))
     }
 
@@ -573,11 +575,67 @@ fn an_operation_row_shows_its_height_semantics_and_a_missing_tool() {
         }
     };
     assert!(info("1 Rectangle contour").contains("Start Rohteil-Oberkante → Ende"), "{}", info("1 Rectangle contour"));
-    assert!(state("2 Hole pattern").contains("T7 fehlt"), "{}", state("2 Hole pattern"));
+    assert_eq!(state("2 Hole pattern"), "Missing T7");
     // The fast lite reading shows the same as the long one.
     let current = serde_json::to_vec(&app.storage.document).unwrap();
     let cells = cells(&current).unwrap();
     // Row 2 is the first operation: its info cell carries the height semantics.
     let info = cells.iter().find(|(p, _)| p == &format!("{ROWS}/2/info")).map(|(_, c)| c.clone());
     assert!(matches!(info, Some(Cell::Text(ref t)) if t.contains("Start Rohteil-Oberkante")), "{info:?}");
+}
+
+#[test]
+fn a_machine_tool_is_not_reported_missing_and_hooks_read_no_files() {
+    for setup_override in [false, true] {
+        let mut app = platte();
+        run(
+            &mut app,
+            "machine",
+            json!({"name":"Test mill", "post":"linuxcnc",
+            "x_min":-500,"x_max":500,"y_min":-500,"y_max":500,"z_min":-500,"z_max":500,
+            "spindle_max":20000,"max_feed":5000}),
+        )
+        .unwrap();
+        run(
+            &mut app,
+            "tool",
+            json!({"ziel":"machine", "machine":"Test mill", "number":7,
+            "kind":"flat_endmill","diameter":6,"flute_length":20,"feed":600,"spindle_rpm":12000}),
+        )
+        .unwrap();
+        let mut stored = app.storage.job("Platte");
+        if setup_override {
+            stored["machine"] = json!("Unresolved job default");
+            stored["setups"][0]["machine"] = json!("Test mill");
+        } else {
+            stored["machine"] = json!("Test mill");
+        }
+        stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(7);
+        app.storage.put_job("Platte", stored);
+        let overview = run(&mut app, "overview", json!({"data":true})).unwrap();
+        let op = &overview["data"]["jobs"][0]["setups"][0]["operations"][0];
+        assert!(op.get("problem").is_none(), "The resolved tool is valid: {op}");
+        let posted = run(&mut app, "job", json!({"job":"Platte","kind":"post","save":false})).unwrap();
+        assert_eq!(posted["readback"]["within"], true);
+        let reads = app.file_reads;
+        run(&mut app, REFRESH, json!({})).unwrap();
+        assert_eq!(app.file_reads, reads, "Panel refresh must not resolve machine files");
+        let state = app.rows().into_iter().find(|r| r.1 == "1 Rectangle contour").unwrap().3;
+        assert_eq!(state, "", "The tool is unresolved in the panel, not known missing");
+        let bytes = serde_json::to_vec(&app.storage.document).unwrap();
+        let fast = cells(&bytes).unwrap();
+        assert!(!fast.iter().any(|(p, _)| p == &format!("{ROWS}/2/state")));
+        assert_eq!(app.file_reads, reads, "The listener's pure parser cannot read files");
+
+        // The full overview must still report a truly missing machine tool, and skip must remain visible.
+        let mut stored = app.storage.job("Platte");
+        stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(99);
+        stored["setups"][0]["operations"][0]["skip"] = json!(true);
+        app.storage.put_job("Platte", stored);
+        let overview = run(&mut app, "overview", json!({"data":true})).unwrap();
+        assert_eq!(overview["data"]["jobs"][0]["setups"][0]["operations"][0]["problem_detail"], json!({"code":"missing_tool", "number":99}));
+        let bytes = serde_json::to_vec(&app.storage.document).unwrap();
+        let rows = rows(&bytes).unwrap();
+        assert_eq!(rows.iter().find(|r| r.name == "1 Rectangle contour").unwrap().state, "übersprungen");
+    }
 }

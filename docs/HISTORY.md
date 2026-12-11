@@ -4,6 +4,17 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.57.1 — Correct prerequisite and simulation status
+
+Reaching the toolpath display limit no longer marks an otherwise fully planned stock simulation
+incomplete; failed planning still does. The jobs panel only declares a tool missing when it can
+prove that from the job without reading machine files in a hook. The full overview resolves the
+effective machine tool set. FCam-Fenster now shows setup and operation prerequisite messages
+beside their controls, including guidance for skipped operations. Additive diagnostic codes
+provide English and German messages while preserving legacy and unknown host diagnostics.
+Regression tests cover simulation removal, machine tool resolution, hook file access, and message
+compatibility. Toolpath planning and posting are unchanged; test packages stay local.
+
 ## 0.57.0 — Shared planning seam and guided setup rows
 
 Posted programs and the FCam-Fenster view now plan through one shared seam (`plan_setup`): each

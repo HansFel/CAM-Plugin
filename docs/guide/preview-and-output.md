@@ -27,6 +27,22 @@ completed; the preview/output actions described here use the labels below.
    against its planned motion before writing it and its setup sheet.
 7. Follow [SAFETY.md](../../SAFETY.md) before running any program on a real machine.
 
+## Prerequisite messages in FCam-Fenster
+
+Setup warnings appear beside the machine selector: choose or add an unknown machine, add the
+first operation, or include an operation if all are skipped. Tool warnings appear beside the
+operation's tool and **Change** controls. Select an available, compatible tool, or add the missing
+tool to the job or machine tool set. A warning on a skipped operation explains what to fix before
+including it; it does not mean that the skipped operation will be machined.
+
+The jobs panel can report **Missing T…** when no machine is assigned and the job lacks that tool.
+With a machine assigned, the full overview in FCam-Fenster and the planner check its tool set;
+an empty panel status alone does not confirm that all prerequisites are satisfied.
+
+The window's drawing limit and the material simulation have separate status. A drawing can
+exceed its point limit while all exact operations are still simulated. A planning failure marks
+the simulation incomplete. Neither status replaces the safety checks before running a program.
+
 ## Preview sketches are snapshots
 
 A sketch preview is saved in model history. After changing geometry, a tool, depth, stock or
