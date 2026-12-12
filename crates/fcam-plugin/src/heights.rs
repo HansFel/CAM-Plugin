@@ -26,7 +26,11 @@ use serde_json::{Map, Value, json};
 use crate::{EntryError, Host, refuse};
 
 /// The entries whose dialog has the height fields.
-pub(crate) const ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face"];
+pub(crate) const ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face", "rect", "hole-pattern"];
+
+/// The entries without a face or sketch plane of their own (FCam 0.59): their start is the stock
+/// top, a body's top, a pick or a Z value, and their depth counts from that start.
+pub(crate) const PLANELESS: &[&str] = &["rect", "hole-pattern"];
 
 /// The field `job::fill` puts the setup's stock top in (model Z in the setup's turned frame).
 pub(crate) const STOCK_TOP_Z: &str = "stock_top_z";
@@ -146,6 +150,20 @@ pub(crate) fn apply(host: &mut dyn Host, entry: &str, fields: &mut Map<String, V
             "stock_top",
             "„Aufmaß oben“ gibt es seit FCam 0.54 nicht mehr: „Start: Fläche / Skizzenebene“ (start face) mit „Versatz Start“ (start_offset)",
         ));
+    }
+    if PLANELESS.contains(&entry) {
+        if start == Some(Start::Face) {
+            return Err(refuse(
+                "start",
+                "Rechteck und Bohrbild haben keine eigene Fläche: Start automatisch, Körper-Oberkante, angeklickt oder Z-Wert",
+            ));
+        }
+        if matches!(end, Some(End::Face | End::Below)) {
+            return Err(refuse(
+                "end",
+                "Rechteck und Bohrbild haben keine eigene Fläche: Boden als Tiefe unter dem Start, angeklickt, durch das Teil oder Z-Wert",
+            ));
+        }
     }
     // A chamfer's depth comes from its width: it has no end.
     let chamfer = entry == "sketch-edge" && fields.get("kind").and_then(Value::as_str) != Some("engrave");
@@ -313,6 +331,14 @@ fn body_bottom(host: &mut dyn Host, body: Option<&str>) -> Result<f64, EntryErro
 /// that has them.
 pub(crate) fn legacy_choices(entry: &str, params: &mut Map<String, Value>) {
     if !ENTRIES.contains(&entry) || params.contains_key("start") {
+        return;
+    }
+    if PLANELESS.contains(&entry) {
+        // Up to 0.58: from `top` (default 0, work Z) down `depth`.
+        let top = params.get("top").and_then(Value::as_f64).unwrap_or(0.0);
+        params.insert("start".into(), json!("value"));
+        params.insert("top".into(), json!(top));
+        params.insert("end".into(), json!("depth"));
         return;
     }
     if entry == "model-face" {

@@ -1464,8 +1464,15 @@ fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
     );
     assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
     // The form opens with the operation's fields and setup identity, and replaces it in place.
-    // The tool dropdown shows the operation's tool (FCam 0.48.0).
-    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1, "tool": "1"})));
+    // The tool dropdown shows the operation's tool (FCam 0.48.0). A rectangle from before 0.59
+    // opens with "Start: Z-Wert" at its top (default 0) and "Boden: Tiefe unter Start".
+    assert_eq!(
+        op["form"],
+        with(
+            rect(),
+            json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1, "tool": "1", "start": "value", "top": 0.0, "end": "depth"})
+        )
+    );
     assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
     assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
     assert_eq!(data["library"], json!({"tools": []}));
@@ -2160,4 +2167,72 @@ fn a_cut_deeper_than_the_flutes_is_warned_not_refused() {
     // The job's program says it too, and is written all the same.
     let out = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
     assert!(out["warnings"].to_string().contains("T3 schneidet 15 mm tief"), "{}", out["warnings"]);
+}
+
+/// The lowest and the highest Z of the feed moves (G1, G2, G3, G81–G83) in a reply's G-code.
+fn feed_z(reply: &Value) -> (f64, f64) {
+    let mut feeding = false;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for line in reply["gcode"].as_array().unwrap().iter().filter_map(Value::as_str) {
+        for word in line.split_whitespace() {
+            match word {
+                "G0" | "G00" | "G80" => feeding = false,
+                "G1" | "G01" | "G2" | "G02" | "G3" | "G03" | "G81" | "G82" | "G83" => feeding = true,
+                _ => {}
+            }
+        }
+        if feeding && let Some(z) = line.split_whitespace().find_map(|w| w.strip_prefix('Z')).and_then(|z| z.parse::<f64>().ok()) {
+            low = low.min(z);
+            high = high.max(z);
+        }
+    }
+    (low, high)
+}
+
+#[test]
+fn a_rectangle_and_a_hole_pattern_take_start_and_boden() {
+    // The zero at the plate's bottom: the stock, Z0…25 in the model, is work Z0…25.
+    let mut plate = Plate::default();
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "new": true, "zero": "model_box", "box_z": "min"})).unwrap();
+    let drill = json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000});
+    run_plate(&mut plate, "tool", drill).unwrap();
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let rect = |extra: Value| with(json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "tool_number": 3, "add": false}), extra);
+    // Automatic start at the stock top, 5 mm down from it.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "depth", "depth": 5}))).unwrap();
+    assert_eq!(feed_z(&out).0, 20.0);
+    // Through the part: its bottom less the breakthrough.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "through", "breakthrough": 0.5}))).unwrap();
+    assert_eq!(feed_z(&out).0, -0.5);
+    // A bottom as work Z, from a start typed as work Z.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 25, "end": "value", "end_z": 12}))).unwrap();
+    assert_eq!(feed_z(&out).0, 12.0);
+    // A bottom not under the start is refused.
+    assert!(run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 10, "end": "value", "end_z": 12}))).is_err());
+    // No face of their own.
+    assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "face", "end": "depth", "depth": 5}))).unwrap_err().field, "start");
+    assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "below", "depth": 5}))).unwrap_err().field, "end");
+    // The hole pattern alike: 8 mm deep from the stock top.
+    let holes = json!({"job": "Platte", "at": "30, 10", "start": "stock", "end": "depth", "depth": 8, "tool_number": 1, "add": false});
+    let out = run_plate(&mut plate, "hole-pattern", holes).unwrap();
+    let (low, high) = feed_z(&out);
+    assert!(low < 17.0 + 1e-9 && low > 15.0, "8 mm below Z25, with or without the point: {low}");
+    assert!(high <= 30.0, "{high}");
+}
+
+#[test]
+fn a_rectangle_from_before_plans_as_it_did_when_its_form_is_applied_again() {
+    // Up to 0.58 a rectangle had `top` (default 0) and `depth`; the form opens it with
+    // "Start: Z-Wert" and "Boden: Tiefe unter Start", which plan the same moves.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let old = json!({"job": "Platte", "kind": "pocket", "length": 40, "width": 30, "depth": 4, "stepdown": 2, "tool_number": 3, "add": false});
+    let new = with(old.clone(), json!({"start": "value", "top": 0.0, "end": "depth"}));
+    let (a, b) = (run_plate(&mut plate, "rect", old).unwrap(), run_plate(&mut plate, "rect", new).unwrap());
+    assert_eq!(a["gcode"], b["gcode"]);
+    let mut params = json!({"top": 3.0, "depth": 4.0}).as_object().unwrap().clone();
+    crate::heights::legacy_choices("hole-pattern", &mut params);
+    assert_eq!(Value::Object(params), json!({"top": 3.0, "depth": 4.0, "start": "value", "end": "depth"}));
 }

@@ -4,6 +4,22 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.59.1 — Rectangle and hole pattern with "Boden" and "Start"
+
+The rectangle and the hole pattern ask for their heights as the other operations do (FCam
+0.59.0): "Boden" first ("Tiefe unter Start", the default, "angeklickt", "durch das Teil" with
+"Durchbruch", "Z-Wert"), then "Start" (automatic: the stock top, else the model top; "Körper-
+Oberkante", "angeklickt", "Z-Wert"). They have no face or sketch plane of their own, so their
+depth counts from the start, and "Fläche / Skizzenebene" is refused on both fields. Before, the
+top was typed (default work Z 0), so in a setup with the zero at the bottom of the part a new
+rectangle cut into the table.
+
+Rectangles and hole patterns from before plan exactly as before: without `start` and `end`
+nothing changes, and their form opens with "Start: Z-Wert" at their top (default 0) and
+"Boden: Tiefe unter Start", which plan the same moves (`heights::legacy_choices`, pinned by a
+test comparing the G-code). Without a job both now plan through `plan_entry` too. `RectInput`
+reads `zero_z` for the model Z of a start or bottom.
+
 ## 0.59.0 — Simpler, safer heights: "Boden", a safe approach, a stock floor
 
 The heights of the milling and facing operations were asked in two questions ("Start bei",
@@ -36,8 +52,6 @@ ends.
   refused) when it is applied and when the job's program is written (`job::flute_warnings`).
 - The operation rows and the dialog say "Boden … · Start …"; the help names the new fields and
   rules.
-
-Rectangle and hole pattern keep their own depth fields for now.
 
 ## 0.58.0 — For SolidCraft 0.62: tools by name, own button words, no empty dialogs
 

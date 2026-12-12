@@ -136,6 +136,7 @@ pub(crate) const TOPICS: &[Topic] = &[
             ("", "„andere Nummer“ schaltet „Werkzeugnummer“ frei; „automatisch“ lässt FCam beim Bohren wählen."),
             ("Boden", "Wo der Fräser endet. Tiefe unter Fläche / Skizzenebene (Standard; zählt nie ab dem Rohteil),"),
             ("", "auf der Fläche / Skizzenebene, angeklickt (Fläche, Kante, Punkt), durch das Teil (+ Durchbruch) oder Z-Wert."),
+            ("", "Rechteck und Bohrbild haben keine eigene Fläche: dort zählt die Tiefe ab dem Start."),
             ("Unter dem Rohteil", "Nie tiefer als 1 mm (oder der Durchbruch) unter die Rohteil-Unterkante: sonst lehnt FCam ab."),
             ("Schneidenlänge", "Schneidet ein Werkzeug tiefer ins Rohteil, als seine Schneide lang ist, warnt FCam."),
             ("Boden bei", "Fläche, gerade Kante, Punkt oder der Rand einer Bohrung (Kreis nicht am Anfang anklicken)."),

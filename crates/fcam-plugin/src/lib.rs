@@ -909,10 +909,13 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
-        "rect" => rect_entry(flat_input(params, RECT_KEYS)?, None)?,
+        // With "Start"/"Boden" as in a job (FCam 0.59).
+        "rect" | "hole-pattern" => {
+            let Value::Object(fields) = params else { return Err(refuse("params", "the fields must be a JSON object")) };
+            post_planned(plan_entry(host, entry, fields)?)?
+        }
         "rect-contour" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Contour))?,
         "rect-pocket" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Pocket))?,
-        "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         "model-holes" => model::holes(host, input(params)?)?,
         "model-face" => face::face_body(host, input(params)?)?,
         "sketch" => match sketch_route(params) {
@@ -1527,10 +1530,10 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 // with the G-code as a list of lines, readable in the dialog's JSON view.
 
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
-pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face"];
+pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face", "rect", "hole-pattern"];
 
 /// The entries whose dialog has the `top_at` selection field (the cut's top picked on the model).
-pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face"];
+pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face", "rect", "hole-pattern"];
 
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
@@ -1551,7 +1554,8 @@ const FLAT_KEYS: &[&str] = &[
     "coolant",
     "post",
 ];
-const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish"];
+const RECT_KEYS: &[&str] =
+    &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish", "zero_z"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
 
@@ -1748,6 +1752,10 @@ pub(crate) struct RectInput {
     /// The finishing pass (see [`PocketInput::finish`]).
     #[serde(default)]
     finish: bool,
+    /// The work zero's model Z, for a top or bottom given as model Z (FCam 0.59: "Start" and
+    /// "Boden" of [`heights`]).
+    #[serde(default)]
+    zero_z: f64,
     #[serde(flatten)]
     flat: Flat,
 }
@@ -1795,7 +1803,10 @@ fn rect_entry(input: RectInput, fixed: Option<Kind>) -> Result<Value, EntryError
 }
 
 /// [`rect_entry`] before posting.
-pub(crate) fn rect_plan(input: RectInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
+pub(crate) fn rect_plan(mut input: RectInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
+    // A top or bottom from "Start"/"Boden" (model Z) becomes the top and depth; up to 0.58 the
+    // top was typed (default 0) and the depth counted from it, which this leaves alone.
+    input.flat.resolve_bottom(0.0, input.zero_z)?;
     match fixed.or(input.kind).unwrap_or(Kind::Contour) {
         Kind::Contour => rect_contour(input, fixed.is_some()),
         Kind::Pocket => rect_pocket(input, fixed.is_some()),
@@ -1835,9 +1846,8 @@ pub(crate) struct HolePatternInput {
     zero_x: f64,
     #[serde(default)]
     zero_y: f64,
-    /// Read so a job's setup can pass it; the holes' top is `top`.
+    /// The work zero's model Z, for a top or bottom given as model Z (FCam 0.59).
     #[serde(default)]
-    #[allow(dead_code)]
     zero_z: f64,
     #[serde(default)]
     x: f64,
@@ -1864,12 +1874,9 @@ pub(crate) struct HolePatternInput {
 /// Most holes of one pattern, as `drill` allows.
 const MAX_PATTERN_HOLES: u64 = 10_000;
 
-fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
-    post_planned(hole_pattern_plan(input)?)
-}
-
 /// [`hole_pattern`] before posting.
-pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, EntryError> {
+pub(crate) fn hole_pattern_plan(mut input: HolePatternInput) -> Result<Planned, EntryError> {
+    input.flat.resolve_bottom(0.0, input.zero_z)?;
     let (columns, rows) = (u64::from(input.columns), u64::from(input.rows));
     if columns == 0 || rows == 0 || columns * rows > MAX_PATTERN_HOLES {
         return Err(refuse("columns", format!("a pattern needs 1 to {MAX_PATTERN_HOLES} holes, columns × rows is {}", columns * rows)));

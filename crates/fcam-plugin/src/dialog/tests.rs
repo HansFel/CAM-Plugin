@@ -397,7 +397,12 @@ fn the_operation_dialog_says_where_the_cut_starts_and_ends() {
         line(&mut host, "sketch", "end", job(json!({"start": "stock", "end": "value", "end_z": -3}))).as_deref(),
         Some("Boden Z -3 · Start Z 2 (Rohteil-Oberkante)")
     );
+    // A rectangle (FCam 0.59) counts its depth from the start.
+    assert_eq!(
+        line(&mut host, "rect", "end", job(json!({"start": "stock", "end": "depth", "depth": 4}))).as_deref(),
+        Some("Boden Z -2 (4 mm unter dem Start) · Start Z 2 (Rohteil-Oberkante)")
+    );
     // Other entries, and a call without `start`: no line.
-    assert!(line(&mut host, "rect", "end", job(json!({"start": "stock", "end": "depth"}))).is_none());
+    assert!(line(&mut host, "about", "end", job(json!({"start": "stock", "end": "depth"}))).is_none());
     assert!(line(&mut host, "sketch", "end", job(json!({"depth": 2}))).is_none());
 }
