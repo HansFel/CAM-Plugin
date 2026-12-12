@@ -25,6 +25,8 @@ pub(crate) const UP: &str = "panel-up";
 pub(crate) const DOWN: &str = "panel-down";
 pub(crate) const SKIP: &str = "panel-skip";
 pub(crate) const REMOVE: &str = "panel-remove";
+pub(crate) const PREVIEW: &str = "preview";
+pub(crate) const POST: &str = "job";
 
 /// The second toolbar (FCam 0.46.0): a new operation on the picked setup. Each button is its own
 /// entry (a button's event names only its entry): entry, label, and the operation entry whose
@@ -159,7 +161,17 @@ fn rows_of(job: &JobView) -> Vec<Row> {
             state: if setup.name == job.current { "aktuell".into() } else { String::new() },
         });
         for (n, (op, id)) in setup.ops.iter().zip(op_ids(&job.name, &setup.name, &setup.ops)).enumerate() {
-            let detail = op.summary.detail();
+            let detail = op.summary.detail(&op.entry);
+            // Hooks cannot read machine files. With an effective machine, tool resolution is
+            // unknown here; the overview and planner perform the full check outside hooks.
+            let missing_tool = setup.machine.as_ref().or(job.machine.as_ref()).is_none() && !job.tools.iter().any(|t| u64::from(t.number) == op.tool);
+            let mut state: Vec<String> = Vec::new();
+            if op.skip {
+                state.push("übersprungen".to_owned());
+            }
+            if missing_tool {
+                state.push(format!("Missing T{}", op.tool));
+            }
             rows.push(Row {
                 id,
                 indent: 2,
@@ -167,7 +179,7 @@ fn rows_of(job: &JobView) -> Vec<Row> {
                 kind: op_kind(op),
                 tool: format!("T{}", op.tool),
                 info: detail.trim_start_matches(" · ").to_owned(),
-                state: if op.skip { "übersprungen".into() } else { String::new() },
+                state: state.join(" · "),
             });
         }
     }
@@ -339,28 +351,55 @@ const ROW_KEYS: [&str; 6] = ["indent", "name", "kind", "tool", "info", "state"];
 /// [`BLANKED_ROWS`], more as the handover allows), so nothing of what the panel showed before
 /// stays. A blanked row has the empty id, which the buttons refuse.
 fn replace_rows(host: &mut dyn Host, cells: Vec<(String, Cell)>, rows: usize) -> Result<(), EntryError> {
-    let mut given: std::collections::BTreeMap<String, Cell> = cells.into_iter().collect();
-    let total = (LISTENER_HANDOVER / (ROW_KEYS.len() + 1)).max(rows + BLANKED_ROWS);
-    let mut out = Vec::with_capacity(total * (ROW_KEYS.len() + 1));
-    for i in 0..total {
-        // One number formatted per row; the keys are appended (formatting is dear in wasm).
-        let mut row = String::with_capacity(ROWS.len() + 12);
-        row.push_str(ROWS);
-        row.push('/');
-        row.push_str(&i.to_string());
-        row.push('/');
-        for key in std::iter::once("id").chain(ROW_KEYS) {
-            let mut path = row.clone();
-            path.push_str(key);
-            let cell = match given.remove(&path) {
-                Some(cell) if i < rows => cell,
-                _ if key == "indent" => Cell::Integer(0),
-                _ => Cell::Text(String::new()),
-            };
-            out.push((path, cell));
+    const WIDTH: usize = ROW_KEYS.len() + 1;
+    let total = (LISTENER_HANDOVER / WIDTH).max(rows + BLANKED_ROWS);
+    // Each given cell straight into its slot, by the row number and key its path names: a map
+    // of paths took about 3,000 fuel a cell (FCam 0.52.1 measured 370,000 for 17 rows).
+    let mut slots: Vec<Option<(String, Cell)>> = Vec::with_capacity(total * WIDTH);
+    slots.resize_with(total * WIDTH, || None);
+    for (path, cell) in cells {
+        if let Some((row, key)) = slot_of(&path)
+            && row < rows
+            && let Some(slot) = slots.get_mut(row * WIDTH + key)
+        {
+            *slot = Some((path, cell));
         }
     }
+    let mut out = Vec::with_capacity(total * WIDTH);
+    let mut prefix = String::with_capacity(ROWS.len() + 12);
+    let mut prefix_row = None;
+    for (index, slot) in slots.into_iter().enumerate() {
+        let (row, key) = (index / WIDTH, index % WIDTH);
+        if let Some(given) = slot {
+            out.push(given);
+            continue;
+        }
+        if prefix_row != Some(row) {
+            prefix_row = Some(row);
+            // One number formatted per row; the keys are appended (formatting is dear in wasm).
+            prefix.clear();
+            prefix.push_str(ROWS);
+            prefix.push('/');
+            prefix.push_str(&row.to_string());
+            prefix.push('/');
+        }
+        let name = if key == 0 { "id" } else { ROW_KEYS[key - 1] };
+        let mut path = String::with_capacity(prefix.len() + name.len());
+        path.push_str(&prefix);
+        path.push_str(name);
+        out.push((path, if name == "indent" { Cell::Integer(0) } else { Cell::Text(String::new()) }));
+    }
     host.set_panel_cells(JOBS_PANEL, out)
+}
+
+/// The row and the key's place (0 for the id, then [`ROW_KEYS`] from 1) a cell's path
+/// `<ROWS>/<row>/<key>` names; `None` for any other path.
+fn slot_of(path: &str) -> Option<(usize, usize)> {
+    let rest = path.strip_prefix(ROWS)?.strip_prefix('/')?;
+    let (row, key) = rest.split_once('/')?;
+    let row = row.parse().ok()?;
+    let key = if key == "id" { 0 } else { ROW_KEYS.iter().position(|k| *k == key)? + 1 };
+    Some((row, key))
 }
 
 /// The design-changed listener: the rows FCam keeps, when they fit the document and are not too
@@ -496,6 +535,30 @@ pub(crate) fn run(host: &mut dyn Host, entry: &str, params: Value) -> Result<Val
                 Ok(json!({"job": job.name, "tool": number}))
             }
         },
+        PREVIEW | POST => {
+            let (job_name, setup_name, number) = match picked(&params)? {
+                row @ RowRef::Op { .. } => {
+                    let f = find_op(host, &row)?;
+                    (f.job, f.setup, Some(f.number))
+                }
+                RowRef::Setup { job, setup } => (job, setup, None),
+                RowRef::Job { job: name } => {
+                    let job = job::load(host, &name)?;
+                    (job.name.clone(), job.current()?.name.clone(), None)
+                }
+                RowRef::Tool { .. } => return Err(refuse("row", "Select a job, setup or operation for preview or output.")),
+            };
+            let job = job::load(host, &job_name)?;
+            job.setup_index(Some(&setup_name))?;
+            if entry == POST {
+                // Open the normal output form with explicit context; merely viewing never changes the current setup.
+                open(host, "job", json!({"job": job_name, "setup": setup_name, "kind": "post"}))?;
+                Ok(json!({"job": job_name, "setup": setup_name, "entry": "job"}))
+            } else {
+                let fields = json!({"job": job_name, "setup": setup_name, "number": number});
+                crate::preview::preview(host, serde_json::from_value(fields).map_err(|e| refuse("params", e.to_string()))?)
+            }
+        }
         UP | DOWN => {
             let row = picked(&params)?;
             let f = find_op(host, &row)?;

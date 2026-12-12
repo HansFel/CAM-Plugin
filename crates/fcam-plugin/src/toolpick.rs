@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::job::{self, JobFile};
 use crate::library::{self, ToolLibrary};
 use crate::model::{self, EdgeList, FaceList, host_reply};
-use crate::turn::{Orientation, Turned};
+use crate::turn::{Frame, Turned};
 use crate::{EntryError, Host, entry_keys, plan_entry, refuse};
 
 /// The entries that choose their tool when the call names none.
@@ -168,7 +168,7 @@ pub(crate) fn planned(
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let mut filled = fields.clone();
     job::fill(host, job, setup, zero, entry, &entry_keys(entry), &mut filled)?;
-    plan_entry(&mut Turned { host, turn: setup.orientation }, entry, filled)
+    plan_entry(&mut Turned { host, turn: setup.frame() }, entry, filled)
 }
 
 /// One library tool and what it suits.
@@ -193,7 +193,7 @@ fn fits(host: &mut dyn Host, job: Option<&JobFile>, lib: &ToolLibrary) -> Result
             Fit { tool: t.clone(), in_job: theirs == Some(t), clash: theirs.is_some_and(|x| x != t), reasons: Vec::new() }
         })
         .collect();
-    let turn = job.and_then(|j| j.current().ok()).map(|s| s.orientation).unwrap_or(Orientation::PlusZ);
+    let turn = job.and_then(|j| j.current().ok()).map(|s| s.frame()).unwrap_or_default();
     for (body, diameter, count) in holes(host, turn)? {
         for fit in &mut out {
             let d = fit.tool.diameter;
@@ -241,7 +241,7 @@ fn fits(host: &mut dyn Host, job: Option<&JobFile>, lib: &ToolLibrary) -> Result
 }
 
 /// Every hole size in every body, as the setup's tool sees it: (body, diameter, count).
-fn holes(host: &mut dyn Host, turn: Orientation) -> Result<Vec<(String, f64, usize)>, EntryError> {
+fn holes(host: &mut dyn Host, turn: Frame) -> Result<Vec<(String, f64, usize)>, EntryError> {
     let inspected = host.run("document.inspect", json!({"bodies": "names", "timeline": false, "sketches": false}))?;
     let names: Vec<String> = inspected
         .get("bodies")

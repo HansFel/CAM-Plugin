@@ -20,3 +20,6 @@ egui = { version = "0.37.0", default-features = false, features = ["monochrome_e
 rfd = "0.17.2"
 # "Automatic" language: the system's language when SolidCraft names none (MIT OR Apache-2.0).
 sys-locale = "0.3.2"
+
+[dev-dependencies]
+fcam-core = { workspace = true }

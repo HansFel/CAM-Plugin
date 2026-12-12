@@ -41,6 +41,51 @@ pub struct Program {
     /// The machine's lines at the end, before the post's end code: its park position.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub park_macro: Vec<String>,
+    /// How every operation is approached (FCam 0.60.0): see [`Approach`].
+    #[serde(default, skip_serializing_if = "Approach::is_program")]
+    pub approach: Approach,
+}
+
+/// How every operation of a program is approached, the first after a tool change included: up,
+/// across to its first point, then down (FCam 0.59.0). Where "up" is, is chosen here (FCam
+/// 0.60.0); it is never below the program's highest move ([`safe_height`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Approach {
+    /// The highest Z any move of the program reaches.
+    #[default]
+    Program,
+    /// A fixed safe height (work Z, mm), at least the program's highest move; refused below it.
+    Height { z: f64 },
+    /// The machine's Z0 in machine coordinates (`G53 G0 Z0`): the top of the Z travel on most
+    /// mills. G-code posts only.
+    MachineZero,
+}
+
+impl Approach {
+    /// Whether it is the default, [`Approach::Program`].
+    pub fn is_program(&self) -> bool {
+        *self == Approach::Program
+    }
+
+    /// The work Z every operation is approached at: the program's highest move, or the fixed
+    /// height, which must not lie below it. For [`Approach::MachineZero`] the program's highest
+    /// move (the writer goes to machine Z0 instead).
+    pub fn height(&self, program: &Program) -> Result<f64> {
+        let highest = safe_height(program);
+        match *self {
+            Approach::Program | Approach::MachineZero => Ok(highest),
+            Approach::Height { z } => {
+                if !z.is_finite() {
+                    return invalid("the safe height must be a finite number");
+                }
+                if z < highest - 1e-9 {
+                    return invalid(format!("the safe height Z{} lies below the program's highest move Z{}", number(z, 3), number(highest, 3)));
+                }
+                Ok(z)
+            }
+        }
+    }
 }
 
 /// The code of work offset `n` (1 to 6): `G54` to `G59`.
@@ -100,6 +145,13 @@ struct Writer<'a> {
     /// Whether a macro took the tool up in machine coordinates: the next rapid goes across in X
     /// and Y first and comes down last (FCam 0.49.0).
     raised: bool,
+    /// The program's safe height: the highest Z any of its moves reaches (work Z, mm). Every
+    /// operation is approached at it (FCam 0.59.0, [`safe_height`]).
+    safe_z: f64,
+    /// Whether the next rapid is the operation's first: the approach (see `rapid`).
+    entering: bool,
+    /// Whether the approach goes up to machine Z0 (`G53 G0 Z0`, [`Approach::MachineZero`]).
+    machine_zero: bool,
 }
 
 impl Writer<'_> {
@@ -191,9 +243,29 @@ impl Writer<'_> {
     }
 
     fn rapid(&mut self, to: Vec3) {
+        let entering = std::mem::take(&mut self.entering);
         // Above everything after a macro: across first, then down.
         if self.pos.is_none() && std::mem::take(&mut self.raised) {
             self.linear(0, to, true, false, None);
+            self.linear(0, to, false, true, None);
+        } else if entering && self.machine_zero {
+            // Up to machine Z0 (FCam 0.60.0), across, then down: Z is unknown in work
+            // coordinates up there, so the next block states it.
+            let up = format!("G53 {} Z0", self.motion(0));
+            let prefix = self.prefix.take();
+            self.block(&up);
+            self.prefix = prefix;
+            self.z = None;
+            self.linear(0, to, true, false, None);
+            self.linear(0, to, false, true, None);
+        } else if entering {
+            // An operation's approach, after a tool change too (FCam 0.59.0): straight up to the
+            // program's safe height, across to the first point there, then straight down to it.
+            // Without a macro the machine's Z after the change is unknown, and the operation's
+            // own clearance may lie below another operation's or the part's highest point.
+            let up = Vec3::new(to.x, to.y, self.safe_z.max(to.z));
+            self.linear(0, up, false, true, None);
+            self.linear(0, up, true, false, None);
             self.linear(0, to, false, true, None);
         } else if self.pos.is_none_or(|p| to.z > p.z) {
             // At program start or after a tool change the machine position is unknown:
@@ -357,6 +429,14 @@ fn cycle_start(c: &DrillCycle, moves: &[Move], from: Option<Vec3>) -> Option<f64
     ((lowest - c.bottom).abs() <= 1e-9 && (last.z - z0).abs() <= 1e-9).then_some(z0)
 }
 
+/// The program's safe height (work Z, mm): the highest point any move of any operation goes to,
+/// which is at least every operation's clearance. Each operation is approached at it: up there
+/// first, across, then down (FCam 0.59.0), so the way in never runs below a height the program
+/// uses to clear the part elsewhere.
+pub fn safe_height(program: &Program) -> f64 {
+    program.operations.iter().flat_map(|op| op.path.moves.iter()).filter_map(Move::target).map(|p| p.z).fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// Writes `program` for the controller `post` describes.
 pub fn emit(program: &Program, post: &Post) -> Result<String> {
     post.validate()?;
@@ -382,6 +462,9 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         feed: None,
         prefix: None,
         raised: false,
+        safe_z: program.approach.height(program)?,
+        entering: false,
+        machine_zero: program.approach == Approach::MachineZero,
     };
     let offset = program.work_offset.unwrap_or(1);
     // A post that leaves the offset to the operator can only mean the first one.
@@ -449,6 +532,7 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
             coolant = op.coolant;
         }
         w.reset();
+        w.entering = true;
         check_comp(op, post)?;
         let mut runs = op.path.comp.iter().peekable();
         // Tapped holes are always written as their cycle; drilled ones when the post has canned cycles.

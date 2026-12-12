@@ -121,6 +121,12 @@ struct ParamsLite {
     bottom_z: Option<IgnoredAny>,
     kind: Option<String>,
     islands: Option<IgnoredAny>,
+    start: Option<String>,
+    start_offset: Option<f64>,
+    end: Option<String>,
+    top: Option<f64>,
+    end_z: Option<f64>,
+    breakthrough: Option<f64>,
 }
 
 fn op_lite(raw: &RawValue) -> Option<OpView> {
@@ -147,6 +153,13 @@ fn op_lite(raw: &RawValue) -> Option<OpView> {
             stock_to_leave: p.stock_to_leave,
             floor_stock: p.floor_stock,
             finish: p.finish == Some(true),
+            start: p.start.filter(|s| !s.is_empty()),
+            start_offset: p.start_offset,
+            end: p.end.filter(|s| !s.is_empty()),
+            top: p.top,
+            end_z: p.end_z,
+            breakthrough: p.breakthrough,
+            kind: p.kind.clone(),
         },
         skip,
         stamp: stamp_of(fields.iter().map(|(k, v)| (k.as_str(), v.get()))),

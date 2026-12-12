@@ -1,0 +1,7 @@
+{
+  "entry": "model-face",
+  "description": "Planen nach FCam 0.54.1: Start bei Rohteil-Oberkante, Ende bei der unteren Fläche der Stufe (Z 10): das ganze Rohteil wird bis Z 10 abgefräst, um die höhere Stufe herum.",
+  "design": "fixtures/stufe-job.sc",
+  "params": {"job": "Stufe", "body": "Stufe", "faces": ["F1:+z"], "start": "stock", "end": "face", "tool_number": 1, "stepover": 7, "add": false},
+  "expect": {"reply": {"result": {"faces": ["F1:+z"], "bottom": -15.0}}}
+}

@@ -14,6 +14,7 @@ mod dialog;
 mod edge;
 mod edges;
 mod face;
+mod heights;
 mod job;
 mod library;
 mod machines;
@@ -477,6 +478,14 @@ impl Host for Tracked<'_> {
 
 fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<String, EntryError> {
     let mut params: Value = serde_json::from_str(params).map_err(|e| refuse("params", format!("not JSON: {e}")))?;
+    // Reuse normal edit entries for panel events: the host permits only 32 declared entries.
+    if matches!(entry, "preview" | "job") && params.get("panel").is_some() {
+        if params["panel"] != panel::JOBS_PANEL || params["event"] != "press" {
+            return Err(refuse("panel", "Preview and output require a press in the FCam jobs panel."));
+        }
+        let reply = panel::jobs::run(host, entry, params)?;
+        return serde_json::to_string(&reply).map_err(|e| refuse("result", e.to_string()));
+    }
     let mut save = true;
     let mut replace: Option<usize> = None;
     let mut picks_before: Option<(serde_json::Map<String, Value>, Vec<String>)> = None;
@@ -509,9 +518,9 @@ fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<Strin
                     Some(name) => {
                         let job = job::load(host, name)?;
                         let setup = job.current()?;
-                        (setup.orientation, setup.name.clone())
+                        (setup.frame(), setup.name.clone())
                     }
-                    None => (turn::Orientation::PlusZ, String::new()),
+                    None => (turn::Frame::default(), String::new()),
                 };
                 if let Some(geometry) = fields.get_mut("geometry") {
                     turn.turn_value(geometry);
@@ -670,6 +679,9 @@ fn zero_from_selection(host: &mut dyn Host, fields: &mut serde_json::Map<String,
     if let Some(orientation) = selection::orientation_pick(host, fields)? {
         fields.insert("orientation".into(), json!(orientation));
     }
+    if let Some(x) = selection::x_axis_pick(host, fields)? {
+        fields.insert("x_axis".into(), json!(x));
+    }
     let picked = selection::zero_pick(host, fields)?;
     for (key, value) in ["zero_x", "zero_y", "zero_z"].into_iter().zip(picked) {
         if let Some(v) = value {
@@ -727,7 +739,18 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, change: Change, params: 
     let picked = toolpick::tool_for(host, &mut job, s, zero, entry, &mut recorded)?;
     let mut fields = recorded.clone();
     job::fill(host, &job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
-    let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].orientation }, entry, fields)?;
+    let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].frame() }, entry, fields)?;
+    // Never deeper under the stock than a breakthrough (FCam 0.59.0), as the job plans it too.
+    if let Ok(stock) = job::setup_stock(host, &job, s) {
+        job::above_stock_floor(&planned, &recorded, &stock, zero, job.setups[s].frame())?;
+        // Deeper than the flutes: said, not refused.
+        let flutes = job::flute_warnings(&planned.program.operations, &stock, zero, job.setups[s].frame());
+        if !flutes.is_empty() {
+            let mut all: Vec<Value> = planned.extra.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
+            all.extend(flutes.into_iter().map(Value::from));
+            planned.extra.insert("warnings".into(), Value::Array(all));
+        }
+    }
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
     let mut result = post_planned(planned)?;
@@ -781,7 +804,8 @@ pub(crate) fn entry_keys(entry: &str) -> Vec<&'static str> {
 }
 
 /// Plans one operation entry with its filled fields, for the dialog and for the job's post.
-pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::Map<String, Value>) -> Result<Planned, EntryError> {
+pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, mut fields: serde_json::Map<String, Value>) -> Result<Planned, EntryError> {
+    heights::apply(host, entry, &mut fields)?;
     let params = Value::Object(fields);
     match entry {
         "rect" => rect_plan(flat_input(params, RECT_KEYS)?, None),
@@ -804,6 +828,7 @@ pub(crate) fn plan_entry(host: &mut dyn Host, entry: &str, fields: serde_json::M
 const SKETCH_ENTRY_KEYS: &[&str] = &[
     "sketch",
     "dogbone",
+    "rest_after",
     "body",
     "edges",
     "edge_names",
@@ -884,10 +909,13 @@ fn run_entry(host: &mut dyn Host, entry: &str, params: Value) -> Result<Value, E
         "contour" => contour_entry(input(params)?)?,
         "pocket" => pocket_entry(input(params)?)?,
         "drill" => drill_entry(input(params)?)?,
-        "rect" => rect_entry(flat_input(params, RECT_KEYS)?, None)?,
+        // With "Start"/"Boden" as in a job (FCam 0.59).
+        "rect" | "hole-pattern" => {
+            let Value::Object(fields) = params else { return Err(refuse("params", "the fields must be a JSON object")) };
+            post_planned(plan_entry(host, entry, fields)?)?
+        }
         "rect-contour" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Contour))?,
         "rect-pocket" => rect_entry(flat_input(params, RECT_KEYS)?, Some(Kind::Pocket))?,
-        "hole-pattern" => hole_pattern(flat_input(params, PATTERN_KEYS)?)?,
         "model-holes" => model::holes(host, input(params)?)?,
         "model-face" => face::face_body(host, input(params)?)?,
         "sketch" => match sketch_route(params) {
@@ -1187,6 +1215,10 @@ pub(crate) struct PocketInput {
     /// Relieve every sharp inner corner (a dog bone, [`fcam_core::ContourParams::dogbone`]).
     #[serde(default)]
     dogbone: bool,
+    /// Rest machining: the diameter of the larger tool that cleared this pocket before (mm). The
+    /// pass then cuts only what that tool left ([`fcam_core::pocket_rest`]); that pocket left the
+    /// same stock on its walls as this one.
+    rest_after: Option<f64>,
 }
 
 /// Holes drilled at points in work XY (mm), in pecks or in one feed each.
@@ -1391,6 +1423,33 @@ fn pocket_finish(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &
     Ok(path)
 }
 
+/// A pocket's rest pass after a tool of `prior` mm: refused with a finishing pass, a stepover
+/// above the tool's radius, and where the larger tool left nothing this tool reaches.
+fn pocket_rest_path(
+    regions: &[Region2],
+    tool: &Tool,
+    params: PocketParams,
+    prior: f64,
+    finish: bool,
+    cut: &Cut,
+) -> Result<fcam_core::Toolpath, EntryError> {
+    if finish {
+        return Err(refuse("rest_after", "Restmaterial und Schlichtgang zusammen gehen nicht; den Schlichtgang als eigene Bearbeitung anlegen"));
+    }
+    if !(prior.is_finite() && prior > tool.diameter) {
+        return Err(refuse("rest_after", format!("das vorige Werkzeug muss größer sein als dieses (Ø {} mm)", tool.diameter)));
+    }
+    if params.stepover > tool.radius() + 1e-9 {
+        return Err(refuse("stepover", format!("beim Restmaterial höchstens der Werkzeugradius ({} mm)", tool.radius())));
+    }
+    let rest = fcam_core::RestParams { pocket: params, prior_diameter: prior, prior_stock_to_leave: params.stock_to_leave };
+    let path = fcam_core::pocket_rest(regions, tool, &rest, cut)?;
+    if path.moves.is_empty() {
+        return Err(refuse("rest_after", format!("ein Werkzeug Ø {prior} mm lässt in dieser Tasche nichts stehen, das dieses Werkzeug erreicht")));
+    }
+    Ok(path)
+}
+
 fn pocket_entry(input: PocketInput) -> Result<Value, EntryError> {
     post_program_plan(pocket_plan(input)?)
 }
@@ -1416,8 +1475,13 @@ pub(crate) fn pocket_plan(input: PocketInput) -> Result<Planned, EntryError> {
         ramp_angle: input.ramp_angle.to_radians(),
         dogbone: input.dogbone,
     };
-    let path = if input.finish { pocket_finish(&regions, &tool, &params, &cut)? } else { pocket(&regions, &tool, &params, &cut)? };
-    let name = finish_name(input.name.unwrap_or_else(|| "Pocket".into()), input.finish);
+    let (path, name) = match input.rest_after {
+        Some(prior) => {
+            (pocket_rest_path(&regions, &tool, params, prior, input.finish, &cut)?, format!("{} rest", input.name.unwrap_or_else(|| "Pocket".into())))
+        }
+        None if input.finish => (pocket_finish(&regions, &tool, &params, &cut)?, finish_name(input.name.unwrap_or_else(|| "Pocket".into()), true)),
+        None => (pocket(&regions, &tool, &params, &cut)?, input.name.unwrap_or_else(|| "Pocket".into())),
+    };
     let job = Job {
         name,
         tool,
@@ -1466,16 +1530,32 @@ pub(crate) fn drill_plan(input: DrillInput) -> Result<Planned, EntryError> {
 // with the G-code as a list of lines, readable in the dialog's JSON view.
 
 /// The entries whose dialog has the `depth_at` selection field (the cut's bottom picked on the model).
-pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge"];
+pub(crate) const DEPTH_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face", "rect", "hole-pattern"];
 
 /// The entries whose dialog has the `top_at` selection field (the cut's top picked on the model).
-pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch"];
+pub(crate) const TOP_PICK_ENTRIES: &[&str] = &["sketch", "sketch-slot", "sketch-edge", "model-face", "rect", "hole-pattern"];
 
 /// The keys of [`Flat`], and of the two flat entries with it. Serde can't refuse unknown fields
 /// of a struct with a flattened part, so [`flat_input`] does.
-const FLAT_KEYS: &[&str] =
-    &["tool_number", "tool_diameter", "flute_length", "corner_radius", "top", "top_z", "depth", "bottom_z", "feed", "spindle_rpm", "coolant", "post"];
-const RECT_KEYS: &[&str] = &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish"];
+const FLAT_KEYS: &[&str] = &[
+    "tool_number",
+    "tool_diameter",
+    "flute_length",
+    "corner_radius",
+    "top",
+    "top_z",
+    "top_offset",
+    "plane_depth",
+    "depth",
+    "bottom_z",
+    "bottom_plane",
+    "feed",
+    "spindle_rpm",
+    "coolant",
+    "post",
+];
+const RECT_KEYS: &[&str] =
+    &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish", "zero_z"];
 const PATTERN_KEYS: &[&str] =
     &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
 
@@ -1505,6 +1585,18 @@ struct Flat {
     /// pick; it wins over `top` ([`Flat::resolve_top`]).
     #[serde(default)]
     top_z: Option<f64>,
+    /// The top this far above the operation's own plane (mm), from "Start: Fläche / Skizzenebene"
+    /// ([`heights`]); it wins over `top` ([`Flat::on_plane`]).
+    #[serde(default)]
+    top_offset: Option<f64>,
+    /// The cut ends on the operation's own plane, from "Boden: auf Fläche / Skizzenebene" ([`heights`]); it wins
+    /// over `depth` and `bottom_z` ([`Flat::on_plane`]).
+    #[serde(default)]
+    bottom_plane: bool,
+    /// The cut ends this far below the operation's own plane (mm), from "Boden: Tiefe unter
+    /// Fläche / Skizzenebene" ([`heights`], FCam 0.59); it wins over `depth` and `bottom_z`.
+    #[serde(default)]
+    plane_depth: Option<f64>,
     /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
     #[serde(default)]
     depth: f64,
@@ -1564,9 +1656,29 @@ impl Flat {
     /// Z, the highest point of the design) down to it. Such a pick was refused before, so no kept
     /// operation changes. Resolves a picked top first.
     pub(crate) fn top_over(&mut self, plane: f64, part_top: f64, zero_z: f64) -> Result<f64, EntryError> {
+        self.on_plane(plane, zero_z)?;
         self.resolve_top(zero_z)?;
         let floor = self.top.is_none() && self.bottom_z.is_some_and(|z| ((z - zero_z) - plane).abs() <= 0.001);
         Ok(if floor && part_top > plane + 1e-9 { part_top } else { plane })
+    }
+
+    /// Resolves the heights given against the operation's own `plane` (work Z, the work zero at
+    /// model Z `zero_z`): `top_offset` becomes `top`, `bottom_plane` the bottom at the plane.
+    pub(crate) fn on_plane(&mut self, plane: f64, zero_z: f64) -> Result<(), EntryError> {
+        if let Some(offset) = self.top_offset.take() {
+            self.top_z = None;
+            self.top = Some(plane + offset);
+        }
+        if std::mem::take(&mut self.bottom_plane) {
+            self.bottom_z = Some(plane + zero_z);
+        }
+        if let Some(depth) = self.plane_depth.take() {
+            if !(depth.is_finite() && depth > 0.0) {
+                return Err(refuse("depth", "die Tiefe unter Fläche / Skizzenebene ist größer als 0 mm"));
+            }
+            self.bottom_z = Some(plane - depth + zero_z);
+        }
+        Ok(())
     }
 
     /// Turns a picked top (`top_z`, model Z) into `top` (work Z), the work zero at model Z
@@ -1594,6 +1706,9 @@ impl Flat {
         // A picked top is never dropped: an entry that does not resolve it refuses it.
         if self.top_z.is_some() {
             return Err(refuse(selection::TOP_AT, "diese Bearbeitung nimmt keine am Modell gewählte Oberkante; „Oberkante Z“ eingeben"));
+        }
+        if self.top_offset.is_some() || self.bottom_plane || self.plane_depth.is_some() {
+            return Err(refuse("start", "diese Bearbeitung hat keine eigene Fläche; Oberkante und Tiefe als Zahl eingeben"));
         }
         let top = self.top.unwrap_or(default_top);
         let bottom = top - self.depth;
@@ -1637,6 +1752,10 @@ pub(crate) struct RectInput {
     /// The finishing pass (see [`PocketInput::finish`]).
     #[serde(default)]
     finish: bool,
+    /// The work zero's model Z, for a top or bottom given as model Z (FCam 0.59: "Start" and
+    /// "Boden" of [`heights`]).
+    #[serde(default)]
+    zero_z: f64,
     #[serde(flatten)]
     flat: Flat,
 }
@@ -1684,7 +1803,10 @@ fn rect_entry(input: RectInput, fixed: Option<Kind>) -> Result<Value, EntryError
 }
 
 /// [`rect_entry`] before posting.
-pub(crate) fn rect_plan(input: RectInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
+pub(crate) fn rect_plan(mut input: RectInput, fixed: Option<Kind>) -> Result<Planned, EntryError> {
+    // A top or bottom from "Start"/"Boden" (model Z) becomes the top and depth; up to 0.58 the
+    // top was typed (default 0) and the depth counted from it, which this leaves alone.
+    input.flat.resolve_bottom(0.0, input.zero_z)?;
     match fixed.or(input.kind).unwrap_or(Kind::Contour) {
         Kind::Contour => rect_contour(input, fixed.is_some()),
         Kind::Pocket => rect_pocket(input, fixed.is_some()),
@@ -1724,9 +1846,8 @@ pub(crate) struct HolePatternInput {
     zero_x: f64,
     #[serde(default)]
     zero_y: f64,
-    /// Read so a job's setup can pass it; the holes' top is `top`.
+    /// The work zero's model Z, for a top or bottom given as model Z (FCam 0.59).
     #[serde(default)]
-    #[allow(dead_code)]
     zero_z: f64,
     #[serde(default)]
     x: f64,
@@ -1753,12 +1874,9 @@ pub(crate) struct HolePatternInput {
 /// Most holes of one pattern, as `drill` allows.
 const MAX_PATTERN_HOLES: u64 = 10_000;
 
-fn hole_pattern(input: HolePatternInput) -> Result<Value, EntryError> {
-    post_planned(hole_pattern_plan(input)?)
-}
-
 /// [`hole_pattern`] before posting.
-pub(crate) fn hole_pattern_plan(input: HolePatternInput) -> Result<Planned, EntryError> {
+pub(crate) fn hole_pattern_plan(mut input: HolePatternInput) -> Result<Planned, EntryError> {
+    input.flat.resolve_bottom(0.0, input.zero_z)?;
     let (columns, rows) = (u64::from(input.columns), u64::from(input.rows));
     if columns == 0 || rows == 0 || columns * rows > MAX_PATTERN_HOLES {
         return Err(refuse("columns", format!("a pattern needs 1 to {MAX_PATTERN_HOLES} holes, columns × rows is {}", columns * rows)));
@@ -2457,9 +2575,9 @@ mod tests {
     #[test]
     fn the_manifest_names_every_entry_and_fits_the_hosts_limits() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
-        // SolidCraft 0.45 refuses a plugin.json over 64 KiB, and entry names other than
-        // lowercase letters, digits and inner hyphens.
-        assert!(MANIFEST.len() <= 64 * 1024, "plugin.json is {} bytes", MANIFEST.len());
+        // SolidCraft refuses a plugin.json over its cap (64 KiB from 0.45, 128 KiB from 0.59), and
+        // entry names other than lowercase letters, digits and inner hyphens.
+        assert!(MANIFEST.len() <= MANIFEST_CAP, "plugin.json is {} bytes", MANIFEST.len());
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         // The app (0.48.1; not its `plugin check`) refuses a description over 240 printable characters.
         let description = manifest["description"].as_str().unwrap();
@@ -2486,6 +2604,10 @@ mod tests {
         assert_eq!(manifest["id"], PLUGIN_ID);
     }
 
+    /// The largest plugin.json SolidCraft takes: 128 KiB since 0.59 (upstream #28774), which
+    /// FCam needs since 0.55.0; 64 KiB from 0.45 to 0.58.
+    const MANIFEST_CAP: usize = 128 * 1024;
+
     #[test]
     fn the_manifest_leaves_room_for_the_next_entries() {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
@@ -2494,9 +2616,11 @@ mod tests {
         // quarter stayed free for the next entries (the panels' layouts are files of their own
         // since FCam 0.49.2). FCam has the host's 32 entries since 0.48.0, so what is left only
         // has to hold new fields: 14 KiB since the stock's margin per side (FCam 0.49.7), 13 KiB
-        // since facing picked faces and the dog bone (FCam 0.50.0).
-        let free = 64 * 1024 - MANIFEST.len();
-        assert!(free >= 13 * 1024, "plugin.json leaves only {free} bytes free");
+        // since facing picked faces and the dog bone (FCam 0.50.0), 11 KiB since every milling
+        // entry has „Start bei“ and „Ende bei“ (FCam 0.54.0). SolidCraft 0.59 doubled the cap
+        // to 128 KiB (FCam 0.55.0): a quarter of it stays free.
+        let free = MANIFEST_CAP - MANIFEST.len();
+        assert!(free >= 32 * 1024, "plugin.json leaves only {free} bytes free");
     }
 
     /// The app's plugin dialog draws a number, a whole number, a checkbox, a choice or a text per
@@ -2532,11 +2656,31 @@ mod tests {
                     "x-solidcraft-icon",
                     "x-solidcraft-field-order",
                     "x-solidcraft-sections",
-                    "x-solidcraft-preview"
+                    "x-solidcraft-preview",
+                    "x-solidcraft-submit-label",
+                    "x-solidcraft-dialog"
                 ]
                 .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // The Run button's own words (SolidCraft 0.62, #30416): one line of 1 to 60 characters.
+            if let Some(label) = schema.get("x-solidcraft-submit-label") {
+                let label = label.as_str().unwrap_or_default();
+                assert!((1..=60).contains(&label.chars().count()) && !label.contains('\n'), "{name}: submit label `{label}`");
+            }
+            // A button that runs without a dialog (SolidCraft 0.62, #30769): only `false`, only on
+            // an entry without fields and hook, where it changes something.
+            if let Some(dialog) = schema.get("x-solidcraft-dialog") {
+                assert_eq!(dialog, &json!(false), "{name}");
+                assert!(schema["properties"].as_object().unwrap().is_empty() && entry.get("dialog_hook").is_none(), "{name}: x-solidcraft-dialog");
+                assert!(entry.get("slots").is_some(), "{name}: x-solidcraft-dialog on an entry without a button");
+            }
+            // Off the ribbon and the Plugins menu (SolidCraft 0.62, #30327): only `false`, never
+            // with a place of its own.
+            if let Some(host_ui) = entry.get("host_ui") {
+                assert_eq!(host_ui, &json!(false), "{name}");
+                assert!(entry.get("slots").is_none(), "{name}: host_ui false with slots");
+            }
             // SolidCraft 0.54 titles the dialog, grouped menus and workspace buttons with the
             // schema's title and shows its description above the fields (the plugin's own
             // description no longer). A command with a menu place has both; the title is its menu
@@ -2621,6 +2765,13 @@ mod tests {
                         }
                         &["oneOf"]
                     }
+                    // Choices the dialog hook lists, with titles (SolidCraft 0.61, #30332): only the
+                    // tool dropdown, which FCam's hook answers.
+                    ("string", false) if p.get("x-solidcraft-choices").is_some() => {
+                        assert_eq!((key.as_str(), &p["x-solidcraft-choices"]), (toolchoice::FIELD, &json!("hook")), "{name}.{key}");
+                        assert!(entry.get("dialog_hook").is_some(), "{name}.{key}: the hook lists the choices");
+                        &["x-solidcraft-choices"]
+                    }
                     ("string", false) => &["minLength", "maxLength"],
                     // A selection field (SolidCraft 0.44): version 1, categories the app knows.
                     ("array", false) => {
@@ -2630,13 +2781,20 @@ mod tests {
                             let known = ["profile", "edge", "face", "body", "sketch_point", "sketch_curve"];
                             assert!(known.contains(&c.as_str().unwrap()), "{name}.{key}: {c}");
                         }
-                        let fields = [selection::PICKS, selection::DEPTH_AT, selection::TOP_AT, selection::START_AT, selection::ORIENTATION_FACE]
-                            .into_iter()
-                            .chain(selection::ZERO_AXIS_PICKS)
-                            .collect::<Vec<_>>();
+                        let fields = [
+                            selection::PICKS,
+                            selection::DEPTH_AT,
+                            selection::TOP_AT,
+                            selection::START_AT,
+                            selection::ORIENTATION_FACE,
+                            selection::X_AXIS_PICK,
+                        ]
+                        .into_iter()
+                        .chain(selection::ZERO_AXIS_PICKS)
+                        .collect::<Vec<_>>();
                         assert!(fields.contains(&key.as_str()), "{name}: the selection fields are {fields:?}");
                         // Only `setup` resolves the face that sets its orientation.
-                        if key == selection::ORIENTATION_FACE || selection::ZERO_AXIS_PICKS.contains(&key.as_str()) {
+                        if key == selection::ORIENTATION_FACE || key == selection::X_AXIS_PICK || selection::ZERO_AXIS_PICKS.contains(&key.as_str()) {
                             assert_eq!(name, "setup", "`{key}` is the setup entry's");
                         }
                         // Only the `sketch` entry resolves the top and the start.
@@ -2672,6 +2830,9 @@ mod tests {
             if let Some(inner) = c.get("not") {
                 return !shown(Some(inner), values);
             }
+            if let Some(list) = c.get("all") {
+                return list.as_array().unwrap().iter().all(|inner| shown(Some(inner), values));
+            }
             let v = values.get(c["field"].as_str().unwrap());
             match (c.get("eq"), c.get("in")) {
                 (Some(want), _) => v == Some(want),
@@ -2683,10 +2844,16 @@ mod tests {
             ("model-bore", json!({"kind": "helix"}), &["pitch", "climb", "stepdown"], &["thread_diameter", "left_hand"]),
             ("model-bore", json!({"kind": "thread"}), &["pitch", "thread_diameter", "left_hand"], &["climb", "stepdown"]),
             ("model-bore", json!({"kind": "tap"}), &["pitch", "thread_diameter"], &["climb", "stepdown", "left_hand"]),
-            ("sketch-edge", json!({"kind": "chamfer"}), &["width", "tip_offset", "side"], &["depth", "depth_at", "max_width"]),
-            ("sketch-edge", json!({"kind": "engrave"}), &["depth", "depth_at", "max_width"], &["width", "tip_offset", "side"]),
-            ("sketch", json!({"kind": "pocket"}), &["stepover", "depth", "depth_at"], &["side", "tabs", "lead_radius"]),
-            ("sketch", json!({}), &["side", "tabs", "lead_radius", "depth"], &["stepover"]),
+            ("sketch-edge", json!({"kind": "chamfer", "end": "depth"}), &["width", "tip_offset", "side"], &["depth", "depth_at", "max_width"]),
+            ("sketch-edge", json!({"kind": "engrave", "end": "depth"}), &["depth", "max_width"], &["width", "tip_offset", "side", "depth_at"]),
+            ("sketch-edge", json!({"kind": "engrave", "end": "pick"}), &["depth_at"], &["depth"]),
+            ("sketch", json!({"kind": "pocket", "end": "depth"}), &["stepover", "depth"], &["side", "tabs", "lead_radius", "depth_at"]),
+            ("sketch", json!({"end": "pick"}), &["side", "tabs", "lead_radius", "depth_at"], &["stepover", "depth"]),
+            // „Start bei“ and „Ende bei“ (FCam 0.54): each choice shows the fields it reads.
+            ("sketch", json!({"start": "stock"}), &["start_offset"], &["top", "top_at"]),
+            ("sketch-slot", json!({"start": "value", "end": "face"}), &["top"], &["start_offset", "top_at", "depth", "depth_at"]),
+            ("model-face", json!({"start": "pick", "end": "depth"}), &["top_at", "depth"], &["start_offset", "top", "depth_at"]),
+            ("model-face", json!({"start": "body", "end": "face"}), &["start_offset"], &["top", "top_at", "depth", "depth_at"]),
             ("tool", json!({"kind": "tap"}), &["pitch", "diameter"], &["tip_angle", "tip_diameter", "corner_radius"]),
             ("tool", json!({"kind": "bull_nose"}), &["corner_radius", "diameter"], &["tip_angle", "pitch"]),
             ("setup", json!({}), &["stock_min_x", "stock_diameter", "stock_body", "zero_x", "box_x"], &[]),
@@ -2700,7 +2867,16 @@ mod tests {
         ];
         for (name, values, visible, hidden) in cases {
             let e = entry(name);
-            let props = e["input_schema"]["properties"].as_object().unwrap();
+            // A shared field's condition is in the manifest's `$defs`.
+            let props: serde_json::Map<String, Value> = e["input_schema"]["properties"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, p)| {
+                    let r = p.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/"));
+                    (k.clone(), r.map_or_else(|| p.clone(), |d| manifest["$defs"][d].clone()))
+                })
+                .collect();
             let values = values.as_object().unwrap();
             for f in *visible {
                 assert!(shown(props[*f].get("x-solidcraft-visible-when"), values), "{name} {values:?}: `{f}` is hidden");
@@ -2732,6 +2908,10 @@ mod tests {
                     // A switch steers too (the stock's "Zugabe je Seite", FCam 0.49.7).
                     return Some(vec![Value::Bool(true), Value::Bool(false)]);
                 }
+                if f["x-solidcraft-choices"] == "hook" {
+                    // The tool dropdown: the hook's fixed choices besides the tool numbers.
+                    return Some(vec![json!(toolchoice::AUTO), json!(toolchoice::OTHER)]);
+                }
                 f["enum"].as_array().cloned().or_else(|| f["oneOf"].as_array().map(|options| options.iter().map(|o| o["const"].clone()).collect()))
             })
             .unwrap_or_else(|| panic!("{name}.{key}: `{field}` is no choice"));
@@ -2758,8 +2938,9 @@ mod tests {
                 "kind" => json!("helix"),
                 "strategy" => json!("one-way"),
                 "direction" => json!("angle"),
-                "canned_cycles" | "coolant" | "climb" | "left_hand" | "finish_edges" => json!(true),
+                "canned_cycles" | "coolant" | "climb" | "left_hand" | "finish_edges" | "bottom_plane" | "depth_from_top" => json!(true),
                 "faces" => json!(["F1:top"]),
+                "stock_area" => json!([0.0, 0.0, 10.0, 10.0]),
                 "tool_number" => json!(1),
                 _ => json!(1.0),
             }

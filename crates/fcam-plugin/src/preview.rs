@@ -1,30 +1,29 @@
 //! `preview`: draw a job's planned toolpaths into the model as a 3D sketch.
 //!
-//! Plugins get viewport overlays only with a later plugin phase, but SolidCraft v0.43.0 can already
-//! draw 3D curves in a sketch with 3D on (`sketch.line3d`, `sketch.arc3d`). So this edit entry
-//! draws the job's toolpaths as one new sketch per call, named `FCam <job>` (or `FCam <job> <n>`
-//! for one operation). Work coordinates go back to model coordinates by adding the setup's zero.
+//! The current host draws these paths with `sketch.line3d`, not a transient viewport overlay.
+//! This edit entry creates or replaces a saved snapshot of an explicit setup or operation.
+//! Work coordinates return to model coordinates through the setup frame and resolved zero.
 //! Feed moves become polylines, split into chains at every rapid; arcs become polylines within
 //! 0.01 mm (`Toolpath::points`), which keeps one code path for chains and splitting — the chord
 //! error is far below what is drawn. With `rapids` the rapid moves are drawn too.
 //!
 //! FCam deletes only sketches it created itself: the feature id `sketch.create` returns is
-//! recorded in FCam's design document (`{"previews": {"<preview name>": <id>}}`, a separate key
-//! from the jobs) and the next call deletes that id and nothing else. A sketch of the same name
+//! recorded with its job/setup/operation context in `preview_snapshots`. The legacy `previews`
+//! name-to-ID map remains readable; neither map infers ownership from name prefixes. A same-name
 //! that FCam did not record — one the user made or named that way, or a preview from FCam 0.17
 //! before the record existed — is left standing and named in the reply. The record and the
 //! deletion are in the same transaction as the drawing; the host commits it only when the entry
 //! succeeds, so a refused call changes nothing.
 
 use fcam_core::{Move, Program, SimReport, ToolKind};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcore_record::Vec3;
 
 use super::job::{self, OperationRecord};
 use super::stock::StockShape;
-use super::turn::{Orientation, Turned};
-use super::{EntryError, Host, entry_keys, plan_entry, refuse};
+use super::turn::Frame;
+use super::{EntryError, Host, refuse};
 
 /// Most points one call draws, over all operations.
 const MAX_POINTS: usize = 20_000;
@@ -35,6 +34,23 @@ const ARC_TOLERANCE: f64 = 0.01;
 /// The key of FCam's preview records in the design document: `<preview name>` -> feature id.
 /// Separate from the job's `jobs` key, so `job::save` and the preview never overwrite each other.
 const PREVIEWS: &str = "previews";
+/// Context belongs to the feature ID, not its editable display name.
+const SNAPSHOTS: &str = "preview_snapshots";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct Snapshot {
+    job: String,
+    setup: String,
+    number: Option<usize>,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum PreviewAction {
+    #[default]
+    Show,
+    Remove,
+}
 
 /// `preview`: the job's toolpaths drawn as a 3D sketch in the model.
 #[derive(Deserialize)]
@@ -43,6 +59,11 @@ pub(crate) struct PreviewInput {
     /// The job to show; by default `job`.
     #[serde(default = "default_job")]
     job: String,
+    /// Omitted: the current setup. Viewing another setup does not make it current.
+    #[serde(default)]
+    setup: Option<String>,
+    #[serde(default)]
+    action: PreviewAction,
     /// One operation, counted from 1; by default every operation that is not skipped.
     number: Option<usize>,
     /// Draw the rapid moves too; by default only the moves at feed.
@@ -59,8 +80,21 @@ fn default_job() -> String {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value, EntryError> {
     let job = job::load(host, &input.job)?;
-    // The current setup's operations: the ones the job's list shows first.
-    let setup = job.current()?;
+    let index = job.setup_index(input.setup.as_deref())?;
+    let setup = &job.setups[index];
+    let snapshot = Snapshot { job: job.name.clone(), setup: setup.name.clone(), number: input.number };
+    let job_name = if job.setups.len() > 1 { format!("{} {}", job.name, setup.name) } else { job.name.clone() };
+    let name = match input.number {
+        Some(n) => format!("FCam {job_name} {n}"),
+        None => format!("FCam {job_name}"),
+    };
+    if input.action == PreviewAction::Remove {
+        let removed =
+            remove_matching(host, |s| s.job == snapshot.job && s.setup == snapshot.setup && (input.number.is_none() || s.number == input.number))?;
+        // Legacy records contain only a display name and ID. Never infer ownership by prefix.
+        let legacy = remove_legacy(host, &name)?;
+        return Ok(json!({"job": job.name, "setup": setup.name, "removed": removed + legacy}));
+    }
     let ops = &setup.operations;
     let chosen: Vec<(usize, &OperationRecord)> = match input.number {
         Some(n) => {
@@ -84,33 +118,40 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         }
     };
 
-    // Plan every chosen operation against the current model, as the job's post does.
-    // The zero as the post finds it, a zero on the stock box included.
-    let index = job.setups.iter().position(|s| std::ptr::eq(s, setup)).unwrap_or(0);
-    let zero = job::setup_zero(host, &job, index)?;
+    // Plan every chosen operation against the current model through the shared seam, so the
+    // sketch, the window's view and the post all draw and run the same planned moves. The zero
+    // comes with it, a zero on the stock box included.
+    let planned_setup = job::plan_setup(host, &job, index)?;
+    let zero = planned_setup.zero;
     let mut chains: Vec<Vec<[f64; 3]>> = Vec::new();
     let mut points = 0usize;
     for (number, op) in &chosen {
-        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
-        let mut params = op.params.clone();
-        job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
+        let at = |e: &EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e.clone() };
+        // The chosen operations are never skipped, so each has a plan or its own error.
+        let planned = planned_setup.operations[number - 1].result.as_ref().unwrap().as_ref().map_err(at)?;
         for operation in &planned.program.operations {
-            chains_of(&operation.path, zero, setup.orientation, input.rapids, &mut chains, &mut points)?;
+            chains_of(&operation.path, zero, setup.frame(), input.rapids, &mut chains, &mut points)?;
         }
     }
     if points > MAX_POINTS {
-        return Err(refuse("number", "zu viele Punkte; einzelne Bearbeitung zeigen"));
+        return Err(point_limit());
     }
 
     // One new sketch per call, on XY, 3D on; only an earlier preview FCam recorded goes first. A
     // job with several setups names the setup too.
-    let job_name = if job.setups.len() > 1 { format!("{} {}", job.name, setup.name) } else { job.name.clone() };
-    let name = match input.number {
-        Some(n) => format!("FCam {job_name} {n}"),
-        None => format!("FCam {job_name}"),
-    };
-    let (replaced, kept) = replace_own(host, &name)?;
+    let replaced = remove_matching(host, |s| s.job == snapshot.job && s.setup == snapshot.setup && s.number == snapshot.number)?
+        + remove_legacy(host, &name)?
+        > 0;
+    let inspected = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
+    let kept: Vec<u64> =
+        inspected["timeline"].as_array().into_iter().flatten().filter(|row| row["name"] == name).filter_map(|row| row["id"].as_u64()).collect();
+    let requested_name = name;
+    let mut name = requested_name.clone();
+    let mut suffix = 2;
+    while inspected["timeline"].as_array().into_iter().flatten().any(|row| row["name"] == name) {
+        name = format!("{requested_name} (preview {suffix})");
+        suffix += 1;
+    }
     let created = host.run("sketch.create", json!({"plane": "XY", "name": name, "project_edges": false}))?;
     let id = created
         .get("sketch")
@@ -118,64 +159,94 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
         .ok_or_else(|| EntryError::host("sketch.create", "its reply has no `sketch` (the new feature's id)"))?;
     // `sketch.options` acts on the sketch just created and takes no sketch field.
     host.run("sketch.options", json!({"sketch_3d": true}))?;
-    for chain in &chains {
-        let mut start = 0;
-        while start + 1 < chain.len() {
-            let end = (start + MAX_LINE_POINTS).min(chain.len());
-            host.run("sketch.line3d", json!({"sketch": name, "points": &chain[start..end]}))?;
-            // Overlap one point, so the chunks join into one polyline.
-            start = end - 1;
-        }
-    }
+    draw_chains(host, id, &chains)?;
     host.run("sketch.finish", json!({}))?;
     // Record what FCam created, in the same transaction: the next call replaces exactly this id.
-    host.run("storage.patch", json!({"patch": {PREVIEWS: {name.clone(): id}}}))?;
-    let mut reply = json!({"sketch": name, "id": id, "operations": chosen.len(), "chains": chains.len(), "points": points});
+    host.run("storage.patch", json!({"patch": {PREVIEWS: {name.clone(): id}, SNAPSHOTS: {id.to_string(): snapshot}}}))?;
+    let mut reply = json!({"sketch": name, "id": id, "job": job.name, "setup": setup.name,
+        "number": input.number, "snapshot": true, "operations": chosen.len(), "chains": chains.len(), "points": points,
+        "note": "Preview sketch: a snapshot of planned tool-centre paths. Recreate it after changing the model, setup or tools. Use FCam-Fenster for simulation."});
     if replaced {
         reply["replaced"] = json!(true);
     }
     if !kept.is_empty() {
         reply["kept"] = json!(kept);
-        reply["note"] = json!(if kept.len() == 1 {
-            format!(
-                "`{name}` bleibt stehen: diesen Sketch hat FCam nicht angelegt (etwa eine Vorschau aus FCam 0.17); er lässt sich von Hand löschen"
-            )
-        } else {
-            format!(
-                "{} Sketches namens `{name}` bleiben stehen: FCam hat sie nicht angelegt (etwa Vorschauen aus FCam 0.17); sie lassen sich von Hand löschen",
-                kept.len()
-            )
-        });
+        reply["kept_note"] = json!(format!(
+            "{} existing features named `{requested_name}` were kept because they are not owned by this preview. Remove them manually if no longer needed.",
+            kept.len()
+        ));
     }
     Ok(reply)
 }
 
-/// Deletes the sketch a previous call recorded for `name` — and only that one. Returns whether
-/// such a sketch was there to delete, and the ids of same-named features FCam did not create (a
-/// user sketch, or a preview from FCam 0.17 before the record existed); those stay.
-fn replace_own(host: &mut dyn Host, name: &str) -> Result<(bool, Vec<u64>), EntryError> {
-    let document = job::read_document(host)?;
-    let own = document.get(PREVIEWS).and_then(Value::as_object).and_then(|previews| previews.get(name)).and_then(Value::as_u64);
-    let inspected: Value = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
-    let rows: &[Value] = inspected.get("timeline").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
-    // The record is the proof of ownership: the id is deleted even if it was renamed since, and a
-    // same-named feature FCam did not record is only listed. A recorded id the design no longer
-    // has is dropped — the patch below writes the new one under the same name.
-    let mut listed = false;
-    let mut kept = Vec::new();
-    for row in rows {
-        let Some(id) = row.get("id").and_then(Value::as_u64) else { continue };
-        if own == Some(id) {
-            listed = true;
-        } else if row.get("name").and_then(Value::as_str) == Some(name) {
-            kept.push(id);
+fn draw_chains(host: &mut dyn Host, sketch: u64, chains: &[Vec<[f64; 3]>]) -> Result<(), EntryError> {
+    for chain in chains {
+        let mut start = 0;
+        while start + 1 < chain.len() {
+            let end = (start + MAX_LINE_POINTS).min(chain.len());
+            // Use the returned ID: a user sketch can have exactly the same display name.
+            host.run("sketch.line3d", json!({"sketch": sketch, "points": &chain[start..end]}))?;
+            // Overlap one point, so the chunks join into one polyline.
+            start = end - 1;
         }
     }
-    let replaced = own.is_some() && listed;
-    if let Some(id) = own.filter(|_| replaced) {
-        host.run("timeline.delete", json!({"feature": id}))?;
+    Ok(())
+}
+
+/// Deletes only the recorded legacy ID for this exact name, unless newer context owns that ID.
+/// Returns the number of existing features removed; unrecorded same-name sketches stay.
+fn remove_legacy(host: &mut dyn Host, name: &str) -> Result<usize, EntryError> {
+    let document = job::read_document(host)?;
+    let own = document.get(PREVIEWS).and_then(Value::as_object).and_then(|previews| previews.get(name)).and_then(Value::as_u64);
+    let Some(id) = own.filter(|id| document[SNAPSHOTS].get(id.to_string()).is_none()) else { return Ok(0) };
+    remove_ids(host, &document, &[id])
+}
+
+fn remove_matching(host: &mut dyn Host, matches: impl Fn(&Snapshot) -> bool) -> Result<usize, EntryError> {
+    let document = job::read_document(host)?;
+    let ids: Vec<u64> = document[SNAPSHOTS]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, value)| {
+            let snapshot: Snapshot = serde_json::from_value(value.clone()).ok()?;
+            matches(&snapshot).then(|| id.parse().ok()).flatten()
+        })
+        .collect();
+    remove_ids(host, &document, &ids)
+}
+
+/// Cleanup is part of the owning job/setup edit and its undo transaction. Legacy records without
+/// context are left for explicit removal by their recorded name; no prefix guesses are safe.
+pub(crate) fn clear_context(host: &mut dyn Host, job: &str, setup: Option<&str>) -> Result<usize, EntryError> {
+    remove_matching(host, |s| s.job == job && setup.is_none_or(|name| s.setup == name))
+}
+
+fn remove_ids(host: &mut dyn Host, document: &Value, ids: &[u64]) -> Result<usize, EntryError> {
+    if ids.is_empty() {
+        return Ok(0);
     }
-    Ok((replaced, kept))
+    let inspected = host.run("document.inspect", json!({"bodies": false, "timeline": "summary"}))?;
+    let mut removed = 0;
+    let mut patch = json!({});
+    for id in ids {
+        if inspected["timeline"].as_array().into_iter().flatten().any(|row| row["id"].as_u64() == Some(*id)) {
+            host.run("timeline.delete", json!({"feature": id}))?;
+            removed += 1;
+        }
+        patch[SNAPSHOTS][id.to_string()] = Value::Null;
+        for (name, value) in document[PREVIEWS].as_object().into_iter().flatten() {
+            if value.as_u64() == Some(*id) {
+                patch[PREVIEWS][name] = Value::Null;
+            }
+        }
+    }
+    host.run("storage.patch", json!({"patch": patch}))?;
+    Ok(removed)
+}
+
+fn point_limit() -> EntryError {
+    refuse("number", "Preview exceeds 20,000 points; select one operation or use FCam-Fenster. No partial preview was created.")
 }
 
 /// The path's points as chains in model coordinates, split at every rapid. `points` counts all
@@ -183,12 +254,12 @@ fn replace_own(host: &mut dyn Host, name: &str) -> Result<(bool, Vec<u64>), Entr
 fn chains_of(
     path: &fcam_core::Toolpath,
     zero: [f64; 3],
-    turn: Orientation,
+    turn: Frame,
     rapids: bool,
     chains: &mut Vec<Vec<[f64; 3]>>,
     points: &mut usize,
 ) -> Result<(), EntryError> {
-    let pts = path.checked_points(ARC_TOLERANCE, MAX_POINTS).map_err(|_| refuse("number", "zu viele Punkte; einzelne Bearbeitung zeigen"))?;
+    let pts = path.checked_points(ARC_TOLERANCE, MAX_POINTS).map_err(|_| point_limit())?;
     let mut i = 0;
     while i < pts.len() {
         let cutting = pts[i].1;
@@ -216,14 +287,20 @@ fn chains_of(
 
 /// A work point in model coordinates: the work point turned back from the setup's frame, plus
 /// the setup's zero.
-fn world(p: Vec3, zero: [f64; 3], turn: Orientation) -> [f64; 3] {
+fn world(p: Vec3, zero: [f64; 3], turn: Frame) -> [f64; 3] {
     let m = turn.to_model([p.x, p.y, p.z]);
     [m[0] + zero[0], m[1] + zero[1], m[2] + zero[2]]
 }
 
-/// Most points the FCam window's toolpath view gets for one setup. A point with two decimals is
-/// about 25 bytes of JSON, so the paths stay well under the 1 MiB a plugin's result may have.
+/// Most points the FCam window's toolpath view gets for one setup.
 pub(crate) const MAX_VIEW_POINTS: usize = 25_000;
+/// Most encoded bytes of moves the view gets for one setup: the host's result limit is 1 MiB,
+/// and the reply also carries the stock and the simulation, so the moves keep headroom (DATA-01).
+/// An operation that would pass this limit is omitted with an error, like one over the points.
+pub(crate) const MAX_VIEW_BYTES: usize = 768 * 1024;
+/// The display contract's name and version, so the window can tell which fields this reply has.
+pub(crate) const PATHS_CONTRACT: &str = "fcam-paths";
+pub(crate) const PATHS_CONTRACT_VERSION: u32 = 1;
 /// Chord error for arcs in the window's view (mm): below a screen pixel at any useful zoom.
 const VIEW_TOLERANCE: f64 = 0.02;
 
@@ -248,94 +325,226 @@ pub(crate) struct PathsRequest {
 /// setup's frame with its zero at 0, as the program is written), every operation in order with
 /// its runs of moves, each run at feed or rapid. It is data and never fails the overview: a job
 /// or setup that is not there says so in `error`, and an operation that does not plan says why
-/// in its own place, so the others still show. Over [`MAX_VIEW_POINTS`] the remaining operations
-/// say so instead of their runs.
+/// in its own place, so the others still show. Over [`MAX_VIEW_POINTS`] or [`MAX_VIEW_BYTES`] the
+/// remaining operations say so instead of their runs, while the exact plans are still simulated:
+/// the drawing budget and simulation completeness are independent (DATA-01).
 pub(crate) fn paths_data(host: &mut dyn Host, request: &PathsRequest) -> Value {
-    match paths_of(host, request) {
+    paths_data_with(host, request, MAX_VIEW_POINTS, MAX_VIEW_BYTES)
+}
+
+/// [`paths_data`] with explicit display budgets, so a test can reach the limits without building
+/// a payload of megabytes.
+fn paths_data_with(host: &mut dyn Host, request: &PathsRequest, max_points: usize, max_bytes: usize) -> Value {
+    match paths_of(host, request, max_points, max_bytes) {
         Ok(value) => value,
         Err(e) => json!({"job": request.job, "setup": request.setup, "error": e.reason}),
     }
 }
 
-fn paths_of(host: &mut dyn Host, request: &PathsRequest) -> Result<Value, EntryError> {
+/// One tool an operation cuts with, as the window's view lists it.
+#[derive(Serialize)]
+struct ToolRef {
+    number: u32,
+    diameter: f64,
+}
+
+/// One run of moves at one feed mode, as the window's view draws it.
+#[derive(Serialize)]
+struct Run {
+    rapid: bool,
+    points: Vec<[f64; 3]>,
+}
+
+/// One operation in the window's view. `number` and `name` always; `skip`, `error`, `tools`,
+/// `runs`, `bytes` and `complete` only when they apply. `bytes` counts the encoded JSON of
+/// `runs`, so the reply's real size is known, not just a point count (DATA-01).
+#[derive(Serialize)]
+struct DisplayOperation {
+    number: usize,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skip: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: Option<Vec<ToolRef>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    runs: Option<Vec<Run>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bytes: Option<usize>,
+    /// `Some(false)` when the operation's runs were omitted (over a display budget).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete: Option<bool>,
+}
+
+/// The window's frame of reference: the setup's resolved zero and the frame's axes.
+#[derive(Serialize)]
+struct WorkFrame {
+    zero: [f64; 3],
+    axes: [[f64; 3]; 3],
+}
+
+/// Which display contract a reply is: name and version, so a reader can tell which fields exist.
+#[derive(Serialize)]
+struct Contract {
+    name: &'static str,
+    version: u32,
+}
+
+/// The whole reply of [`paths_data`]: the bounded, typed display contract. Both display adapters
+/// — the sketch preview (chains within [`ARC_TOLERANCE`]) and this view (runs within
+/// [`VIEW_TOLERANCE`]) — are sampled from the same [`job::plan_setup`] moves, so they represent
+/// the same planned toolpath within their declared display errors.
+#[derive(Serialize)]
+struct PathsData {
+    /// Which contract this is (DATA-01): name and version of the display contract.
+    contract: Contract,
+    job: String,
+    setup: String,
+    /// The design's revision these moves were planned from, when the host provides one
+    /// (provenance; compare with the window's own program monitoring).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    design: Option<Value>,
+    orientation: String,
+    work_frame: WorkFrame,
+    stock: Value,
+    operations: Vec<DisplayOperation>,
+    points: usize,
+    /// Encoded JSON bytes of `operations`: the actual size of the moves payload.
+    bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    simulation: Option<Value>,
+}
+
+fn paths_of(host: &mut dyn Host, request: &PathsRequest, max_points: usize, max_bytes: usize) -> Result<Value, EntryError> {
     let job = job::load(host, &request.job)?;
     let s = job.setup_index(request.setup.as_deref())?;
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    let zero = job::setup_zero(host, &job, s)?;
+    // The same planned moves the posted program gets, from the shared seam.
+    let planned_setup = job::plan_setup(host, &job, s)?;
+    let zero = planned_setup.zero;
     // The stock is drawn when it resolves; a job without a model has none to show. A requested
     // simulation reports that failure instead of silently pretending there was no stock.
-    let stock_shape = job::setup_stock(host, &job, s);
-    let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.orientation)).unwrap_or(Value::Null);
-    let mut left = MAX_VIEW_POINTS;
-    let mut operations = Vec::new();
+    let stock_shape = match &planned_setup.stock {
+        Some(shape) => Ok(*shape),
+        None => job::setup_stock(host, &job, s),
+    };
+    let stock = stock_shape.as_ref().map(|shape| stock_view(shape, zero, setup.frame())).unwrap_or(Value::Null);
+    let design = host.design_token();
+    let mut points_left = max_points;
+    let mut bytes_left = max_bytes;
+    let mut operations: Vec<DisplayOperation> = Vec::new();
     let mut planned_operations = Vec::new();
-    let mut incomplete = false;
-    for (i, op) in setup.operations.iter().enumerate() {
-        let number = i + 1;
-        let mut row = json!({"number": number, "name": op.name});
+    // Only a failed exact plan makes the simulation incomplete. A drawing the display budget
+    // omitted still has its exact plan simulated (DATA-01).
+    let mut plan_incomplete = false;
+    for op in &planned_setup.operations {
+        let number = op.number;
         if op.skip {
-            row["skip"] = json!(true);
-            operations.push(row);
+            operations.push(DisplayOperation {
+                number,
+                name: op.name.clone(),
+                skip: Some(true),
+                error: None,
+                tools: None,
+                runs: None,
+                bytes: None,
+                complete: None,
+            });
             continue;
         }
-        let mut params = op.params.clone();
-        let planned = job::fill(host, &job, setup, zero, &op.entry, &entry_keys(&op.entry), &mut params)
-            .and_then(|()| plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params));
-        match planned {
-            Err(e) => {
-                incomplete = true;
-                row["error"] = json!(e.reason);
+        match &op.result {
+            Some(Err(e)) => {
+                plan_incomplete = true;
+                operations.push(DisplayOperation {
+                    number,
+                    name: op.name.clone(),
+                    skip: None,
+                    error: Some(e.reason.clone()),
+                    tools: None,
+                    runs: None,
+                    bytes: None,
+                    complete: Some(false),
+                });
             }
-            Ok(planned) => {
+            Some(Ok(planned)) => {
                 let mut runs = Vec::new();
                 let mut tools = Vec::new();
-                let mut too_many = false;
+                let mut over = None;
                 for o in &planned.program.operations {
-                    tools.push(json!({"number": o.tool.number, "diameter": o.tool.diameter}));
-                    match o.path.checked_points(VIEW_TOLERANCE, left) {
+                    tools.push(ToolRef { number: o.tool.number, diameter: o.tool.diameter });
+                    match o.path.checked_points(VIEW_TOLERANCE, points_left) {
                         Ok(points) => {
-                            left = left.saturating_sub(points.len());
+                            points_left = points_left.saturating_sub(points.len());
                             runs.extend(runs_of(&points));
                         }
                         Err(_) => {
-                            too_many = true;
-                            left = 0;
+                            over = Some(format!("zu viele Punkte für die Ansicht (zusammen höchstens {max_points})"));
+                            points_left = 0;
                             break;
                         }
                     }
                 }
-                row["tools"] = json!(tools);
-                if too_many {
-                    row["error"] = json!(format!("zu viele Punkte für die Ansicht (zusammen höchstens {MAX_VIEW_POINTS})"));
+                // Byte-limit semantics (DATA-01): count the encoded moves, not just points. An
+                // operation that would pass the budget is omitted with an error, and the rest of
+                // the drawing follows the same exhausted budget, like the point budget.
+                let mut bytes = 0;
+                if over.is_none() {
+                    bytes = serde_json::to_vec(&runs).map(|b| b.len()).unwrap_or(0);
+                    if bytes_left < bytes {
+                        over = Some(format!("zu viele Bytes für die Ansicht (zusammen höchstens {max_bytes})"));
+                        bytes_left = 0;
+                    }
+                }
+                let too_many = over.is_some();
+                let (error, runs, bytes) = if too_many {
+                    (over, None, None)
                 } else {
-                    row["runs"] = json!(runs);
-                }
+                    bytes_left -= bytes;
+                    (None, Some(runs), Some(bytes))
+                };
                 if request.simulate {
-                    planned_operations.push((number, op.name.clone(), planned.program));
+                    // The exact plans are simulated whether or not their drawing was omitted.
+                    planned_operations.push((number, op.name.clone(), planned.program.clone()));
                 }
+                operations.push(DisplayOperation {
+                    number,
+                    name: op.name.clone(),
+                    skip: None,
+                    error,
+                    tools: Some(tools),
+                    runs,
+                    bytes,
+                    complete: Some(!too_many),
+                });
             }
+            None => plan_incomplete = true,
         }
-        operations.push(row);
     }
     let simulation = if request.simulate {
         Some(match stock_shape {
-            Ok(shape) => simulate_stock(&shape, zero, setup.orientation, request.cell, &planned_operations, incomplete)
+            Ok(shape) => simulate_stock(&shape, zero, setup.frame(), request.cell, &planned_operations, plan_incomplete)
                 .unwrap_or_else(|e| json!({"error": e.reason, "complete": false})),
             Err(e) => json!({"error": e.reason, "complete": false}),
         })
     } else {
         None
     };
-    Ok(json!({
-        "job": job.name,
-        "setup": setup.name,
-        "orientation": setup.orientation.label(),
-        "work_frame": {"zero": zero, "axes": setup.orientation.matrix()},
-        "stock": stock,
-        "operations": operations,
-        "points": MAX_VIEW_POINTS - left,
-        "simulation": simulation,
-    }))
+    let bytes = serde_json::to_vec(&operations).map(|b| b.len()).unwrap_or(0);
+    let data = PathsData {
+        contract: Contract { name: PATHS_CONTRACT, version: PATHS_CONTRACT_VERSION },
+        job: job.name,
+        setup: setup.name.clone(),
+        design,
+        orientation: setup.frame().label(),
+        work_frame: WorkFrame { zero, axes: setup.frame().matrix() },
+        stock,
+        operations,
+        points: max_points - points_left,
+        bytes,
+        simulation,
+    };
+    serde_json::to_value(data).map_err(|e| refuse("paths", e.to_string()))
 }
 
 /// Most cells the automatic simulation grid aims for. The window runs this off its UI thread.
@@ -349,10 +558,10 @@ const MAX_SIM_TRIANGLES: usize = 1200;
 fn simulate_stock(
     shape: &StockShape,
     zero: [f64; 3],
-    turn: Orientation,
+    turn: Frame,
     requested_cell: Option<f64>,
     planned: &[(usize, String, Program)],
-    incomplete: bool,
+    plan_incomplete: bool,
 ) -> Result<Value, EntryError> {
     let shape = stock_in_work(shape, zero, turn)?;
     let (min, max) = shape.min_max();
@@ -407,7 +616,7 @@ fn simulate_stock(
             "too_deep": report.too_deep,
         }));
     }
-    if incomplete {
+    if plan_incomplete {
         warnings.push("Simulation unvollständig: mindestens eine Bearbeitung konnte nicht geplant werden".to_owned());
     }
     let (positions, _normals, indices) = stock.mesh(MAX_SIM_TRIANGLES);
@@ -417,7 +626,7 @@ fn simulate_stock(
     Ok(json!({
         "cell": cell,
         "removed": removed,
-        "complete": !incomplete,
+        "complete": !plan_incomplete,
         "operations": rows,
         "warnings": warnings,
         "mesh": {"positions": positions, "triangles": triangles},
@@ -427,7 +636,7 @@ fn simulate_stock(
 /// The exact stock in the setup's work frame. A signed axis permutation turns a box into another
 /// box. A bar or tube remains exact only while its axis is the setup's Z; otherwise a height field
 /// would be the wrong representation and the simulation says so.
-fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Result<StockShape, EntryError> {
+fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Frame) -> Result<StockShape, EntryError> {
     let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
     match *shape {
         StockShape::Box { min, max } => {
@@ -446,12 +655,12 @@ fn stock_in_work(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Resul
             }
             Ok(StockShape::Box { min: lo, max: hi })
         }
-        StockShape::Round { center, radius, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+        StockShape::Round { center, radius, z0, z1 } if turn.tool_along_z() => {
             let a = work([center[0], center[1], z0]);
             let b = work([center[0], center[1], z1]);
             Ok(StockShape::Round { center: [a[0], a[1]], radius, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
         }
-        StockShape::Tube { center, outer, inner, z0, z1 } if matches!(turn, Orientation::PlusZ | Orientation::MinusZ) => {
+        StockShape::Tube { center, outer, inner, z0, z1 } if turn.tool_along_z() => {
             let a = work([center[0], center[1], z0]);
             let b = work([center[0], center[1], z1]);
             Ok(StockShape::Tube { center: [a[0], a[1]], outer, inner, z0: a[2].min(b[2]), z1: a[2].max(b[2]) })
@@ -468,7 +677,7 @@ fn round3(v: f64) -> f64 {
 
 /// The points split into runs at feed and rapid; each run starts where its first move began (the
 /// point before it), so the runs join up when drawn.
-fn runs_of(points: &[(Vec3, bool)]) -> Vec<Value> {
+fn runs_of(points: &[(Vec3, bool)]) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut i = 0;
     while i < points.len() {
@@ -482,7 +691,7 @@ fn runs_of(points: &[(Vec3, bool)]) -> Vec<Value> {
             i += 1;
         }
         if run.len() >= 2 {
-            runs.push(json!({"rapid": !cutting, "points": run}));
+            runs.push(Run { rapid: !cutting, points: run });
         }
     }
     runs
@@ -495,7 +704,7 @@ fn view_point(p: Vec3) -> [f64; 3] {
 
 /// The stock in work coordinates: a box as its lowest and highest corner; a bar or a tube along
 /// the tool's axis as its circle and heights, otherwise (a setup on its side) as the box round it.
-fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Value {
+fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Frame) -> Value {
     let work = |p: [f64; 3]| turn.to_setup([p[0] - zero[0], p[1] - zero[1], p[2] - zero[2]]);
     let boxed = |min: [f64; 3], max: [f64; 3]| {
         let mut lo = [f64::INFINITY; 3];
@@ -513,7 +722,7 @@ fn stock_view(shape: &StockShape, zero: [f64; 3], turn: Orientation) -> Value {
         }
         json!({"kind": "box", "min": lo.map(round2), "max": hi.map(round2)})
     };
-    let along_z = matches!(turn, Orientation::PlusZ | Orientation::MinusZ);
+    let along_z = turn.tool_along_z();
     match *shape {
         StockShape::Box { min, max } => boxed(min, max),
         StockShape::Round { center, radius, z0, z1 } | StockShape::Tube { center, outer: radius, z0, z1, .. } => {

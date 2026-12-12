@@ -589,3 +589,45 @@ fn a_dog_bone_reaches_each_corner_of_a_face_pocket_and_is_refused_where_it_has_n
     let params = json!({"body": "Body1", "face": "Extrude1.end", "kind": "contour", "side": "on", "depth": 5, "tool_diameter": 6, "dogbone": true});
     assert_eq!(run(&mut host_with(rect_face_edges()), params).unwrap_err().field, "dogbone");
 }
+
+#[test]
+fn a_rest_pocket_cuts_only_the_corners_a_larger_tool_left_and_is_refused_where_it_cannot_work() {
+    let params = |rest: Value| json!({"body": "Body1", "face": "Extrude1.end", "kind": "pocket", "depth": 5, "tool_diameter": 4, "rest_after": rest});
+    let full = feed_ends(&gcode(&run(&mut host_with(rect_face_edges()), params(Value::Null)).unwrap()));
+    let rest = run(&mut host_with(rect_face_edges()), params(json!(10))).unwrap();
+    let text = gcode(&rest);
+    assert!(text.contains("rest"), "{text}");
+    let ends = feed_ends(&text);
+    assert!(!ends.is_empty() && ends.len() < full.len() / 4, "{} of {}", ends.len(), full.len());
+    // Every cut ends near one of the 40 × 30 face's corners, the tool's centre 2 from the walls.
+    for (x, y) in &ends {
+        let near = [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0), (0.0, 30.0)].iter().any(|(cx, cy)| (x - cx).abs() <= 6.0 && (y - cy).abs() <= 6.0);
+        assert!(near, "rest cut at ({x}, {y})");
+        assert!((2.0 - 1e-3..=38.0 + 1e-3).contains(x) && (2.0 - 1e-3..=28.0 + 1e-3).contains(y), "({x}, {y})");
+    }
+    // A prior tool no larger, a stepover above the radius, a finishing pass, nothing left.
+    assert_eq!(run(&mut host_with(rect_face_edges()), params(json!(4))).unwrap_err().field, "rest_after");
+    let mut p = params(json!(10));
+    p["stepover"] = json!(3);
+    assert_eq!(run(&mut host_with(rect_face_edges()), p).unwrap_err().field, "stepover");
+    let mut p = params(json!(10));
+    p["finish"] = json!(true);
+    assert_eq!(run(&mut host_with(rect_face_edges()), p).unwrap_err().field, "rest_after");
+    let mut p = params(json!(4.2));
+    p["tool_diameter"] = json!(4);
+    assert!(run(&mut host_with(rect_face_edges()), p).is_ok(), "a slightly larger prior tool still leaves the corners");
+}
+
+/// FCam 0.55.1: an edge's name splits at the `|` between faces, never at one inside brackets.
+#[test]
+fn an_edge_name_splits_only_between_its_faces() {
+    fn parts(n: &str) -> Vec<&str> {
+        super::name_parts(n).collect()
+    }
+    assert_eq!(parts("F2:top|F8:side:c1"), ["F2:top", "F8:side:c1"]);
+    assert_eq!(parts("F14:blend(F8:side:c1|F8:top)|F8:side:c1"), ["F14:blend(F8:side:c1|F8:top)", "F8:side:c1"]);
+    assert_eq!(parts("F14:blend(F8:side:c1|F8:top)"), ["F14:blend(F8:side:c1|F8:top)"]);
+    assert_eq!(parts("F17:bottom#[F17:side:l11,F17:side:l12]|F2:side:l2"), ["F17:bottom#[F17:side:l11,F17:side:l12]", "F2:side:l2"]);
+    assert_eq!(parts("F2:side:a2|F2:side:l2~2"), ["F2:side:a2", "F2:side:l2~2"]);
+    assert_eq!(parts("F8:side:c1"), ["F8:side:c1"]);
+}

@@ -4,6 +4,169 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.60.0 — The approach height: per setup, by default the machine's
+
+FCam 0.59.0 approaches every operation up, across, down, at the program's highest move. Where
+"up" is can now be chosen:
+
+- **Machine** ("Anfahrhöhe", mills only): "höchster Punkt des Programms" (the default, as in
+  0.59), "Sicherheitshöhe Z" (`approach_z`, work Z) or "G53 G0 Z0 (Maschine ganz oben)". It is
+  the default of the setups that run on the machine. Heidenhain has no G53 and refuses it.
+- **Setup** ("Anfahrhöhe"): "wie die Maschine" (the default; without a machine the program's
+  highest move) or one of the three. A change that leaves the field out keeps the choice.
+- A fixed height below the program's highest move is refused on "Sicherheitshöhe Z" when the
+  program is written, naming both heights; the approach never runs lower than 0.59's.
+- With `G53 G0 Z0` each operation's approach is `G53 G0 Z0`, across, then down, with Z stated
+  again on the way down. After a tool change macro that already went up (`G53 G0 Z0` there),
+  the first operation goes across and down without another G53.
+- The setup sheet says how each operation is approached ("Anfahrt").
+
+In `fcam-core`: `Approach` (`Program`, `Height { z }`, `MachineZero`) on `Program` and on
+`Machine`, both left out of the JSON at the default, so older files read as before; the
+G-code writer and the Klartext writer use it (`Approach::height`).
+
+## 0.59.1 — Rectangle and hole pattern with "Boden" and "Start"
+
+The rectangle and the hole pattern ask for their heights as the other operations do (FCam
+0.59.0): "Boden" first ("Tiefe unter Start", the default, "angeklickt", "durch das Teil" with
+"Durchbruch", "Z-Wert"), then "Start" (automatic: the stock top, else the model top; "Körper-
+Oberkante", "angeklickt", "Z-Wert"). They have no face or sketch plane of their own, so their
+depth counts from the start, and "Fläche / Skizzenebene" is refused on both fields. Before, the
+top was typed (default work Z 0), so in a setup with the zero at the bottom of the part a new
+rectangle cut into the table.
+
+Rectangles and hole patterns from before plan exactly as before: without `start` and `end`
+nothing changes, and their form opens with "Start: Z-Wert" at their top (default 0) and
+"Boden: Tiefe unter Start", which plan the same moves (`heights::legacy_choices`, pinned by a
+test comparing the G-code). Without a job both now plan through `plan_entry` too. `RectInput`
+reads `zero_z` for the model Z of a start or bottom.
+
+## 0.59.0 — Simpler, safer heights: "Boden", a safe approach, a stock floor
+
+The heights of the milling and facing operations were asked in two questions ("Start bei",
+"Ende bei") whose depth counted from the start, so a depth typed for a sketch counted from the
+stock top and cut too shallow or too deep. FCam 0.59 asks for one thing first: where the cutter
+ends.
+
+- **"Boden"** replaces "Ende bei" in `sketch`, `sketch-slot`, `sketch-edge` and `model-face`,
+  first in the dialog: "Tiefe unter Fläche / Skizzenebene" (the default; the depth counts from
+  the sketch plane or the picked face, never from the stock), "auf Fläche / Skizzenebene",
+  "angeklickt" ("Boden bei"), "durch das Teil" (the lowest point of the body plus "Durchbruch",
+  0.5 mm by default) and "Z-Wert" ("Boden Z", work Z like "Oberkante Z"). The old "Tiefe ab
+  Start" stays for operations that have it and is offered only there; such operations plan
+  exactly as before. A new depth below the plane reaches the plan as `plane_depth`
+  (`Flat::on_plane`: bottom = plane − depth).
+- **"Start"** comes second and is automatic: the stock top, and without a job (no stock) the
+  highest model top instead of a refusal.
+- **Picked heights on round edges.** "Boden bei" and "Oberkante bei" take an arc or a circle
+  edge (the rim of a hole or a boss) when it lies flat: three distinct points of it at one Z
+  (start, middle, end; for a full circle the click point is the third).
+- **A safe approach.** Every operation, the first after a tool change included, now goes up to
+  the highest height of the whole program first, then across to its first plunge point, then
+  down (`gcode` and `klartext` writers: `safe_height`, `entering`). Before, an operation moved
+  across at its own clearance height, which can lie below the clearance of another operation
+  and so below a higher part of the model.
+- **No cut into the table.** An operation whose lowest cutting point lies more than 1 mm (or its
+  "Durchbruch") plus the tool's point below the stock's bottom is refused on "Boden" when it is
+  applied and where the job is planned (`job::above_stock_floor`).
+- **Flute length.** A cut deeper into the stock than the tool's flutes are long is warned (not
+  refused) when it is applied and when the job's program is written (`job::flute_warnings`).
+- The operation rows and the dialog say "Boden … · Start …"; the help names the new fields and
+  rules.
+
+## 0.58.0 — For SolidCraft 0.62: tools by name, own button words, no empty dialogs
+
+FCam needs SolidCraft 0.62 (`min_host_version`); older versions refuse the manifest's new entry
+field `host_ui`.
+
+- **Tools by name.** The operation dialogs' "Werkzeug" lists the tools that suit as
+  "T3 Schaftfräser Ø6 · im Job", "T7 … · Werkzeugliste, kommt in den Job", a tool that does not
+  suit as "⚠ T2 Bohrer Ø5 · passt nicht". `$defs/tool` is a plain string marked
+  `"x-solidcraft-choices": "hook"` (SolidCraft 0.61, upstream #30332); the dialog hook lists the
+  choices with their titles, up to 200 tools, then "andere Nummer". Up to 0.57 the manifest listed
+  "T1" … "T99" without names and the hook could only narrow them; the cap of 99 is gone, so T120
+  is listed like any other. The value stays the number as text: forms, scripts and the job record
+  are unchanged.
+- **Button words.** The dialogs of the operations and of "Aufspannung" say "Übernehmen", "Bahnen
+  zeigen" says "Bahnen zeichnen", instead of "Ausführen" (`x-solidcraft-submit-label`, #30416).
+- **No empty dialogs.** "FCam Hilfe" and "Übersicht" (ribbon "Panels") have no fields; their
+  buttons run at once (`"x-solidcraft-dialog": false`, #30769).
+- **Panel commands off the Plugins menu.** The 16 entries the panels' buttons run (`panel`,
+  `panel-new` … `panel-machines-tool`, `tools-filter`) and `overview` (FCam-Fenster, agents) set
+  `"host_ui": false` (#30327): they stay commands for panels, scripts and agents, but no longer
+  fill the Plugins menu.
+
+SolidCraft 0.62 also shows a failed or stopped plugin run in a banner at the top of FCam's panels,
+with **Copy** (#30452), and "Vorschau wird erstellt…" under a slow dialog preview (#29631); FCam
+needs no change for either. The manifest test checks the new keys: a submit label of one line and
+at most 60 characters, `x-solidcraft-dialog` only on entries without fields or hook that have a
+button, `host_ui` only on entries without slots, and the hook's choices only on the tool field.
+
+## 0.57.3 — Facing a chamfered boss top
+
+The top of a chamfered or filleted boss can be faced again. SolidCraft names a
+chamfer's face after the two faces it replaced, `F14:blend(F8:side:c1|F8:top)`, and the edge under
+it `F14:blend(F8:side:c1|F8:top)|F8:side:c1`. FCam split edge names at every `|` and matched a
+picked face by `contains`, so that edge at the chamfer's foot (Z 22) seemed to lie on the picked
+top `F8:top` (Z 25), and "Planen" refused: "die gewählten Flächen liegen nicht auf einer Höhe
+(Z 25 und Z 22)". `edges::name_parts` now splits only at a `|` outside `(…)` and `[…]`, and a
+face matches only by its whole name; every place that reads edge names uses it (facing, edges
+from a face, walls, bores).
+First made as 0.55.1 on `rest-pocket`; 0.57.3 is 0.57.2 with this correction.
+
+## 0.57.2 — Integrated planning, display and prerequisite corrections
+
+This version combines the DATA-01 follow-up with the prerequisite and simulation corrections.
+Sketch previews, the window view and posted programs share the same ordered planning result;
+tests compare motion targets, rapid/feed/arc kinds, arc centres and feed rates. The window
+validates the display contract and design revision, and display point/byte limits remain
+independent of exact stock simulation. Machine tool sets and localized setup/operation
+diagnostics retain the 0.57.1 corrections. Both sets of regression tests are included, and
+the plugin and FCam-Fenster are built together as a matching 0.57.2 pair.
+
+## 0.57.1 — Correct prerequisite and simulation status
+
+Reaching the toolpath display limit no longer marks an otherwise fully planned stock simulation
+incomplete; failed planning still does. The jobs panel only declares a tool missing when it can
+prove that from the job without reading machine files in a hook. The full overview resolves the
+effective machine tool set. FCam-Fenster now shows setup and operation prerequisite messages
+beside their controls, including guidance for skipped operations. Additive diagnostic codes
+provide English and German messages while preserving legacy and unknown host diagnostics.
+Regression tests cover simulation removal, machine tool resolution, hook file access, and message
+compatibility. Toolpath planning and posting are unchanged; test packages stay local.
+
+## 0.57.0 — Shared planning seam and guided setup rows
+
+Posted programs and the FCam-Fenster view now plan through one shared seam (`plan_setup`): each
+operation of a setup is planned once, in order, against the current model, and the post and the
+window read the same moves from it; a failing operation is named in its own place. The window's
+paths reply is a typed, bounded display contract that counts the encoded JSON bytes of the moves
+next to the points and marks each operation complete or not. The jobs panel rows show the height
+semantics of "Start bei"/"Ende bei" and flag an operation whose tool the job does not have; the
+overview lists per-setup problems (unknown machine, no or all-skipped operations) and a
+per-operation problem (missing or incompatible tool). The motion planner and posts are unchanged:
+the existing motion and read-back tests pass unmodified, and new tests pin that the seam, the
+sketch preview and the window view represent the same planned moves within their declared display
+errors. The sketch preview plans through the same seam as well, so sketch, window and post all
+show the same moves; the paths reply names its display contract (`fcam-paths` version 1) and the
+design revision it was planned from, and enforces a byte budget (768 KiB of moves) next to the
+point budget, omitting an operation with an error when either is exceeded. The window checks the
+contract's name and version and that the paths' design revision matches the tree's before drawing;
+an older reply without a contract stays readable. A drawing omitted by a display budget no longer
+marks the exact simulation incomplete.
+
+## 0.56.0 — Context-aware preview and program snapshots
+
+The jobs panel previews the selected setup or operation and opens output for the selected setup
+without changing the current setup. Both buttons reuse existing entries to respect the host's
+32-entry limit. The Paths form can remove FCam-owned preview sketches. Preview sketches
+are explicitly saved snapshots; ownership includes the job/setup and is cleaned with their
+removal or job rename. FCam-Fenster records program provenance, marks stale/unavailable snapshots,
+and recalculates and checks source, machine and read-back before machine-folder output. Explicit
+snapshot saving remains available. The guide distinguishes sketch preview, simulation and NC
+read-back. Packaging with `-Test` always stays local even when `FCAM_ABLAGE` is set; an integration
+check tests this with an isolated destination. The motion planner and posts are unchanged.
+
 2.5D CAM for SolidCraft, written from scratch: contour, pocket, facing, slot, drilling and
 tapping, helix and thread milling, plasma cutting, holding tabs and lead-ins. Programs are posted
 for LinuxCNC (and other controls as data) and read back against the toolpaths they were written
@@ -837,3 +1000,99 @@ only ever said so. `tool` and `job` also change the design's job and keep their 
 The `dogbone` option is now called "Eckenfreischnitt" in the form, the help and the refusals (was
 "Hundeknochen"); the form names "Dogbone" in its description. The field name `dogbone` is unchanged,
 so stored jobs and scripts keep working.
+
+FCam 0.52.0: rest machining for pockets. `sketch` (pockets from sketches, model edges and faces)
+and the script entry `pocket` take `rest_after`, "Restmaterial nach Ø": the diameter of a larger
+tool that cleared the same pocket before. The pass then cuts only what that tool left, inner
+corners and passages too narrow for it (`fcam_core::pocket_rest`). It keeps the pocket's rings and
+cuts the stretches of them where the smaller tool's disc is not inside one of the larger tool's;
+each stretch starts and ends where the larger tool cleared, so the tool goes down in the air. The
+larger pocket must come first, as deep and with the same stock to leave on its walls. Refused: a
+prior tool no larger than this one, a stepover above the tool's radius, together with the
+finishing pass, and a pocket the larger tool left nothing in. Host case `sketch-restmaterial`.
+
+FCam 0.52.1: "FCam Hilfe" showed only the entry's reply, never the help. Since 0.51.0 the help
+panel declared `"initially_visible": false`; SolidCraft 0.55 then remembers its place in the
+"Fertigung" workspace but gives it no section, and the `show-panel` that "FCam Hilfe" sends does
+not open it there. The help docks from the start again, as up to 0.50.4, as a tab beside the jobs,
+tools and machines; "FCam Hilfe" fills it and brings it up.
+The design-changed listener fits its 1,000,000 fuel again on larger jobs: on a design with 17 rows
+it needed about 1.23 million ("Die Erweiterung konnte nach der Designänderung nicht aktualisiert
+werden … used all 1,000,000 fuel"), now about 770,000. Starting the plugin and `describe` take
+about 500,000 of it, reading the kept rows about 100,000. `replace_rows` sorted the kept cells
+into a map of their paths, about 3,000 fuel a cell; it now puts each cell straight into its row's
+slot by the row number and key its path names (`slot_of`).
+`package.ps1 -Test` now runs the listener and workspace cases on a copy limited to 900,000 fuel, 10 %
+below the app's budget, and with a fourth case, `panel-listener-viele`: 25 rows (22 rectangle
+contours), about the most the listener hands over, which needs about 845,000.
+
+FCam 0.53.0: corners and the X direction picked on the model. In `setup`'s fields "X / Y / Z
+anklicken" an edge now gives the end it was clicked near, so a corner of the part sets that axis of
+the zero; SolidCraft lets a plugin's field pick edges, faces and sketch points but no vertex, and
+an edge pick carries the point it was clicked at. Across the axis the end is the edge's own
+coordinate, as before; a slanted or curved edge, refused before, now gives its end. A whole circle
+still gives its centre, and an edge without a click point (a script) behaves as before.
+New: "X-Richtung" (`x_axis`, `auto` or `+x` … `-z`) and "X-Richtung anklicken" (`x_axis_pick`): the
+model direction the machine's X runs along, for a part turned on the table. A picked straight edge
+along a model axis turns setup +X towards the end it was clicked near; Y follows as Z × X. With the
+six tool directions that gives all 24 right-handed signed permutations (`turn::Frame`), so every
+coordinate stays exact; slanted edges are refused, as is an X along the tool's axis. The job keeps
+`x_axis` only when it differs from the orientation's own X (`Frame::new`). A setup with operations
+keeps its X direction as it keeps its tool direction. The tree, the setup sheet and the program
+header say "X entlang +Y des Modells". Host case `setup-x-richtung`.
+
+FCam 0.54.0: one height scheme for every milling operation. "Aus Skizze" (contour and pocket, also
+on model edges and faces), "Nut", "Fase / Gravur" and "Planen" now ask "Start bei" (`start`):
+Rohteil-Oberkante (the default), Körper-Oberkante, Fläche / Skizzenebene, angeklickt or Z-Wert,
+with "Versatz Start" (`start_offset`) above (+) or below (−) the first three; and "Ende bei"
+(`end`): Fläche / Skizzenebene, angeklickt or Tiefe ab Start ("Planen" defaults to the face, the
+others to the depth; a chamfer has no end, its depth comes from its width). The choices are
+resolved each time the operation is planned (`heights::apply`), so a start at the stock's top
+follows the stock: `job::fill` hands the setup's stock top in the turned frame to the plan
+(`stock_top_z`), and an operation outside a job cannot start there. They become the fields the
+entries already took (`top_z`, `bottom_z`, `top`, `depth`) and two new ones, `top_offset` (the top
+that far above the operation's own plane) and `bottom_plane` (down to that plane), which the sketch
+entries resolve against the sketch plane or the picked edges' height and "Planen" against each
+face. "Planen" no longer has "Aufmaß oben" (`stock_top`; refused next to `start`). The app fills
+the manifest's defaults into a script's call too, so a script now starts at the stock's top unless
+it says `start` (the old "Planen" is `start: face`, `start_offset: 1`, `end: face`; the host cases
+`model-face*` say so). An operation kept in a job without `start` plans exactly as before, and an
+edit form opens it with the choices it planned with
+(`heights::legacy_choices`; for "Planen" Start bei Fläche + `stock_top`, Tiefe ab Start
+`stock_top + depth`). `top_at` and `depth_at` are now on all four entries. The manifest shares the
+new fields through `$defs`; it leaves 11 KiB free instead of 13.
+The dialog hook shows the result under „Ende bei“ (on a chamfer under „Start bei“), e.g. "Start
+Z 2,5 (Rohteil-Oberkante +0,5) → Ende Z -0,5 (3 mm tiefer)". The hook never reads the model, so
+it gives numbers only where the job alone does: a typed Z, or a stock with its own sizes (box,
+round bar, tube: `stock::own_shape`, without the check against the model) and a zero that needs
+no model; otherwise it names the choice ("Start Rohteil-Oberkante → Ende 2 mm tiefer").
+
+FCam 0.54.1: "Planen" from the stock's top faces the whole stock. With picked faces it cleared
+only their outline (overrun past open edges, inside at walls), so from the stock's top down to
+the base of a part with bosses it cut pocket-like rings around them and left the stock outside
+the face standing. Now `job::fill` also hands the setup's stock in XY to the plan (`stock_xy`,
+`stock_area` for `model-face` with "Start bei Rohteil-Oberkante"), and each height of the picked
+faces is faced over the whole stock rectangle, from the stock's top down to it. What stands higher
+is an island the tool keeps out of, its inside included (`fcam_core::Island` in `FaceArea`, new):
+every face of the body that faces up and reaches above the height, planar or curved
+(`edges::islands_above`; a face whose edges do not close counts as their box), the tool's edge on
+it, and other bodies `keep_clear` away. Without a picked face the body's top is faced over the
+stock rectangle instead of the body's box. The other starts keep facing the faces' outline.
+Host case `model-face-rohteil-flaeche`.
+
+FCam 0.55.0 needs SolidCraft 0.59.0 (`"min_host_version": "0.59.0"`) and uses three of its plugin
+changes. The help panel starts hidden again (`"initially_visible": false`) and opens when
+„FCam Hilfe“ calls `show-panel`: SolidCraft 0.55 kept a hidden panel that the workspace placed
+closed for good, so FCam 0.52.1 to 0.54.1 docked the help from the start, and 0.59 fixed that
+together with the zero-height section a newly docked panel got (upstream #26946, both reported
+from FCam). The tools, machines and help panels declare the height they open at
+(`"default_height"`, upstream #27293/#27406/#27463): 220, 180 and 260 points instead of the host's
+320, so the jobs panel gets the most of the right column. Like `initially_visible`, the host
+takes the height from plugin.json, not from `describe`; `PanelSpec` mirrors it, and the manifest
+test checks that both say the same. SolidCraft 0.59 takes a plugin.json of up to 128 KiB instead
+of 64 KiB (upstream #28774): the size tests use the new cap and keep a quarter of it free
+(plugin.json is 54 KB). The help, the manifest's description and the README name 0.59.
+`scripts\package.ps1 -Test` reads plugin.json as UTF-8 for the listener's limited copy: Windows
+PowerShell read it as ANSI, so the copy's ribbon said "FrÃ¤sen" and SolidCraft 0.59 refused it as
+different from `describe`. The 0.59 CLI also names the failed cases on stderr, which no longer
+stops the script.

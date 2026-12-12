@@ -14,6 +14,7 @@ struct App {
     scripted: bool,
     /// The bytes of FCam's document read through `get-document`.
     read: usize,
+    file_reads: usize,
     /// A listener's or a workspace hook's call: SolidCraft refuses `ui.clear-data` there.
     listening: bool,
 }
@@ -29,6 +30,7 @@ impl Host for App {
     }
 
     fn read_file(&mut self, grant: &str, path: &str) -> Result<Vec<u8>, EntryError> {
+        self.file_reads += 1;
         self.files.get(path).cloned().ok_or_else(|| EntryError::host("files.read-file", format!("{grant}: {path}: no such file")))
     }
 
@@ -154,6 +156,32 @@ fn the_panel_shows_the_job_its_setup_operations_and_tools_indented() {
         assert!(RowRef::parse(&row.0).is_some(), "{}", row.0);
     }
     assert_eq!(RowRef::parse(&rows[0].0), Some(RowRef::Job { job: "Platte".into() }));
+}
+
+#[test]
+fn output_uses_the_selected_setup_without_changing_the_active_setup() {
+    let mut app = platte();
+    run(&mut app, "setup", json!({"job":"Platte","name":"Other"})).unwrap();
+    let selected = RowRef::Setup { job: "Platte".into(), setup: "Aufspannung 1".into() }.id();
+    let out = press(&mut app, POST, &selected).unwrap();
+    assert_eq!(out["setup"], "Aufspannung 1");
+    assert_eq!(app.forms.last(), Some(&("job".into(), json!({"job":"Platte","setup":"Aufspannung 1","kind":"post"}))));
+    assert_eq!(crate::job::load(&mut app, "Platte").unwrap().current, "Other");
+    let before = app.storage.document.clone();
+    assert!(press(&mut app, POST, &RowRef::Tool { job: "Platte".into(), number: 1 }.id()).is_err());
+    assert!(run(&mut app, PREVIEW, json!({})).is_err());
+    assert_eq!(app.storage.document, before);
+}
+
+#[test]
+fn output_refuses_a_stale_operation_row_and_never_uses_its_old_number() {
+    let mut app = platte();
+    let old = app.row("1 Rectangle contour");
+    press(&mut app, REMOVE, &old).unwrap();
+    let before = app.forms.len();
+    assert!(press(&mut app, POST, &old).is_err());
+    assert!(press(&mut app, PREVIEW, &old).is_err());
+    assert_eq!(app.forms.len(), before);
 }
 
 #[test]
@@ -507,4 +535,107 @@ fn a_picked_setup_takes_a_new_operation_from_the_second_toolbar() {
     let e = press(&mut app, "panel-add-face", "").unwrap_err();
     assert!(e.reason.contains("Aufspannung"), "{}", e.reason);
     assert!(app.forms.is_empty());
+}
+
+/// The listener puts each kept cell into its row's slot by the path alone (FCam 0.52.1): any
+/// other path is no slot, and the slots keep the panel's column order.
+#[test]
+fn a_cell_path_names_its_row_and_column() {
+    assert_eq!(slot_of("/jobs/0/id"), Some((0, 0)));
+    assert_eq!(slot_of("/jobs/12/indent"), Some((12, 1)));
+    assert_eq!(slot_of("/jobs/3/state"), Some((3, ROW_KEYS.len())));
+    for other in ["/jobs/x/id", "/jobs/1/other", "/rows/1/id", "/jobs/1", "/jobs//id", "jobs/1/id"] {
+        assert_eq!(slot_of(other), None, "{other}");
+    }
+}
+
+#[test]
+fn an_operation_row_shows_its_height_semantics_and_a_missing_tool() {
+    // UX-03: "Start bei"/"Ende bei" in the row's info, a tool the job does not have in its state.
+    let mut app = platte();
+    let mut job = app.storage.job("Platte");
+    let params = &mut job["setups"][0]["operations"][0]["params"];
+    params["start"] = json!("stock");
+    params["end"] = json!("depth");
+    job["setups"][0]["operations"][1]["params"]["tool_number"] = json!(7);
+    app.storage.put_job("Platte", job);
+    run(&mut app, REFRESH, json!({"panel": "jobs", "event": "press", "path": REFRESH})).unwrap();
+    let info = |name: &str| {
+        let i = app.rows().iter().position(|r| r.1 == name).unwrap();
+        match app.panels.cell(JOBS_PANEL, &format!("{ROWS}/{i}/info")) {
+            Some(Cell::Text(t)) => t.clone(),
+            other => panic!("no info for {name}: {other:?}"),
+        }
+    };
+    let state = |name: &str| {
+        let i = app.rows().iter().position(|r| r.1 == name).unwrap();
+        match app.panels.cell(JOBS_PANEL, &format!("{ROWS}/{i}/state")) {
+            Some(Cell::Text(t)) => t.clone(),
+            _ => String::new(),
+        }
+    };
+    assert!(info("1 Rectangle contour").contains("Boden 5 mm unter dem Start · Start Rohteil-Oberkante"), "{}", info("1 Rectangle contour"));
+    assert_eq!(state("2 Hole pattern"), "Missing T7");
+    // The fast lite reading shows the same as the long one.
+    let current = serde_json::to_vec(&app.storage.document).unwrap();
+    let cells = cells(&current).unwrap();
+    // Row 2 is the first operation: its info cell carries the height semantics.
+    let info = cells.iter().find(|(p, _)| p == &format!("{ROWS}/2/info")).map(|(_, c)| c.clone());
+    assert!(matches!(info, Some(Cell::Text(ref t)) if t.contains("Start Rohteil-Oberkante")), "{info:?}");
+}
+
+#[test]
+fn a_machine_tool_is_not_reported_missing_and_hooks_read_no_files() {
+    for setup_override in [false, true] {
+        let mut app = platte();
+        run(
+            &mut app,
+            "machine",
+            json!({"name":"Test mill", "post":"linuxcnc",
+            "x_min":-500,"x_max":500,"y_min":-500,"y_max":500,"z_min":-500,"z_max":500,
+            "spindle_max":20000,"max_feed":5000}),
+        )
+        .unwrap();
+        run(
+            &mut app,
+            "tool",
+            json!({"ziel":"machine", "machine":"Test mill", "number":7,
+            "kind":"flat_endmill","diameter":6,"flute_length":20,"feed":600,"spindle_rpm":12000}),
+        )
+        .unwrap();
+        let mut stored = app.storage.job("Platte");
+        if setup_override {
+            stored["machine"] = json!("Unresolved job default");
+            stored["setups"][0]["machine"] = json!("Test mill");
+        } else {
+            stored["machine"] = json!("Test mill");
+        }
+        stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(7);
+        app.storage.put_job("Platte", stored);
+        let overview = run(&mut app, "overview", json!({"data":true})).unwrap();
+        let op = &overview["data"]["jobs"][0]["setups"][0]["operations"][0];
+        assert!(op.get("problem").is_none(), "The resolved tool is valid: {op}");
+        let posted = run(&mut app, "job", json!({"job":"Platte","kind":"post","save":false})).unwrap();
+        assert_eq!(posted["readback"]["within"], true);
+        let reads = app.file_reads;
+        run(&mut app, REFRESH, json!({})).unwrap();
+        assert_eq!(app.file_reads, reads, "Panel refresh must not resolve machine files");
+        let state = app.rows().into_iter().find(|r| r.1 == "1 Rectangle contour").unwrap().3;
+        assert_eq!(state, "", "The tool is unresolved in the panel, not known missing");
+        let bytes = serde_json::to_vec(&app.storage.document).unwrap();
+        let fast = cells(&bytes).unwrap();
+        assert!(!fast.iter().any(|(p, _)| p == &format!("{ROWS}/2/state")));
+        assert_eq!(app.file_reads, reads, "The listener's pure parser cannot read files");
+
+        // The full overview must still report a truly missing machine tool, and skip must remain visible.
+        let mut stored = app.storage.job("Platte");
+        stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(99);
+        stored["setups"][0]["operations"][0]["skip"] = json!(true);
+        app.storage.put_job("Platte", stored);
+        let overview = run(&mut app, "overview", json!({"data":true})).unwrap();
+        assert_eq!(overview["data"]["jobs"][0]["setups"][0]["operations"][0]["problem_detail"], json!({"code":"missing_tool", "number":99}));
+        let bytes = serde_json::to_vec(&app.storage.document).unwrap();
+        let rows = rows(&bytes).unwrap();
+        assert_eq!(rows.iter().find(|r| r.name == "1 Rectangle contour").unwrap().state, "übersprungen");
+    }
 }

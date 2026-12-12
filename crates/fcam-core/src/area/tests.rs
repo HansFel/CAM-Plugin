@@ -175,3 +175,25 @@ fn nothing_to_reach_is_refused() {
     let area = FaceArea { regions: vec![face], keepouts: walls.iter().map(|&seg| Keepout { seg, gap: 0.0 }).collect(), walls, ..FaceArea::default() };
     assert!(face_area(&area, &tool(10.0), &params(FaceStrategy::Zigzag), &cut()).is_err());
 }
+
+#[test]
+fn an_island_keeps_the_tool_out_of_its_inside_and_its_surroundings_are_faced() {
+    // A 60 × 40 stock with a 20 × 20 boss standing in its middle; Ø10, 1 mm clear of the boss.
+    let stock = polygon(&[(0.0, 0.0), (60.0, 0.0), (60.0, 40.0), (0.0, 40.0)]);
+    let boss = polygon(&[(20.0, 10.0), (40.0, 10.0), (40.0, 30.0), (20.0, 30.0)]);
+    let area = FaceArea { regions: vec![stock], islands: vec![Island { region: boss, gap: 1.0 }], ..FaceArea::default() };
+    let faced = face_area(&area, &tool(10.0), &params(FaceStrategy::Zigzag), &cut()).unwrap();
+    let points = at_depth(&faced.path);
+    let boss_dist = |p: &Vec3| {
+        let dx = (20.0 - p.x).max(p.x - 40.0).max(0.0);
+        let dy = (10.0 - p.y).max(p.y - 30.0).max(0.0);
+        (dx * dx + dy * dy).sqrt()
+    };
+    let inside = |p: &Vec3| (20.0..=40.0).contains(&p.x) && (10.0..=30.0).contains(&p.y);
+    assert!(points.iter().all(|p| !inside(p) && boss_dist(p) >= 6.0 - 1e-3), "the tool came within 6 of the boss");
+    // Both sides of the boss and the lanes across it are cut, up to the boss's surroundings.
+    for q in [(10.0, 20.0), (50.0, 20.0), (30.0, 3.0), (30.0, 37.0)] {
+        assert!(dist_to_cuts(&faced.path, Vec2::new(q.0, q.1)) < 5.0, "{q:?} is not faced");
+    }
+    assert!(faced.shortened.is_empty(), "an island is no shortened run: {:?}", faced.shortened);
+}

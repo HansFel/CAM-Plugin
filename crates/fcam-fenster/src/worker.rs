@@ -4,7 +4,7 @@
 
 use crate::control::{Connection, Fcam, control_dir, find_port, read_token};
 use crate::model::{self, Action, Overview};
-use crate::program::Program;
+use crate::program::{Program, Source};
 use crate::t;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -31,7 +31,15 @@ pub enum Request {
     ShowPaths(Option<PathsFor>),
     /// Ask for the material-removal simulation of the shown paths with every reload, or not.
     Simulate(bool),
-    Act(Action),
+    Act {
+        action: Action,
+        expected: Option<Value>,
+    },
+    /// Actions on a displayed snapshot retain its original document and destination context.
+    Program {
+        snapshot: Box<Program>,
+        destination: ProgramDestination,
+    },
     /// Actions run one after the other, each against the design as the one before left it; a
     /// step that fails ends the chain (e.g. bring a tool into the job, then choose it).
     Chain(Vec<Action>),
@@ -39,7 +47,14 @@ pub enum Request {
     Lost(u64),
 }
 
+pub enum ProgramDestination {
+    Preview,
+    Cam,
+    Machine { name: String, folder: std::path::PathBuf },
+}
+
 pub enum Update {
+    SourceUnavailable,
     Connected(u16),
     Disconnected(String),
     Data(Box<Overview>),
@@ -74,6 +89,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
     let mut meshes = MeshCache::default();
     let mut simulate = false;
     let mut plugin: Option<String> = None;
+    let mut watch_program = false;
     loop {
         // The installed FCam's version, known after the first call and again after a reinstall.
         let now = fcam.as_ref().and_then(|f| f.installed().map(str::to_owned));
@@ -103,29 +119,32 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             Ok(r) => r,
             Err(RecvTimeoutError::Timeout) => {
                 // Quietly: a changed tree is shown, an unchanged one or an error is not.
-                let mut model_refreshed = false;
-                if watch_files_until.is_some_and(|t| Instant::now() < t)
+                if (watch_program || watch_files_until.is_some_and(|t| Instant::now() < t))
                     && let Some(f) = fcam.as_mut()
-                    && let Ok(mut overview) = f.run("overview", overview_params(paths_for.as_ref(), simulate), None).and_then(|r| model::parse(&r))
                 {
-                    let unchanged = shown.as_ref().is_some_and(|before| {
-                        let mut before = before.clone();
-                        if let Some(paths) = before.paths.as_mut() {
-                            paths.model = None;
-                            paths.model_error = None;
+                    match read_overview(f) {
+                        Ok(overview) => {
+                            let unchanged = shown
+                                .as_ref()
+                                .is_some_and(|before| before.design == overview.design && before.program_inputs == overview.program_inputs);
+                            if !unchanged {
+                                send(Update::SourceUnavailable);
+                                let _ = again.send(Request::Refresh);
+                                continue;
+                            }
+                            // Rechecking program provenance does not replan toolpaths or simulation.
+                            if watch_program && let Some(previous) = &shown {
+                                send(Update::Data(Box::new(previous.clone())));
+                            }
                         }
-                        before == overview
-                    });
-                    if !unchanged {
-                        load_model(f, &mut meshes, &mut overview);
-                        model_refreshed = true;
-                        design = overview.design.clone();
-                        shown = Some(overview.clone());
-                        send(Update::Data(Box::new(overview)));
+                        Err(_) => {
+                            send(Update::SourceUnavailable);
+                            // Do not republish a cached mesh/overview as freshly checked below.
+                            continue;
+                        }
                     }
                 }
                 if paths_for.is_some()
-                    && !model_refreshed
                     && let Some(f) = fcam.as_mut()
                 {
                     let mut latest = shown.clone();
@@ -151,6 +170,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
             // An action, and the steps of a chain still to come after it.
             let (action, rest) = match request {
                 Request::Refresh => {
+                    send(Update::SourceUnavailable);
                     refresh = true;
                     continue;
                 }
@@ -168,10 +188,38 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     if g == generation {
                         fcam = None;
                         design = None;
+                        shown = None;
+                        send(Update::Disconnected(t!("no connection to SolidCraft").to_owned()));
                     }
                     continue;
                 }
-                Request::Act(action) => (action, Vec::new()),
+                Request::Program { snapshot, destination } => {
+                    send(Update::SourceUnavailable);
+                    send(Update::Busy(true));
+                    let result = fcam
+                        .as_mut()
+                        .ok_or_else(|| t!("no connection to SolidCraft").to_owned())
+                        .and_then(|f| snapshot_action(f, &snapshot, &destination));
+                    match result {
+                        Ok((program, text)) => {
+                            watch_program = true;
+                            send(Update::Program(Box::new(program)));
+                            send(Update::Message { ok: true, text });
+                        }
+                        Err(text) => send(Update::Message { ok: false, text }),
+                    }
+                    send(Update::Busy(false));
+                    refresh = true;
+                    continue;
+                }
+                Request::Act { action, expected } => {
+                    if expected != design || expected.is_none() {
+                        send(Update::Message { ok: false, text: explain("stale_revision") });
+                        refresh = true;
+                        continue;
+                    }
+                    (action, Vec::new())
+                }
                 Request::Chain(mut steps) if !steps.is_empty() => {
                     let first = steps.remove(0);
                     (first, steps)
@@ -186,6 +234,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                 watch_files_until = Some(Instant::now() + WATCH_FILES);
             }
             send(Update::Busy(true));
+            send(Update::SourceUnavailable);
             let outcome = act(f, &action, design.as_ref());
             send(Update::Busy(false));
             // The next step of a chain runs only after this one went through, against the
@@ -208,6 +257,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     if let Action::Show { job, setup } | Action::Post { job, setup } = &action
                         && let Some(program) = Program::from_reply(job, setup, &reply)
                     {
+                        watch_program = true;
                         // A machine with a whole folder path: FCam wrote into `cam`, the
                         // window also writes the program and its sheet into that folder.
                         if matches!(action, Action::Post { .. })
@@ -276,6 +326,7 @@ pub fn run(port: Option<u16>, requests: Receiver<Request>, again: Sender<Request
                     send(Update::Data(Box::new(overview)));
                 }
                 Err(e) => {
+                    send(Update::SourceUnavailable);
                     if lost(&e) {
                         fcam = None;
                         design = None;
@@ -416,6 +467,21 @@ fn watch(mut events: Connection, generation: u64, again: Sender<Request>) {
 
 /// Runs `action`: the status line's text and FCam's reply.
 fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Result<(String, Value), String> {
+    if let Action::Show { job, setup } | Action::Post { job, setup } = action {
+        let before = read_overview(f)?;
+        let source = Source::from_overview(&before, job, setup, f.installed()).ok_or_else(source_unavailable)?;
+        if Some(&source.design) != design {
+            return Err(explain("stale_revision"));
+        }
+        let (entry, params) = action.call().ok_or_else(source_unavailable)?;
+        let mut reply = f.run(entry, params, Some(&source.design))?;
+        let after = read_overview(f)?;
+        if Source::from_overview(&after, job, setup, f.installed()).as_ref() != Some(&source) {
+            return Err(t!("Inputs changed while posting; recalculate before machine output").to_owned());
+        }
+        reply["window_source"] = serde_json::to_value(source).map_err(|e| e.to_string())?;
+        return Ok((action.done(&reply), reply));
+    }
     let reply = match action {
         Action::Edit { entry, form } => f.open_form(entry, form)?,
         _ => {
@@ -425,6 +491,49 @@ fn act(f: &mut Fcam, action: &Action, design: Option<&serde_json::Value>) -> Res
         }
     };
     Ok((action.done(&reply), reply))
+}
+
+fn read_overview(f: &mut Fcam) -> Result<Overview, String> {
+    f.run("overview", overview_params(None, false), None).and_then(|r| model::parse(&r))
+}
+
+fn source_unavailable() -> String {
+    t!("Program source unavailable; select the setup and calculate a new program").to_owned()
+}
+
+/// A separate path for snapshot buttons prevents a document switch from retargeting old names.
+fn snapshot_action(f: &mut Fcam, snapshot: &Program, destination: &ProgramDestination) -> Result<(Program, String), String> {
+    let before = read_overview(f)?;
+    let original = snapshot.source.as_ref().ok_or_else(source_unavailable)?;
+    let current = Source::from_overview(&before, &snapshot.job, &snapshot.setup, f.installed()).ok_or_else(source_unavailable)?;
+    if original.design["document_id"] != current.design["document_id"] {
+        return Err(t!("This snapshot belongs to another document; select its setup again").to_owned());
+    }
+    if matches!(destination, ProgramDestination::Machine { .. }) && original != &current {
+        return Err(t!("Snapshot is out of date; recalculate before machine output").to_owned());
+    }
+    let action = if matches!(destination, ProgramDestination::Cam) {
+        Action::Post { job: snapshot.job.clone(), setup: snapshot.setup.clone() }
+    } else {
+        Action::Show { job: snapshot.job.clone(), setup: snapshot.setup.clone() }
+    };
+    let (mut text, reply) = act(f, &action, Some(&current.design))?;
+    let program = Program::from_reply(&snapshot.job, &snapshot.setup, &reply).ok_or_else(source_unavailable)?;
+    if let ProgramDestination::Machine { name, folder } = destination {
+        if program.source != snapshot.source
+            || reply["machine"].as_str().is_none_or(|m| !m.eq_ignore_ascii_case(name))
+            || program.machine_folder.as_ref() != Some(folder)
+        {
+            return Err(t!("Machine or program inputs changed; recalculate before writing").to_owned());
+        }
+        text = crate::program::write_to(&program, folder)?;
+    } else if matches!(destination, ProgramDestination::Cam)
+        && reply.get("file").is_some()
+        && let Some(folder) = &program.machine_folder
+    {
+        text.push_str(&t!("; also {what}", what = crate::program::write_to(&program, folder)?));
+    }
+    Ok((program, text))
 }
 
 /// The `warnings` of an FCam reply, if it has any.
@@ -444,6 +553,10 @@ pub fn explain(e: &str) -> String {
     }
     e.strip_prefix("FCam: ").unwrap_or(e).to_owned()
 }
+
+#[cfg(test)]
+#[path = "worker/tests.rs"]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {

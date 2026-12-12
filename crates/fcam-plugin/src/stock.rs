@@ -197,6 +197,25 @@ impl StockSetup {
     }
 }
 
+/// The shape a stock of its own sizes (box, round bar, tube) has, without the model and without
+/// the check that it holds the model; none for the kinds the model gives. The dialog hook's
+/// "Start … → Ende …" line (FCam 0.54) uses it, as the hook never reads the model.
+pub(crate) fn own_shape(stock: &StockSetup) -> Option<StockShape> {
+    stock.check().ok()?;
+    Some(match stock.kind {
+        StockKind::Box => StockShape::Box { min: stock.min, max: stock.max },
+        StockKind::Round => StockShape::Round { center: stock.center, radius: stock.diameter / 2.0, z0: stock.base, z1: stock.base + stock.height },
+        StockKind::Tube => StockShape::Tube {
+            center: stock.center,
+            outer: stock.diameter / 2.0,
+            inner: stock.inner_diameter / 2.0,
+            z0: stock.base,
+            z1: stock.base + stock.height,
+        },
+        StockKind::ModelBox | StockKind::Solid | StockKind::FromPreceding => return None,
+    })
+}
+
 /// The stock a setup cuts from now: the numbers of [`StockSetup`] resolved against the model, or
 /// the preceding setup's shape for `from_preceding`. Every kind is checked to hold the whole
 /// model, refused with the axis (or round corner) and the millimetres missing.
@@ -208,15 +227,7 @@ pub(crate) fn resolve(host: &mut dyn Host, stock: &StockSetup, previous: Option<
             let m = stock.margins();
             return Ok(StockShape::Box { min: [min[0] - m[0], min[1] - m[2], min[2] - m[4]], max: [max[0] + m[1], max[1] + m[3], max[2] + m[5]] });
         }
-        StockKind::Box => StockShape::Box { min: stock.min, max: stock.max },
-        StockKind::Round => StockShape::Round { center: stock.center, radius: stock.diameter / 2.0, z0: stock.base, z1: stock.base + stock.height },
-        StockKind::Tube => StockShape::Tube {
-            center: stock.center,
-            outer: stock.diameter / 2.0,
-            inner: stock.inner_diameter / 2.0,
-            z0: stock.base,
-            z1: stock.base + stock.height,
-        },
+        StockKind::Box | StockKind::Round | StockKind::Tube => own_shape(stock).ok_or_else(|| refuse("kind", "kein Rohteil mit eigenen Maßen"))?,
         StockKind::Solid => {
             let (min, max) = body_box(host, &stock.body)?;
             StockShape::Box { min, max }

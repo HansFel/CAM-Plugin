@@ -846,6 +846,40 @@ fn a_setup_from_plus_x_drills_a_cross_bore_along_the_tool_axis() {
     assert!(tree.to_string().contains("Werkzeug von +X"), "{tree}");
 }
 
+/// FCam 0.53: the part turned on the table by a quarter turn. From +X with setup X along model +Z,
+/// setup Y is Z × X = model −Y; the bore on model Y0 Z20 with the zero at (50, 10, 20) is at setup
+/// X0 Y10, where the frame from +X alone (X = model Y) puts it at X−10 Y0.
+#[test]
+fn a_setup_turned_on_the_table_drills_where_its_x_points() {
+    let drill = |x_axis: &str| {
+        let mut model = CrossBore::default();
+        run_with(
+            &mut model,
+            "setup",
+            json!({"job": "Backe", "new": true, "orientation": "+x", "x_axis": x_axis, "zero_x": 50, "zero_y": 10, "zero_z": 20}),
+        );
+        run_with(
+            &mut model,
+            "tool",
+            json!({"job": "Backe", "number": 1, "kind": "drill", "diameter": 10, "flute_length": 120, "feed": 100, "spindle_rpm": 1500}),
+        );
+        run_with(&mut model, "model-holes", json!({"job": "Backe", "body": "B", "tool_number": 1}));
+        let posted = run_with(&mut model, "job", json!({"job": "Backe", "kind": "post"}));
+        let program = lines(&posted);
+        (words(&program, 'X'), words(&program, 'Y'), model)
+    };
+    let (xs, ys, mut model) = drill("+z");
+    assert!(xs.iter().all(|x| x.abs() < 1e-9) && ys.iter().all(|y| (y - 10.0).abs() < 1e-9), "X0 Y10: {xs:?} {ys:?}");
+    assert_eq!(model.folder.job("Backe")["setups"][0]["x_axis"], "+z");
+    let tree = run_with(&mut model, "job", json!({"job": "Backe"}))["tree"].clone();
+    assert!(tree.to_string().contains("X entlang +Z des Modells"), "{tree}");
+    // With operations the X direction stays, as the tool direction does.
+    let e = execute_with(&mut model, "setup", &json!({"job": "Backe", "x_axis": "auto"}).to_string()).unwrap_err();
+    assert_eq!(e.field, "x_axis", "{e:?}");
+    let (xs, ys, _) = drill("auto");
+    assert!(xs.iter().all(|x| (x + 10.0).abs() < 1e-9) && ys.iter().all(|y| y.abs() < 1e-9), "X−10 Y0: {xs:?} {ys:?}");
+}
+
 #[test]
 fn a_setup_with_operations_keeps_its_orientation() {
     let mut model = CrossBore::default();
@@ -1430,8 +1464,15 @@ fn the_overview_gives_the_window_its_tree_as_data_with_each_operations_form() {
     );
     assert_eq!(op["detail"], "Tiefe 5 · Zustellung 2,5");
     // The form opens with the operation's fields and setup identity, and replaces it in place.
-    // The tool dropdown shows the operation's tool (FCam 0.48.0).
-    assert_eq!(op["form"], with(rect(), json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1, "tool": "1"})));
+    // The tool dropdown shows the operation's tool (FCam 0.48.0). A rectangle from before 0.59
+    // opens with "Start: Z-Wert" at its top (default 0) and "Boden: Tiefe unter Start".
+    assert_eq!(
+        op["form"],
+        with(
+            rect(),
+            json!({"job": "Platte", "setup": "Aufspannung 1", "add": true, "replace": 1, "tool": "1", "start": "value", "top": 0.0, "end": "depth"})
+        )
+    );
     assert_eq!(data["jobs"][0]["setups"][0]["current"], true);
     assert_eq!(data["jobs"][0]["tools"][1]["line"], "T2 drill Ø5 · Schneide 30 · F150 · S3000");
     assert_eq!(data["library"], json!({"tools": []}));
@@ -1801,4 +1842,439 @@ fn a_machines_macros_go_into_its_programs() {
     let first_xy = after.lines().position(|l| l.starts_with("G0 X")).unwrap();
     let first_z = after.lines().position(|l| l.starts_with("G0 Z")).unwrap();
     assert!(first_xy < first_z, "{after}");
+}
+
+#[test]
+fn a_facing_that_starts_at_the_stock_top_follows_the_stock() {
+    // FCam 0.54: "Start bei Rohteil-Oberkante", "Ende bei Fläche". The zero sits on the stock's
+    // top, so the face (Z40 in the model) lies as deep below it as the stock reaches above it.
+    let mut model = CrossBore::default();
+    let setup = |margin: f64| json!({"job": "Block", "new": true, "post": "linuxcnc", "stock_margin_sides": true, "stock_margin_z_max": margin});
+    let face = json!({"job": "Block", "add": false, "body": "B", "start": "stock", "end": "face", "stepdown": 5, "tool_number": 1});
+    let tool = json!({"job": "Block", "number": 1, "kind": "flat_endmill", "diameter": 20, "flute_length": 30, "feed": 800, "spindle_rpm": 6000});
+    let mut deepest = Vec::new();
+    for margin in [2.0, 3.0] {
+        run_with(&mut model, "setup", setup(margin));
+        run_with(&mut model, "tool", tool.clone());
+        let shown = run_with(&mut model, "model-face", face.clone());
+        let z = words(&lines(&shown), 'Z');
+        deepest.push(z.iter().copied().fold(f64::INFINITY, f64::min));
+    }
+    assert!((deepest[0] + 2.0).abs() < 1e-6 && (deepest[1] + 3.0).abs() < 1e-6, "{deepest:?}");
+}
+
+#[test]
+fn plan_setup_plans_the_same_moves_the_posted_program_runs() {
+    // DATA-01: the shared seam plans exactly what the post runs. Every move endpoint of the
+    // planned operation appears as a word of the posted G-code, and vice versa.
+    let mut plate = plate_job(json!({}));
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let planned = super::plan_setup(&mut plate, &job, 0).unwrap();
+    assert_eq!(planned.operations.len(), 1);
+    let op = &planned.operations[0];
+    assert!(!op.skip && op.result.as_ref().map(|r| r.is_ok()) == Some(true));
+    let planned_op = op.result.as_ref().unwrap().as_ref().unwrap();
+    let mut targets: Vec<[f64; 3]> = Vec::new();
+    for o in &planned_op.program.operations {
+        for m in &o.path.moves {
+            if let Some(t) = m.target() {
+                targets.push([t.x, t.y, t.z]);
+            }
+        }
+    }
+    assert!(!targets.is_empty());
+    let posted = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let gcode = lines(&posted);
+    for axis in ['X', 'Y', 'Z'] {
+        let posted_words = words(&gcode, axis);
+        // The planned path is already in work coordinates, like the posted words.
+        let idx = match axis {
+            'X' => 0,
+            'Y' => 1,
+            _ => 2,
+        };
+        let planned_words: Vec<f64> = targets.iter().map(|t| t[idx]).collect();
+        for w in &planned_words {
+            assert!(posted_words.iter().any(|p| (p - w).abs() < 1e-6), "{axis}{w} of the planned path is in the posted program");
+        }
+    }
+    // A second planning runs identically: the seam is deterministic against the same model.
+    let again = super::plan_setup(&mut plate, &job, 0).unwrap();
+    let a = &planned.operations[0].result.as_ref().unwrap().as_ref().unwrap().program;
+    let b = &again.operations[0].result.as_ref().unwrap().as_ref().unwrap().program;
+    assert_eq!(format!("{a:?}"), format!("{b:?}"));
+}
+
+#[test]
+fn plan_setup_keeps_skipped_operations_and_reports_a_failing_one_in_place() {
+    let mut plate = plate_job(json!({}));
+    // Skip the only operation, add a broken one: the seam lists both, plans neither hard.
+    run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "skip", "number": 1})).unwrap();
+    // A second operation, then its tool number broken in the stored job: the seam reports the
+    // failure in its own place instead of stopping the others.
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "5, 5", "depth": 8, "tool_number": 1})).unwrap();
+    let mut stored = plate.folder.job("Platte");
+    stored["setups"][0]["operations"][1]["params"]["tool_number"] = json!(99);
+    plate.folder.storage.put_job("Platte", stored);
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let planned = super::plan_setup(&mut plate, &job, 0).unwrap();
+    assert_eq!(planned.operations.len(), 2);
+    assert!(planned.operations[0].skip && planned.operations[0].result.is_none());
+    assert!(!planned.operations[1].skip);
+    let err = match &planned.operations[1].result {
+        Some(Err(e)) => e,
+        Some(Ok(_)) => panic!("expected a planning error, got a plan"),
+        None => panic!("expected a planning error, got none"),
+    };
+    assert!(err.reason.contains("T99"), "{}", err.reason);
+    // The post refuses on that operation, named, and writes nothing.
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Bearbeitung 2") && e.reason.contains("T99"), "{e:?}");
+}
+
+#[test]
+fn op_detail_names_the_height_semantics_of_start_and_end() {
+    // UX-03/H-01: an operation says where its bottom and its start are, once.
+    let params = json!({"start": "stock", "end": "depth", "depth": 5.0});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Boden 5 mm unter dem Start · Start Rohteil-Oberkante");
+    let params = json!({"start": "value", "start_offset": 2.0, "top": 10.0, "end": "depth", "depth": 3.0});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Boden Z 7 (3 mm unter dem Start) · Start Z 10");
+    // Without start/end the plain depth stands, as before.
+    let params = json!({"depth": 5.0, "stepdown": 2.5});
+    let summary = super::OpSummary::of(params.as_object().unwrap());
+    assert_eq!(summary.detail("sketch"), " · Tiefe 5 · Zustellung 2,5");
+}
+
+#[test]
+fn the_overview_names_missing_prerequisites_on_the_setup_and_the_operation() {
+    let mut plate = plate_job(json!({}));
+    // Break the operation's tool and point the job at a machine that is not in the list.
+    let mut stored = plate.folder.job("Platte");
+    stored["setups"][0]["operations"][0]["params"]["tool_number"] = json!(99);
+    stored["machine"] = json!("Geist");
+    plate.folder.storage.put_job("Platte", stored);
+    let shown = run_plate(&mut plate, "overview", json!({"data": true})).unwrap();
+    let setup = &shown["data"]["jobs"][0]["setups"][0];
+    assert!(setup["problems"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().contains("Geist")), "{setup}");
+    let problem = setup["operations"][0]["problem"].as_str().unwrap_or_default();
+    assert!(problem.contains("T99"), "{problem}");
+    // A healthy job lists no problems.
+    let mut plate = plate_job(json!({}));
+    let shown = run_plate(&mut plate, "overview", json!({"data": true})).unwrap();
+    let setup = &shown["data"]["jobs"][0]["setups"][0];
+    assert_eq!(setup["problems"], json!([]), "{setup}");
+    assert!(setup["operations"][0].get("problem").is_none(), "{}", setup["operations"][0]);
+}
+
+#[test]
+fn prerequisite_codes_match_their_english_fallback_and_effective_tool() {
+    let mut plate = plate_job(json!({}));
+    let job = super::load(&mut plate, "Platte").unwrap();
+    let mut setup = job.setups[0].clone();
+    setup.machine = Some("Missing mill".into());
+    setup.operations.clear();
+    let problems = super::setup_problems(&job, &setup);
+    assert_eq!(problems.len(), 2);
+    assert_eq!(problems[0].1, json!({"code":"missing_machine", "machine":"Missing mill"}));
+    assert!(problems[0].0.starts_with("Machine \"Missing mill\""));
+    assert_eq!(problems[1].1, json!({"code":"no_operations"}));
+    setup.machine = None;
+    setup.operations = job.setups[0].operations.clone();
+    for op in &mut setup.operations {
+        op.skip = true;
+    }
+    let problems = super::setup_problems(&job, &setup);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].1, json!({"code":"all_skipped"}));
+    let mut op = setup.operations[0].clone();
+    op.params.insert("tool_number".into(), json!(99));
+    let (text, detail) = super::op_problem(&job, &setup, &op).unwrap();
+    assert!(text.starts_with("T99 is missing"));
+    assert_eq!(detail, json!({"code":"missing_tool", "number":99}));
+    let mut job = job;
+    job.tools[0].kind = fcam_core::ToolKind::FlatEndmill;
+    op.params.insert("tool_number".into(), json!(job.tools[0].number));
+    let (text, detail) = super::op_problem(&job, &setup, &op).unwrap();
+    assert!(text.contains("has kind flat_endmill"));
+    assert_eq!(detail["code"], "unsuitable_tool");
+    assert_eq!(detail["actual"], "flat_endmill");
+    assert!(detail["expected"].as_array().unwrap().contains(&json!("drill")));
+}
+
+/// The posted program's motion blocks in order: (G number, target X/Y/Z, arc centre I/J when
+/// given, modal feed F), with modal G and modal position tracked, as a controller reads them.
+fn motion_blocks(lines: &[String]) -> Vec<(u8, [f64; 3], Option<(f64, f64)>, Option<f64>)> {
+    let mut g = 0u8;
+    let mut pos = [0.0; 3];
+    let mut feed = None;
+    let mut out = Vec::new();
+    for line in lines {
+        let line = line.trim_start();
+        if line.starts_with('(') || line.starts_with(';') || line.is_empty() {
+            continue;
+        }
+        let word = |letter: char| -> Option<f64> { line.split_whitespace().find_map(|w| w.strip_prefix(letter)?.parse::<f64>().ok()) };
+        if let Some(gv) = word('G') {
+            let v = gv as u8;
+            if (0..=4).contains(&v) {
+                g = v;
+            }
+        }
+        if let Some(f) = word('F') {
+            feed = Some(f);
+        }
+        let ij = match (word('I'), word('J')) {
+            (Some(i), Some(j)) => Some((i, j)),
+            _ => None,
+        };
+        for (a, letter) in [(0, 'X'), (1, 'Y'), (2, 'Z')] {
+            if let Some(v) = word(letter) {
+                pos[a] = v;
+            }
+        }
+        if (0..=3).contains(&g) && line.split_whitespace().any(|w| "XYZIJ".contains(w.chars().next().unwrap_or(' '))) {
+            out.push((g, pos, ij, feed));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
+    // DATA-01 proof: plan_setup's ordered moves (rapid/feed/arc with target and centre) are
+    // exactly the posted program's G0/G1/G2/G3 blocks, in order.
+    let mut folder = platte();
+    let tool = json!({"job": "Platte", "number": 1, "kind": "flat_endmill", "diameter": 6, "flute_length": 20, "feed": 600, "spindle_rpm": 12000});
+    run(&mut folder, "tool", tool).unwrap();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte", "stepdown": 2.5, "depth": 5}))).unwrap();
+    let job = super::load(&mut folder, "Platte").unwrap();
+    let planned = super::plan_setup(&mut folder, &job, 0).unwrap();
+
+    // The planned moves in order, with kind, target, arc centre and feed.
+    let mut moves: Vec<(char, [f64; 3], Option<[f64; 2]>, Option<f64>)> = Vec::new();
+    for op in &planned.operations {
+        let planned_op = op.result.as_ref().unwrap().as_ref().unwrap();
+        for o in &planned_op.program.operations {
+            let mut from = [0.0; 3];
+            for m in &o.path.moves {
+                match m {
+                    fcam_core::Move::Rapid { to } => moves.push(('R', [to.x, to.y, to.z], None, None)),
+                    fcam_core::Move::Feed { to, feed } => moves.push(('F', [to.x, to.y, to.z], None, Some(*feed))),
+                    fcam_core::Move::Arc { to, center, ccw, feed } => {
+                        moves.push((if *ccw { 'A' } else { 'a' }, [to.x, to.y, to.z], Some([center.x, center.y]), Some(*feed)))
+                    }
+                    fcam_core::Move::Dwell { .. } => moves.push(('D', from, None, None)),
+                }
+                if let Some(t) = m.target() {
+                    from = [t.x, t.y, t.z];
+                }
+            }
+        }
+    }
+    assert!(
+        moves.iter().any(|m| m.0 == 'R') && moves.iter().any(|m| m.0 == 'F') && moves.iter().any(|m| m.0 == 'A' || m.0 == 'a'),
+        "rapids, feeds and arcs: {moves:?}"
+    );
+
+    let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    let blocks = motion_blocks(&lines(&posted));
+    // The post opens with a rapid to the program's start from the machine origin; align there.
+    let first = moves[0].1;
+    let start = blocks
+        .iter()
+        .position(|(g, t, _, _)| *g == 0 && (0..3).all(|a| (t[a] - first[a]).abs() < 0.001))
+        .unwrap_or_else(|| panic!("no posted block at the first planned move {first:?}: {blocks:?}"));
+    let blocks = &blocks[start..];
+    assert_eq!(blocks.len(), moves.len(), "one posted motion block per planned move, in order:\n{blocks:?}\n{moves:?}");
+    let mut prev = [0.0; 3];
+    for (block, m) in blocks.iter().zip(&moves) {
+        let (g, target, ij, posted_feed) = block;
+        let (kind, mtarget, center, feed) = m;
+        let expected_g = match kind {
+            'R' => 0,
+            'F' => 1,
+            'A' => 3,
+            'a' => 2,
+            _ => continue,
+        };
+        assert_eq!(*g, expected_g, "move {m:?} posted as G{g}");
+        for a in 0..3 {
+            assert!((target[a] - mtarget[a]).abs() < 0.001, "G{g} axis {a}: posted {} planned {}", target[a], mtarget[a]);
+        }
+        if let (Some(ij), Some(c)) = (ij, center) {
+            // I/J are the arc centre relative to the move's start, as the post writes them.
+            assert!(
+                (prev[0] + ij.0 - c[0]).abs() < 0.001 && (prev[1] + ij.1 - c[1]).abs() < 0.001,
+                "arc centre: I{}/J{} from {:?} vs {c:?}",
+                ij.0,
+                ij.1,
+                prev
+            );
+        }
+        if let Some(feed) = feed {
+            // The post writes the feed in its own decimals (one here), so allow the rounding.
+            let posted = posted_feed.unwrap_or_else(|| panic!("move {m:?} has no posted feed in its block"));
+            assert!((posted - feed).abs() <= 0.05 + 1e-9, "feed: posted {posted} planned {feed} for {m:?}");
+        }
+        prev = *target;
+    }
+}
+
+/// FCam 0.59.0: no operation cuts deeper under the stock's bottom than a breakthrough, in the
+/// dialog's run and when the job is planned (post, view): below lie the table and the vice.
+#[test]
+fn no_operation_cuts_into_the_table_under_the_stock() {
+    // The plate's box is the stock, Z0…25; the zero on its top, so the stock's bottom is work Z−25.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let contour =
+        |depth: f64| json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": depth, "stepdown": 5, "tool_number": 3});
+    // 1 mm into the board under the part is a cut through: allowed.
+    run_plate(&mut plate, "rect", contour(26.0)).unwrap();
+    // 2 mm is not: refused on the depth, with the heights in the reason, and nothing is added.
+    let e = run_plate(&mut plate, "rect", contour(27.0)).unwrap_err();
+    assert_eq!(e.field, "depth");
+    assert!(e.reason.contains("Z -27") && e.reason.contains("2 mm unter der Rohteil-Unterkante Z -25"), "{}", e.reason);
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().len(), 2);
+    // A drill may go its point further: T1 Ø5 has a 118° point of 1.5 mm.
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "0, 0", "depth": 27.5, "tool_number": 1})).unwrap();
+    let e = run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "0, 0", "depth": 28, "tool_number": 1})).unwrap_err();
+    assert_eq!(e.field, "depth", "{}", e.reason);
+    // An operation kept from before is refused where the job is planned, in its own place.
+    let mut job = plate.folder.job("Platte");
+    job["setups"][0]["operations"][1]["params"]["depth"] = json!(30);
+    plate.folder.storage.put_job("Platte", job);
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Bearbeitung 2") && e.reason.contains("unter der Rohteil-Unterkante"), "{}", e.reason);
+}
+
+#[test]
+fn a_cut_deeper_than_the_flutes_is_warned_not_refused() {
+    // The plate's stock Z0…25 with the zero on its top; T3 has 10 mm of flutes.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 10, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let contour =
+        |depth: f64| json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": depth, "stepdown": 5, "tool_number": 3});
+    let out = run_plate(&mut plate, "rect", contour(10.0)).unwrap();
+    assert!(out.get("warnings").is_none(), "{:?}", out.get("warnings"));
+    let out = run_plate(&mut plate, "rect", contour(15.0)).unwrap();
+    let w = out["warnings"].to_string();
+    assert!(w.contains("T3 schneidet 15 mm tief") && w.contains("nur 10 mm lang"), "{w}");
+    // The job's program says it too, and is written all the same.
+    let out = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert!(out["warnings"].to_string().contains("T3 schneidet 15 mm tief"), "{}", out["warnings"]);
+}
+
+/// The lowest and the highest Z of the feed moves (G1, G2, G3, G81–G83) in a reply's G-code.
+fn feed_z(reply: &Value) -> (f64, f64) {
+    let mut feeding = false;
+    let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+    for line in reply["gcode"].as_array().unwrap().iter().filter_map(Value::as_str) {
+        for word in line.split_whitespace() {
+            match word {
+                "G0" | "G00" | "G80" => feeding = false,
+                "G1" | "G01" | "G2" | "G02" | "G3" | "G03" | "G81" | "G82" | "G83" => feeding = true,
+                _ => {}
+            }
+        }
+        if feeding && let Some(z) = line.split_whitespace().find_map(|w| w.strip_prefix('Z')).and_then(|z| z.parse::<f64>().ok()) {
+            low = low.min(z);
+            high = high.max(z);
+        }
+    }
+    (low, high)
+}
+
+#[test]
+fn a_rectangle_and_a_hole_pattern_take_start_and_boden() {
+    // The zero at the plate's bottom: the stock, Z0…25 in the model, is work Z0…25.
+    let mut plate = Plate::default();
+    run_plate(&mut plate, "setup", json!({"job": "Platte", "new": true, "zero": "model_box", "box_z": "min"})).unwrap();
+    let drill = json!({"job": "Platte", "number": 1, "kind": "drill", "diameter": 5, "flute_length": 30, "feed": 150, "spindle_rpm": 3000});
+    run_plate(&mut plate, "tool", drill).unwrap();
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let rect = |extra: Value| with(json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "tool_number": 3, "add": false}), extra);
+    // Automatic start at the stock top, 5 mm down from it.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "depth", "depth": 5}))).unwrap();
+    assert_eq!(feed_z(&out).0, 20.0);
+    // Through the part: its bottom less the breakthrough.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "through", "breakthrough": 0.5}))).unwrap();
+    assert_eq!(feed_z(&out).0, -0.5);
+    // A bottom as work Z, from a start typed as work Z.
+    let out = run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 25, "end": "value", "end_z": 12}))).unwrap();
+    assert_eq!(feed_z(&out).0, 12.0);
+    // A bottom not under the start is refused.
+    assert!(run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 10, "end": "value", "end_z": 12}))).is_err());
+    // No face of their own.
+    assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "face", "end": "depth", "depth": 5}))).unwrap_err().field, "start");
+    assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "below", "depth": 5}))).unwrap_err().field, "end");
+    // The hole pattern alike: 8 mm deep from the stock top.
+    let holes = json!({"job": "Platte", "at": "30, 10", "start": "stock", "end": "depth", "depth": 8, "tool_number": 1, "add": false});
+    let out = run_plate(&mut plate, "hole-pattern", holes).unwrap();
+    let (low, high) = feed_z(&out);
+    assert!(low < 17.0 + 1e-9 && low > 15.0, "8 mm below Z25, with or without the point: {low}");
+    assert!(high <= 30.0, "{high}");
+}
+
+#[test]
+fn a_rectangle_from_before_plans_as_it_did_when_its_form_is_applied_again() {
+    // Up to 0.58 a rectangle had `top` (default 0) and `depth`; the form opens it with
+    // "Start: Z-Wert" and "Boden: Tiefe unter Start", which plan the same moves.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let old = json!({"job": "Platte", "kind": "pocket", "length": 40, "width": 30, "depth": 4, "stepdown": 2, "tool_number": 3, "add": false});
+    let new = with(old.clone(), json!({"start": "value", "top": 0.0, "end": "depth"}));
+    let (a, b) = (run_plate(&mut plate, "rect", old).unwrap(), run_plate(&mut plate, "rect", new).unwrap());
+    assert_eq!(a["gcode"], b["gcode"]);
+    let mut params = json!({"top": 3.0, "depth": 4.0}).as_object().unwrap().clone();
+    crate::heights::legacy_choices("hole-pattern", &mut params);
+    assert_eq!(Value::Object(params), json!({"top": 3.0, "depth": 4.0, "start": "value", "end": "depth"}));
+}
+
+/// FCam 0.60.0: the approach height comes from the machine and each setup may choose its own.
+#[test]
+fn the_approach_height_comes_from_the_machine_unless_the_setup_chooses() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let gcode = |folder: &mut Folder| {
+        let posted = run(folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+        posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n")
+    };
+    // Without a machine: the program's highest move (the clearance, Z10).
+    let plain = gcode(&mut folder);
+    assert!(!plain.contains("G53") && plain.contains("G0 Z10\nG0 X"), "{plain}");
+    // The machine says G53 G0 Z0: every operation comes from up there.
+    a_machine(&mut folder, "Routron", "linuxcnc", 300.0);
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"})).unwrap();
+    let mut routron = crate::job::machine_named(&mut folder, "Routron").map(|e| crate::machines::form(&e)).unwrap();
+    assert_eq!(routron["approach"], "program");
+    routron["approach"] = json!("machine_zero");
+    run(&mut folder, "machine", routron.clone()).unwrap();
+    let out = gcode(&mut folder);
+    assert!(out.contains("G53 G0 Z0\nG0 X"), "{out}");
+    // The setup opens with "wie die Maschine" and may choose a fixed height instead.
+    let overview = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    assert_eq!(overview["data"]["jobs"][0]["setups"][0]["form"]["approach"], "machine", "{overview}");
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "height", "approach_z": 40})).unwrap();
+    let out = gcode(&mut folder);
+    assert!(!out.contains("G53") && out.contains("G0 Z40\nG0 X"), "{out}");
+    // Below the program's highest move: refused on the height, naming both.
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "height", "approach_z": 5})).unwrap();
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap_err();
+    assert_eq!(e.field, "approach_z");
+    assert!(e.reason.contains("Z 5") && e.reason.contains("Z 10"), "{}", e.reason);
+    // A height needs its value; a change without the field keeps the setup's choice.
+    assert_eq!(run(&mut folder, "setup", json!({"job": "Platte", "approach": "height"})).unwrap_err().field, "approach_z");
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "machine"})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    assert!(gcode(&mut folder).contains("G53 G0 Z0\nG0 X"));
+    // Heidenhain has no G53: the machine refuses it.
+    routron["post"] = json!("heidenhain");
+    assert_eq!(run(&mut folder, "machine", routron).unwrap_err().field, "approach");
 }

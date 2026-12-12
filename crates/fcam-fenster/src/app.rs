@@ -25,6 +25,8 @@ pub struct FcamWindow {
     requests: Sender<Request>,
     updates: Receiver<Update>,
     overview: Option<Overview>,
+    source_available: bool,
+    startup_program: Option<PathsFor>,
     connection: String,
     connected: bool,
     message: Option<(bool, String)>,
@@ -73,14 +75,13 @@ impl FcamWindow {
         if let Some(p) = &paths {
             let _ = requests.send(Request::ShowPaths(Some(p.clone())));
         }
-        if let Some(p) = program {
-            let _ = requests.send(Request::Act(Action::Show { job: p.job, setup: p.setup }));
-        }
         std::thread::spawn(move || worker::run(port, requests_rx, again, updates_tx, move || ctx.request_repaint()));
         FcamWindow {
             requests,
             updates,
             overview: None,
+            source_available: false,
+            startup_program: program,
             connection: t!("looking for SolidCraft …").to_owned(),
             connected: false,
             message: None,
@@ -112,14 +113,20 @@ impl FcamWindow {
                     self.connection = t!("connected to SolidCraft (port {port})", port = port);
                 }
                 Update::Disconnected(why) => {
+                    self.source_available = false;
                     self.connected = false;
                     self.connection = why;
                     self.overview = None;
                 }
                 Update::Data(o) => {
+                    self.source_available = true;
                     self.overview = Some(*o);
                     self.follow_active();
+                    if let Some(p) = self.startup_program.take() {
+                        self.send(Action::Show { job: p.job, setup: p.setup });
+                    }
                 }
+                Update::SourceUnavailable => self.source_available = false,
                 Update::Message { ok, text } => self.message = Some((ok, text)),
                 Update::Busy(b) => self.busy = b,
                 Update::PathsOff => {
@@ -138,7 +145,8 @@ impl FcamWindow {
 
     fn send(&mut self, action: Action) {
         self.confirm_remove = None;
-        let _ = self.requests.send(Request::Act(action));
+        let expected = self.overview.as_ref().and_then(|o| o.design.clone());
+        let _ = self.requests.send(Request::Act { action, expected });
     }
 
     /// Actions one after the other, each only when the one before went through.
@@ -289,17 +297,22 @@ impl eframe::App for FcamWindow {
             let side =
                 if self.list.shown && self.list.place == Place::Right { egui::Panel::left("programm") } else { egui::Panel::right("programm") };
             side.resizable(true).default_size(440.0).min_size(240.0).show(ui, |ui| {
-                click = program::show(ui, &shown, self.busy, &mut self.program_query, &targets);
+                let freshness = shown.freshness(self.overview.as_ref().filter(|_| self.connected && self.source_available), self.plugin.as_deref());
+                click = program::show(ui, &shown, self.busy, freshness, &mut self.program_query, &targets);
             });
-            let (job, setup) = (shown.job.clone(), shown.setup.clone());
             match click {
-                Some(Click::Again) => self.send(Action::Show { job, setup }),
-                Some(Click::Write) => self.send(Action::Post { job, setup }),
+                Some(Click::Again) => {
+                    let _ =
+                        self.requests.send(Request::Program { snapshot: Box::new(shown.clone()), destination: worker::ProgramDestination::Preview });
+                }
+                Some(Click::Write) => {
+                    let _ = self.requests.send(Request::Program { snapshot: Box::new(shown.clone()), destination: worker::ProgramDestination::Cam });
+                }
                 Some(Click::WriteTo(i)) => {
-                    if let Some((_, folder)) = targets.get(i) {
-                        self.message = Some(match program::write_to(&shown, folder) {
-                            Ok(what) => (true, t!("program written: {what}", what = what)),
-                            Err(e) => (false, e),
+                    if let Some((name, folder)) = targets.get(i) {
+                        let _ = self.requests.send(Request::Program {
+                            snapshot: Box::new(shown.clone()),
+                            destination: worker::ProgramDestination::Machine { name: name.clone(), folder: folder.clone() },
                         });
                     }
                 }
@@ -1000,6 +1013,9 @@ impl FcamWindow {
                         ui.weak(line);
                     }
                     self.setup_machine(ui, overview, job, setup);
+                    for problem in setup.problem_messages() {
+                        ui.colored_label(ui.visuals().warn_fg_color, problem);
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if setup.form.is_object()
                             && ui
@@ -1253,6 +1269,10 @@ impl FcamWindow {
         if !op.detail.is_empty() {
             ui.weak(format!("    {}", op.detail));
         }
+        if let Some(problem) = op.problem_message() {
+            let message = if op.skip { t!("Before including this operation: {problem}", problem = problem) } else { problem };
+            ui.colored_label(ui.visuals().warn_fg_color, message);
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(12.0);
             if ui
@@ -1342,3 +1362,6 @@ fn copy_machine_menu(ui: &mut egui::Ui, overview: &Overview, job: &Job, setup: O
 fn bring_tool(job: &Job, number: u32) -> Action {
     Action::CopyTools { from: ToolOwner::Library, to: ToolOwner::Job(job.name.clone()), only: Some(number) }
 }
+
+#[cfg(test)]
+mod tests;

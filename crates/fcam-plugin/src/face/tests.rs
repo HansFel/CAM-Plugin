@@ -390,3 +390,60 @@ fn faces_at_two_heights_are_faced_one_after_the_other_from_the_top_down() {
     let (lo, hi) = xs(&low);
     assert!((lo - 25.0).abs() < 1e-3 && (hi - 70.0).abs() < 1e-3, "low face X {lo} to {hi}");
 }
+
+/// A plate 60 × 60 to Z 10 (top `F2:top`) with a square boss 20 to 40 up to Z 25, its top edge
+/// chamfered 3 mm, named the way SolidCraft 0.59 names a chamfer: the chamfer's face
+/// `F14:blend(F8:side|F8:top)` after the two faces it replaced, its edges with the boss's top at
+/// Z 25 and with the boss's side at Z 22.
+fn chamfered_boss() -> Recorded {
+    let blend = "F14:blend(F8:side|F8:top)";
+    let square = |lo: f64, hi: f64, z: f64| [[lo, lo, z], [hi, lo, z], [hi, hi, z], [lo, hi, z]];
+    let mut edges: Vec<Value> = Vec::new();
+    fn ring(name: &str, c: [[f64; 3]; 4], edges: &mut Vec<Value>) {
+        for i in 0..4 {
+            edges.push(edge(edges.len(), name, c[i], c[(i + 1) % 4]));
+        }
+    }
+    ring(&format!("{blend}|F8:top"), square(23.0, 37.0, 25.0), &mut edges);
+    ring(&format!("{blend}|F8:side"), square(20.0, 40.0, 22.0), &mut edges);
+    ring("F2:top|F8:side", square(20.0, 40.0, 10.0), &mut edges);
+    ring("F2:side|F2:top", square(0.0, 60.0, 10.0), &mut edges);
+    ring("F2:side|F2:start", square(0.0, 60.0, 0.0), &mut edges);
+    let (low, high) = (square(20.0, 40.0, 22.0), square(23.0, 37.0, 25.0));
+    for (a, b) in low.iter().zip(&high) {
+        edges.push(edge(edges.len(), blend, *a, *b));
+    }
+    for c in square(20.0, 40.0, 10.0) {
+        edges.push(edge(edges.len(), "F8:side", c, [c[0], c[1], 22.0]));
+    }
+    for c in square(0.0, 60.0, 0.0) {
+        edges.push(edge(edges.len(), "F2:side", c, [c[0], c[1], 10.0]));
+    }
+    let bodies = vec![json!({"name": "Body1", "bbox": {"min": [0, 0, 0], "max": [60, 60, 25]}})];
+    Recorded {
+        replies: BTreeMap::from([("document.inspect".to_owned(), json!({"bodies": bodies})), ("model.edges".to_owned(), json!({"edges": edges}))]),
+        calls: Vec::new(),
+    }
+}
+
+/// FCam 0.55.1: the top of a chamfered boss is faced at its own height. FCam split an edge's
+/// name at every `|`, so the chamfer's lower edge `F14:blend(F8:side|F8:top)|F8:side` seemed to
+/// lie on `F8:top)`, which contained the picked `F8:top`: "die gewählten Flächen liegen nicht
+/// auf einer Höhe (Z 25 und Z 22)".
+#[test]
+fn the_top_of_a_chamfered_boss_is_faced_at_its_own_height() {
+    let out = run(&mut chamfered_boss(), json!({"body": "Body1", "faces": ["F8:top"], "tool_diameter": 10, "stepover": 7})).unwrap();
+    assert_eq!(out["faces"], json!(["F8:top"]));
+    assert!(out.get("levels").is_none(), "one height: {out}");
+    assert_eq!(out["bottom"], json!(25.0));
+    let ends = feed_ends_3d(&gcode(&out));
+    assert!(!ends.is_empty());
+    // Every cut at or above the boss's top: nothing at the chamfer's foot (Z 22).
+    let lowest = ends.iter().map(|p| p[2]).fold(f64::INFINITY, f64::min);
+    assert!((lowest - 25.0).abs() < 1e-6, "lowest cut Z {lowest}");
+    // The top (23 to 37) has no wall: overrun by radius 5 plus 5 on every side.
+    let at_top: Vec<&[f64; 3]> = ends.iter().filter(|p| (p[2] - 25.0).abs() < 1e-6).collect();
+    let lo = at_top.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    let hi = at_top.iter().map(|p| p[0]).fold(f64::NEG_INFINITY, f64::max);
+    assert!((lo - 13.0).abs() < 1e-3 && (hi - 47.0).abs() < 1e-3, "X {lo} to {hi}");
+}

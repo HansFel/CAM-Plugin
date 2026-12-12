@@ -4,12 +4,15 @@
 
 use crate::t;
 use eframe::egui::{self, RichText, TextStyle};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 /// A posted program as the window shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    /// The inputs actually checked before and after posting. Old plugins/snapshots have none.
+    pub source: Option<Source>,
     pub job: String,
     pub setup: String,
     /// The name FCam gives it in the `cam` folder (`Platte.ngc`).
@@ -25,6 +28,42 @@ pub struct Program {
     pub sheet: Option<(String, String)>,
     /// That machine's folder: "Programm schreiben" also writes the program and its sheet there.
     pub machine_folder: Option<PathBuf>,
+}
+
+/// Conservative provenance: all job inputs and contributing external lists, not rounded paths.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Source {
+    pub design: Value,
+    inputs: Value,
+    plugin: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Freshness {
+    Current,
+    OutOfDate,
+    Unavailable,
+}
+
+impl Source {
+    pub fn from_overview(overview: &crate::model::Overview, job: &str, setup: &str, plugin: Option<&str>) -> Option<Self> {
+        let design = overview.design.as_ref()?;
+        design.get("document_id")?.as_str()?;
+        design.get("revision")?.as_str()?;
+        let inputs = &overview.program_inputs;
+        let job = inputs["jobs"].as_array()?.iter().find(|j| j["name"] == job && j.get("error").is_none())?;
+        job["setups"].as_array()?.iter().find(|s| s["name"] == setup)?;
+        if inputs["machines"].get("error").is_some() || inputs["library"].get("error").is_some() {
+            return None;
+        }
+        inputs["machines"]["machines"].as_array()?;
+        inputs["library"]["tools"].as_array()?;
+        Some(Self {
+            design: design.clone(),
+            inputs: json!({"job": job, "machines": inputs["machines"], "library": inputs["library"]}),
+            plugin: plugin?.to_owned(),
+        })
+    }
 }
 
 /// What a click in the program panel asks for.
@@ -48,6 +87,7 @@ impl Program {
         };
         let name = reply.get("program_file").and_then(Value::as_str).unwrap_or("programm.ngc").to_owned();
         Some(Program {
+            source: reply.get("window_source").and_then(|v| serde_json::from_value(v.clone()).ok()),
             job: job.to_owned(),
             setup: setup.to_owned(),
             name,
@@ -73,6 +113,16 @@ impl Program {
     /// The program's ending without the dot (`ngc`), for the file dialog's filter.
     pub fn ending(&self) -> Option<&str> {
         Path::new(&self.name).extension().and_then(|e| e.to_str()).filter(|e| !e.is_empty())
+    }
+
+    pub fn freshness(&self, overview: Option<&crate::model::Overview>, plugin: Option<&str>) -> Freshness {
+        let Some(source) = &self.source else { return Freshness::Unavailable };
+        let Some(now) = overview.and_then(|o| Source::from_overview(o, &self.job, &self.setup, plugin)) else { return Freshness::Unavailable };
+        if source == &now { Freshness::Current } else { Freshness::OutOfDate }
+    }
+
+    pub fn checked(&self) -> bool {
+        self.check.as_ref().is_some_and(|(within, _)| *within)
     }
 }
 
@@ -125,9 +175,21 @@ pub fn matching_lines<'a>(program: &'a Program, query: &str) -> Vec<(usize, &'a 
 
 /// Draws the program and returns the button clicked, if any.
 /// `targets`: the machines with a whole program folder, `(name, folder)`, each a button.
-pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String, targets: &[(String, PathBuf)]) -> Option<Click> {
+pub fn show(
+    ui: &mut egui::Ui,
+    program: &Program,
+    busy: bool,
+    freshness: Freshness,
+    query: &mut String,
+    targets: &[(String, PathBuf)],
+) -> Option<Click> {
     let mut click = None;
     ui.horizontal_wrapped(|ui| {
+        ui.label(match freshness {
+            Freshness::Current => t!("Snapshot: current at last check"),
+            Freshness::OutOfDate => t!("Snapshot: out of date — recalculate before machine output"),
+            Freshness::Unavailable => t!("Snapshot: source unavailable — machine output disabled"),
+        });
         ui.strong(t!("Program “{job}” · {setup}", job = program.job, setup = program.setup));
         ui.label(t!("{name} · {n} lines", name = program.name, n = program.lines.len()));
         if let Some(s) = program.seconds {
@@ -145,7 +207,7 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
         }
     });
     ui.horizontal_wrapped(|ui| {
-        ui.add_enabled_ui(!busy, |ui| {
+        ui.add_enabled_ui(!busy && freshness != Freshness::Unavailable, |ui| {
             if ui.small_button(t!("Make again")).on_hover_text(t!("the program from the job as it is now")).clicked() {
                 click = Some(Click::Again);
             }
@@ -160,16 +222,27 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
         for (i, (machine, folder)) in targets.iter().enumerate() {
             let sheet = if program.sheet.is_some() { t!("with the setup sheet beside it") } else { t!("without a setup sheet") };
             let hover = t!(
-                "exactly this text as {path} (machine “{machine}”, {sheet})",
+                "recalculate and check current inputs before writing {path} (machine “{machine}”, {sheet})",
                 path = folder.join(&program.name).display(),
                 machine = machine,
                 sheet = sheet
             );
-            if ui.small_button(t!("Write to {machine}", machine = machine)).on_hover_text(hover).clicked() {
+            if ui
+                .add_enabled(
+                    !busy && freshness == Freshness::Current && program.checked(),
+                    egui::Button::new(t!("Write to {machine}", machine = machine)),
+                )
+                .on_hover_text(hover)
+                .clicked()
+            {
                 click = Some(Click::WriteTo(i));
             }
         }
-        if ui.small_button(t!("Save as …")).on_hover_text(t!("exactly this text into a file of your choice")).clicked() {
+        if ui
+            .small_button(t!("Save snapshot as …"))
+            .on_hover_text(t!("Save this snapshot unchanged; it may differ from the current design"))
+            .clicked()
+        {
             click = Some(Click::SaveAs);
         }
         if ui.small_button(t!("Copy")).on_hover_text(t!("the whole text to the clipboard")).clicked() {
@@ -211,7 +284,7 @@ pub fn show(ui: &mut egui::Ui, program: &Program, busy: bool, query: &mut String
 pub fn targets(machines: &[crate::model::MachineRow], job_machine: Option<&str>) -> Vec<(String, PathBuf)> {
     machines
         .iter()
-        .filter(|m| job_machine.is_none_or(|j| j.eq_ignore_ascii_case(&m.name)))
+        .filter(|m| job_machine.is_some_and(|j| j.eq_ignore_ascii_case(&m.name)))
         .filter_map(|m| {
             let folder = m.form.as_ref()?.get("folder")?.as_str()?;
             let path = PathBuf::from(folder);
@@ -223,6 +296,9 @@ pub fn targets(machines: &[crate::model::MachineRow], job_machine: Option<&str>)
 /// Writes `program`'s text as its name into `folder`, and its setup sheet beside it when it has
 /// one, making the folder when it is not there; says what it wrote.
 pub fn write_to(program: &Program, folder: &Path) -> Result<String, String> {
+    if program.source.is_none() || !program.checked() {
+        return Err(t!("Machine output requires current inputs and a successful NC read-back").to_owned());
+    }
     std::fs::create_dir_all(folder).map_err(|e| t!("folder {folder} not made: {e}", folder = folder.display(), e = e))?;
     let path = folder.join(&program.name);
     std::fs::write(&path, program.text()).map_err(|e| t!("not saved ({path}): {e}", path = path.display(), e = e))?;

@@ -8,9 +8,16 @@ use serde_json::{Value, json};
 
 pub const FORMAT: &str = "fcam-overview";
 pub const VERSION: u32 = 1;
+/// The display contract of the `paths` payload (FCam 0.57 on), so a reply from a newer plugin
+/// is not reinterpreted as if its fields still meant the same.
+pub const PATHS_CONTRACT: &str = "fcam-paths";
+pub const PATHS_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Overview {
+    /// Unabridged input data for conservative program-snapshot provenance, excluding views.
+    #[serde(skip)]
+    pub program_inputs: Value,
     pub format: String,
     pub version: u32,
     /// The design's identity and revision the data belongs to; sent back as `expected_design`.
@@ -69,6 +76,12 @@ impl WorkFrame {
 /// them for its program. They are not read back from a written program.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct Paths {
+    /// The display contract's name and version (FCam 0.57 on); older replies have none.
+    #[serde(default)]
+    pub contract: Option<PathsContract>,
+    /// The design revision the moves were planned from, when the plugin gives one.
+    #[serde(default)]
+    pub design: Option<Value>,
     pub job: String,
     #[serde(default)]
     pub setup: Option<String>,
@@ -96,6 +109,35 @@ pub struct Paths {
     /// The opt-in height-field material-removal simulation of the same planned operations.
     #[serde(default)]
     pub simulation: Option<Simulation>,
+}
+
+/// The name and version of the `paths` display contract, so a reader can tell which fields exist.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct PathsContract {
+    pub name: String,
+    pub version: u32,
+}
+
+impl Paths {
+    /// Checks the contract and provenance before anything is drawn. An absent contract is an
+    /// older FCam whose fields this window already reads; a newer or unknown one is refused
+    /// instead of silently reinterpreting it. `overview_design` is the tree's own design token.
+    fn validate(&self, overview_design: Option<&Value>) -> Result<(), String> {
+        if let Some(contract) = &self.contract {
+            if contract.name != PATHS_CONTRACT {
+                return Err(t!("toolpaths in an unknown format “{name}”: update FCam-Fenster", name = contract.name));
+            }
+            if contract.version > PATHS_VERSION {
+                return Err(t!("toolpaths from a newer FCam (contract version {version}): update FCam-Fenster", version = contract.version));
+            }
+        }
+        if let (Some(tree), Some(paths)) = (overview_design, self.design.as_ref())
+            && tree != paths
+        {
+            return Err(t!("toolpaths and tree data are from different design revisions: reload the toolpaths").to_owned());
+        }
+        Ok(())
+    }
 }
 
 /// What the planned operations removed from the stock, and the stock left as display triangles.
@@ -284,6 +326,11 @@ pub struct Setup {
     pub current: bool,
     #[serde(default)]
     pub about: Vec<String>,
+    /// Host diagnostics, retained for older plugins and unknown future diagnostic codes.
+    #[serde(default)]
+    pub problems: Vec<String>,
+    #[serde(default)]
+    pub problem_details: Vec<Problem>,
     /// The fully prefilled `setup` form for editing this setup without resetting its fields.
     #[serde(default)]
     pub form: Value,
@@ -319,9 +366,63 @@ pub struct Operation {
     pub skip: bool,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub problem: Option<String>,
+    #[serde(default)]
+    pub problem_detail: Option<Problem>,
     /// The fields the entry's form opens with to change it in place.
     #[serde(default)]
     pub form: Value,
+}
+
+/// Additive overview diagnostics: translate known codes, preserve the host text otherwise.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Problem {
+    #[serde(default)]
+    pub code: String,
+    #[serde(flatten)]
+    pub args: serde_json::Map<String, Value>,
+}
+
+impl Problem {
+    fn text(&self) -> Option<String> {
+        Some(match self.code.as_str() {
+            "missing_machine" => t!(
+                "Machine \"{machine}\" is not in the machine list. Choose another machine or add it to the list.",
+                machine = self.args.get("machine")?.as_str()?
+            ),
+            "no_operations" => t!("No operations yet. Add an operation to this setup.").to_owned(),
+            "all_skipped" => t!("All operations are skipped. Include an operation to create a program.").to_owned(),
+            "missing_tool" => t!(
+                "T{number} is missing from this setup. Choose an available tool or add it to the job or machine tool set.",
+                number = self.args.get("number")?.as_u64()?
+            ),
+            "unsuitable_tool" => {
+                let expected = self.args.get("expected")?.as_array()?.iter().map(Value::as_str).collect::<Option<Vec<_>>>()?;
+                t!(
+                    "T{number} has kind {actual}; this operation needs {expected}. Choose a compatible tool.",
+                    number = self.args.get("number")?.as_u64()?,
+                    actual = self.args.get("actual")?.as_str()?,
+                    expected = expected.join(t!(" or "))
+                )
+            }
+            _ => return None,
+        })
+    }
+}
+
+impl Setup {
+    pub fn problem_messages(&self) -> Vec<String> {
+        (0..self.problems.len().max(self.problem_details.len()))
+            .filter_map(|i| self.problem_details.get(i).and_then(Problem::text).or_else(|| self.problems.get(i).cloned()))
+            .collect()
+    }
+}
+
+impl Operation {
+    pub fn problem_message(&self) -> Option<String> {
+        self.problem_detail.as_ref().and_then(Problem::text).or_else(|| self.problem.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -458,11 +559,27 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
         return Err(t!("this FCam gives no tree data: install FCam 0.26 or newer").to_owned());
     };
     let mut overview: Overview = serde_json::from_value(data.clone()).map_err(|e| t!("tree data not readable: {e}", e = e))?;
+    overview.program_inputs = json!({"jobs": data["jobs"], "library": data["library"], "machines": data["machines"]});
     if overview.format != FORMAT {
         return Err(t!("tree data in the wrong format `{format}`", format = overview.format));
     }
     if overview.version > VERSION {
         return Err(t!("tree data from a newer FCam (version {version}): update FCam-Fenster", version = overview.version));
+    }
+    // A paths reply names its display contract and the design revision it was planned from
+    // (FCam 0.57 on). Refuse a newer/unknown contract and a mismatch before drawing anything;
+    // an older reply without a contract stays readable (migration).
+    let overview_design = overview.design.clone();
+    if let Some(paths) = overview.paths.as_mut()
+        && let Err(e) = paths.validate(overview_design.as_ref())
+    {
+        paths.error = Some(e);
+        paths.operations.clear();
+        paths.stock = None;
+        paths.model = None;
+        paths.model_error = None;
+        paths.simulation = None;
+        paths.points = 0;
     }
     // A simulated stock that fails its bounds is dropped and said so; the tree, the toolpaths and
     // the simulation's numbers still show. Nothing draws host indices it has not checked.

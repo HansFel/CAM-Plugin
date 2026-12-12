@@ -20,7 +20,7 @@ use crate::{CamError, Result, invalid};
 /// Most depth passes of one operation.
 const MAX_LEVELS: usize = 10_000;
 /// Most offset rings of one pocket.
-const MAX_RINGS: usize = 2_000;
+pub(crate) const MAX_RINGS: usize = 2_000;
 /// Most times a ramp goes round its loop; a loop too short for that is plunged into instead.
 const MAX_RAMP_LAPS: f64 = 2000.0;
 /// Largest coordinate or height (mm).
@@ -526,7 +526,7 @@ pub(crate) fn mills(tool: &Tool) -> Result<()> {
 }
 
 /// The loop turned to start at its corner nearest to `p`.
-fn start_near(lp: &[Piece], p: Vec2) -> Vec<Piece> {
+pub(crate) fn start_near(lp: &[Piece], p: Vec2) -> Vec<Piece> {
     let first = lp.iter().enumerate().min_by(|a, b| a.1.start().dist(p).total_cmp(&b.1.start().dist(p))).map_or(0, |(i, _)| i);
     lp.iter().cycle().skip(first).take(lp.len()).copied().collect()
 }
@@ -878,6 +878,52 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
     }
     let shape = Shape::from_regions(regions, params.tolerance)?;
     let wall = r + params.stock_to_leave;
+    let rings = pocket_rings(&shape, tool, params)?;
+    let mut b = Builder::new(cut);
+    // The depth already cut wherever this pass's rings run.
+    let mut cleared = cut.heights.top;
+    for z in cut.levels()? {
+        // Whether the tool is down in this level's cut.
+        let mut down: Option<Vec2> = None;
+        for lp in rings.iter().rev().flatten() {
+            // Offset loops keep the pocket on their left, so the wall is on the right: climb.
+            let lp = if params.climb { lp.clone() } else { reversed(lp) };
+            let lp = start_near(&lp, down.unwrap_or_default());
+            let Some(first) = lp.first() else { continue };
+            let start = first.start();
+            match down {
+                Some(from) if link_is_clear(&shape, from, start, wall, r) => b.cut_to(start, z)?,
+                _ => {
+                    b.travel_to(start)?;
+                    b.plunge_to(cleared)?;
+                    b.ramp_loop(&lp, z, params.ramp_angle)?;
+                }
+            }
+            // Rings far apart do not reach into a sharp corner between them: there the tool
+            // steps towards the next ring's corner and back.
+            let inward = if params.climb { 1.0 } else { -1.0 };
+            for (piece, next) in lp.iter().zip(lp.iter().cycle().skip(1)) {
+                b.cut_piece(piece, z, z)?;
+                if let Some(to) = corner_spur(piece, next, inward, params.stepover, r).filter(|to| link_is_clear(&shape, piece.end(), *to, wall, r)) {
+                    b.cut_to(to, z)?;
+                    b.cut_to(piece.end(), z)?;
+                }
+            }
+            b.cut_to(start, z)?;
+            down = Some(start);
+        }
+        cleared = z;
+        b.retract()?;
+    }
+    b.finish()
+}
+
+/// The rings a pocket cuts, outermost first: the boundary moved in by the tool's radius and the
+/// stock to leave, then one stepover further each time, plus the extra rings that clear what
+/// passes more than a radius apart would leave. Each ring holds its loops, the pocket on their left.
+pub(crate) fn pocket_rings(shape: &Shape, tool: &Tool, params: &PocketParams) -> Result<Vec<Vec<Vec<Piece>>>> {
+    let r = tool.radius();
+    let wall = r + params.stock_to_leave;
     let mut rings: Vec<Vec<Vec<Piece>>> = Vec::new();
     loop {
         let ring = shape.offset(wall + params.stepover * rings.len() as f64)?;
@@ -918,43 +964,7 @@ pub fn pocket(regions: &[Region2], tool: &Tool, params: &PocketParams, cut: &Cut
         }
         rings = passes;
     }
-    let mut b = Builder::new(cut);
-    // The depth already cut wherever this pass's rings run.
-    let mut cleared = cut.heights.top;
-    for z in cut.levels()? {
-        // Whether the tool is down in this level's cut.
-        let mut down: Option<Vec2> = None;
-        for lp in rings.iter().rev().flatten() {
-            // Offset loops keep the pocket on their left, so the wall is on the right: climb.
-            let lp = if params.climb { lp.clone() } else { reversed(lp) };
-            let lp = start_near(&lp, down.unwrap_or_default());
-            let Some(first) = lp.first() else { continue };
-            let start = first.start();
-            match down {
-                Some(from) if link_is_clear(&shape, from, start, wall, r) => b.cut_to(start, z)?,
-                _ => {
-                    b.travel_to(start)?;
-                    b.plunge_to(cleared)?;
-                    b.ramp_loop(&lp, z, params.ramp_angle)?;
-                }
-            }
-            // Rings far apart do not reach into a sharp corner between them: there the tool
-            // steps towards the next ring's corner and back.
-            let inward = if params.climb { 1.0 } else { -1.0 };
-            for (piece, next) in lp.iter().zip(lp.iter().cycle().skip(1)) {
-                b.cut_piece(piece, z, z)?;
-                if let Some(to) = corner_spur(piece, next, inward, params.stepover, r).filter(|to| link_is_clear(&shape, piece.end(), *to, wall, r)) {
-                    b.cut_to(to, z)?;
-                    b.cut_to(piece.end(), z)?;
-                }
-            }
-            b.cut_to(start, z)?;
-            down = Some(start);
-        }
-        cleared = z;
-        b.retract()?;
-    }
-    b.finish()
+    Ok(rings)
 }
 
 /// Where to step to from the corner between `piece` and `next` so that the corner between

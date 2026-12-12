@@ -43,11 +43,13 @@ pub(crate) enum Item {
         name: Option<String>,
         surface: Surface,
     },
-    /// An edge of `body`: its index in `model.edges` when the app gives it, and its name.
+    /// An edge of `body`: its index in `model.edges` when the app gives it, its name, and where it
+    /// was clicked (model mm) when a selection field gives that.
     Edge {
         body: String,
         index: Option<u64>,
         name: Option<String>,
+        clicked: Option<[f64; 3]>,
     },
     /// A vertex of `body` at `point` (model mm).
     Vertex {
@@ -94,7 +96,12 @@ fn item(v: &Value) -> Item {
     match v.get("kind").or_else(|| v.get("type")).and_then(Value::as_str) {
         Some("body") => text("name").map_or(Item::Other, |name| Item::Body { name }),
         Some("face") => body.map_or(Item::Other, |body| Item::Face { body, name: text("name"), surface: surface(v.get("surface")) }),
-        Some("edge") => body.map_or(Item::Other, |body| Item::Edge { body, index: v.get("index").and_then(Value::as_u64), name: text("name") }),
+        Some("edge") => body.map_or(Item::Other, |body| Item::Edge {
+            body,
+            index: v.get("index").and_then(Value::as_u64),
+            name: text("name"),
+            clicked: point(v.get("point")),
+        }),
         Some("vertex") => body.map_or(Item::Other, |body| Item::Vertex { body, point: point(v.get("position").or_else(|| v.get("point"))) }),
         Some("sketch_curve") => match (sketch_name(v), text("id")) {
             (Some(sketch), Some(id)) => Item::SketchCurve { sketch, id },
@@ -341,8 +348,10 @@ pub(crate) fn plane_faces(items: &[Item]) -> Result<Vec<String>, EntryError> {
 /// The setup's work zero from its selection field ([`PICKS`]), axis by axis, as SolidCraftCAM
 /// lets each axis come from its own pick: a planar face square to X, Y or Z gives that axis, a
 /// straight model edge along an axis gives the two other axes (its line), a sketch point or a
-/// circle's centre gives all three. An axis nothing picked gives stays `None` (the typed value).
-/// An axis given twice, a slanted face or edge, a curved edge and anything else are refused.
+/// circle's centre gives all three. In the fields of one axis ([`ZERO_AXIS_PICKS`]) an edge gives
+/// the end it was clicked near, so a corner of the model sets the axis (FCam 0.53). An axis
+/// nothing picked gives stays `None` (the typed value). An axis given twice, a slanted face or
+/// edge, a curved edge and anything else are refused.
 pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<[Option<f64>; 3], EntryError> {
     let mut axes = [None; 3];
     let mut edges: Vec<(String, Vec<Value>)> = Vec::new();
@@ -360,11 +369,17 @@ pub(crate) fn zero_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) ->
         let [it] = items.as_slice() else {
             return Err(refuse(key, format!("für {name} genau eine Fläche, Kante, Bohrung oder einen Punkt wählen")));
         };
+        // An open edge gives the end it was clicked near, a corner; across the axis that is the
+        // edge's own coordinate anyway.
+        if let Some(end) = edge_end(host, it, key, &mut edges)? {
+            put(&mut axes, axis, end[axis], key)?;
+            continue;
+        }
         let v = coordinates(host, it, key, &mut edges)?.into_iter().find(|(a, _)| *a == axis).map(|(_, v)| v).ok_or_else(|| {
             refuse(
                 key,
                 format!(
-                    "die Auswahl gibt kein {name}: eine Fläche quer zu {name}, eine Kante quer zu {name}, einen Punkt, einen Kreis oder eine Bohrung wählen"
+                    "die Auswahl gibt kein {name}: eine Fläche quer zu {name}, eine Kante nahe der Ecke, einen Punkt, einen Kreis oder eine Bohrung wählen"
                 ),
             )
         })?;
@@ -412,20 +427,7 @@ fn coordinates(host: &mut dyn Host, it: &Item, key: &str, edges: &mut Vec<(Strin
             origin.iter().copied().enumerate().filter(|(i, _)| *i != a).collect()
         }
         Item::Edge { body, index: Some(index), .. } => {
-            if !edges.iter().any(|(b, _)| b == body) {
-                let reply = host.run("model.edges", json!({"body": body}))?;
-                let rows = reply
-                    .get("edges")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?;
-                edges.push((body.clone(), rows));
-            }
-            let row = edges
-                .iter()
-                .find(|(b, _)| b == body)
-                .and_then(|(_, rows)| rows.iter().find(|e| e.get("index").and_then(Value::as_u64) == Some(*index)))
-                .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
+            let row = edge_row(host, body, *index, key, edges)?;
             const NOT_STRAIGHT: &str =
                 "die gewählte Kante ist weder gerade noch ein ganzer Kreis; für den Nullpunkt gerade Kanten oder Kreiskanten wählen";
             let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
@@ -451,6 +453,40 @@ fn coordinates(host: &mut dyn Host, it: &Item, key: &str, edges: &mut Vec<(Strin
         _ => return Err(refuse(key, "für den Nullpunkt ebene Flächen, Kanten, Bohrungen, Skizzenpunkte oder Kreise wählen")),
     })
 }
+
+/// The `model.edges` row of edge `index` of `body`, the body's edges read once per call into
+/// `edges`. Refused on `key` when the edge is gone.
+fn edge_row(host: &mut dyn Host, body: &str, index: u64, key: &str, edges: &mut Vec<(String, Vec<Value>)>) -> Result<Value, EntryError> {
+    if !edges.iter().any(|(b, _)| b == body) {
+        let reply = host.run("model.edges", json!({"body": body}))?;
+        let rows =
+            reply.get("edges").and_then(Value::as_array).cloned().ok_or_else(|| EntryError::host("model.edges", "the reply has no `edges` list"))?;
+        edges.push((body.to_owned(), rows));
+    }
+    edges
+        .iter()
+        .find(|(b, _)| b == body)
+        .and_then(|(_, rows)| rows.iter().find(|e| e.get("index").and_then(Value::as_u64) == Some(index)))
+        .cloned()
+        .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))
+}
+
+/// The end of a picked open edge nearest where it was clicked: a corner of the model, which
+/// SolidCraft does not let a plugin's field pick by itself. `None` for an edge clicked without a
+/// point, and for a closed edge (a circle gives its centre, see [`coordinates`]).
+fn edge_end(host: &mut dyn Host, it: &Item, key: &str, edges: &mut Vec<(String, Vec<Value>)>) -> Result<Option<[f64; 3]>, EntryError> {
+    let Item::Edge { body, index: Some(index), clicked: Some(click), .. } = it else { return Ok(None) };
+    let row = edge_row(host, body, *index, key, edges)?;
+    let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else { return Ok(None) };
+    if (0..3).all(|i| (end[i] - start[i]).abs() <= SAME_ENDS) {
+        return Ok(None);
+    }
+    let gap = |p: [f64; 3]| (0..3).map(|i| (p[i] - click[i]).powi(2)).sum::<f64>();
+    Ok(Some(if gap(start) <= gap(end) { start } else { end }))
+}
+
+/// An edge whose ends are this close (mm) is closed.
+const SAME_ENDS: f64 = 1e-6;
 
 /// Two picks give the same coordinate when they are this close (mm).
 const SAME_COORDINATE: f64 = 1e-6;
@@ -487,6 +523,41 @@ pub(crate) fn orientation_pick(host: &mut dyn Host, fields: &mut Map<String, Val
     })
 }
 
+/// The selection field of `setup` that sets the direction of the setup's X by an edge.
+pub(crate) const X_AXIS_PICK: &str = "x_axis_pick";
+
+/// The model direction the edge picked in [`X_AXIS_PICK`] gives setup +X: along the edge, towards
+/// the end it was clicked near (FCam 0.53). `None` when nothing is picked there. The edge must be
+/// straight and run along an axis of the model: the setup turns the part by quarter turns only.
+pub(crate) fn x_axis_pick(host: &mut dyn Host, fields: &mut Map<String, Value>) -> Result<Option<crate::turn::Orientation>, EntryError> {
+    let Some(items) = given_at(host, ZERO_ENTRY, fields, X_AXIS_PICK)? else { return Ok(None) };
+    let [Item::Edge { body, index: Some(index), clicked, .. }] = items.as_slice() else {
+        return Err(refuse(X_AXIS_PICK, "für die X-Richtung genau eine gerade Kante des Modells anklicken"));
+    };
+    let Some(click) = clicked else {
+        return Err(refuse(X_AXIS_PICK, "die gewählte Kante nennt keinen Punkt; die Kante nahe dem Ende anklicken, zu dem X zeigen soll"));
+    };
+    let row = edge_row(host, body, *index, X_AXIS_PICK, &mut Vec::new())?;
+    const NOT_STRAIGHT: &str = "die gewählte Kante ist nicht gerade; für die X-Richtung eine gerade Kante wählen";
+    let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else { return Err(refuse(X_AXIS_PICK, NOT_STRAIGHT)) };
+    let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+    let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
+    let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
+    if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
+        return Err(refuse(X_AXIS_PICK, NOT_STRAIGHT));
+    }
+    let axis = axis_of(along).ok_or_else(|| {
+        refuse(
+            X_AXIS_PICK,
+            "die gewählte Kante liegt schräg; die Aufspannung dreht das Teil nur in Vierteldrehungen, also eine Kante entlang X, Y oder Z wählen",
+        )
+    })?;
+    // Towards the end clicked near: from start to end when the click is nearer the end.
+    let gap = |p: [f64; 3]| (0..3).map(|i| (p[i] - click[i]).powi(2)).sum::<f64>();
+    let sign = if gap(end) <= gap(start) { along[axis] } else { -along[axis] };
+    Ok(Some(crate::turn::Orientation::along(axis, sign)))
+}
+
 /// The bottom of the cut from the entry's second selection field ([`DEPTH_AT`]); see
 /// [`height_pick`].
 pub(crate) fn depth_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>) -> Result<Option<f64>, EntryError> {
@@ -500,9 +571,13 @@ pub(crate) fn top_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String
 
 /// A height picked in the selection field `key`: the model Z (in the setup's turned frame, as
 /// every reply) of the one picked horizontal planar face, straight horizontal model edge, vertex
-/// or sketch point. `None` when nothing is picked there. More than one pick, a slanted face or
-/// edge, a curved edge and anything else are refused on `key`; `what` names the height there.
+/// or sketch point, or of a horizontal arc or circle edge (FCam 0.59: the rim of a hole or a
+/// boss). `None` when nothing is picked there. More than one pick, a slanted face or edge, a
+/// curved edge not lying flat and anything else are refused on `key`; `what` names the height
+/// there.
 fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>, key: &str, what: &str) -> Result<Option<f64>, EntryError> {
+    // The click point of an edge is in the raw pick only.
+    let clicked = fields.get(key).and_then(Value::as_array).and_then(|a| a.first()).and_then(|r| point(r.get("point")));
     let Some(items) = given_at(host, entry, fields, key)? else { return Ok(None) };
     let [it] = items.as_slice() else {
         return Err(refuse(key, format!("für {what} genau eine Fläche, Kante oder einen Punkt wählen")));
@@ -526,16 +601,19 @@ fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>
                 .cloned()
                 .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
             let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
-                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
+                return Err(refuse(key, format!("die gewählte Kante nennt ihre Enden nicht; für {what} eine andere Kante oder die Fläche wählen")));
             };
             let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
             let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
             let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
-            if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
-                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
-            }
-            if along[2].abs() > 1e-6 * chord.max(1.0) {
-                return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
+            let straight = chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0);
+            if straight {
+                if along[2].abs() > 1e-6 * chord.max(1.0) {
+                    return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
+                }
+            } else {
+                flat_curve(&start, &end, point(row.get("mid")), clicked, length)
+                    .map_err(|why| refuse(key, format!("{why}; für {what} eine waagrechte Kante oder die Fläche wählen")))?;
             }
             start[2]
         }
@@ -545,6 +623,26 @@ fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>
         return Err(refuse(key, "die gewählte Höhe ist keine Zahl"));
     }
     Ok(Some(z))
+}
+
+/// Whether a curved edge (an arc or a circle) lies flat: three distinct points on it at one Z. A
+/// circle is planar and three distinct points of it are never on one line, so they span its plane:
+/// equal heights mean that plane is horizontal. An open arc has its start, middle and end; a full
+/// circle (start = end) has only two of its own, so the point it was clicked at is the third.
+fn flat_curve(start: &[f64; 3], end: &[f64; 3], mid: Option<[f64; 3]>, clicked: Option<[f64; 3]>, length: f64) -> Result<(), &'static str> {
+    let tol = 1e-6 * length.max(1.0);
+    let apart = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() > 1e-3 * length.max(1.0);
+    let mid = mid.ok_or("die gewählte Kante nennt ihre Mitte nicht")?;
+    let level = |p: &[f64; 3], within: f64| (p[2] - start[2]).abs() <= within;
+    if apart(start, end) {
+        return if level(&mid, tol) && level(end, tol) { Ok(()) } else { Err("die gewählte gebogene Kante liegt nicht waagrecht") };
+    }
+    // A circle: the click may be a little off the rim, so it is held to a looser height.
+    let c = clicked.ok_or("der gewählte Kreis nennt keinen Klickpunkt")?;
+    if !(apart(&c, start) && apart(&c, &mid)) {
+        return Err("der Kreis wurde zu nah an seinem Anfang oder seiner Mitte angeklickt; ihn an anderer Stelle anklicken");
+    }
+    if level(&mid, tol) && level(&c, 0.01) { Ok(()) } else { Err("der gewählte Kreis liegt nicht waagrecht") }
 }
 
 /// Where an open contour's cut begins, from the selection field [`START_AT`]: the point an edge

@@ -40,8 +40,8 @@ FCam comes in two parts:
 ### What FCam-Fenster is
 
 FCam-Fenster ("FCam window") is a small desktop program that runs **next to** SolidCraft and
-works on the same jobs. It exists because SolidCraft's plugin interface cannot (yet) draw 3D
-views or open file dialogs for a plugin. FCam-Fenster adds what the plugin alone cannot show:
+works on the same jobs. SolidCraft can show FCam paths as saved 3D sketches; the plugin interface
+does not yet offer transient CAM overlays. FCam-Fenster adds the detailed viewer and file dialogs:
 
 - **Toolpaths and simulation:** the toolpaths of a setup in 2D and 3D, with direction arrows and
   rapids, and a material-removal simulation (a height field) of what is left of the stock.
@@ -61,7 +61,7 @@ its window says when the installed plugin does not fit.
 
 ## Requirements
 
-- SolidCraft **0.55.0 or later** (tested with 0.55.0), desktop version.
+- SolidCraft **0.62.0 or later**, desktop version. Package tests use CLI 0.62.0.
 - Windows 10 or 11, x64, for the release files. Building from source works where SolidCraft and
   Rust do, but only Windows is tested.
 
@@ -109,12 +109,33 @@ You can pin the exe to the taskbar or the Start menu. The window's language foll
    control.
 4. **Werkzeug**: add the tools, or take them from your library or the machine's tool set.
 5. Add operations from the ribbon tabs **Bohren** and **Fräsen**, picking geometry in the model.
-6. **Bahnen zeigen** or FCam-Fenster: look at the toolpaths and the simulation.
-7. **Job › Programm schreiben**: writes the program and a setup sheet. Then check it as
+6. In the **FCam** panel select a setup or operation and click **Preview sketch**. This creates
+   or updates a saved snapshot of the planned tool-centre paths in SolidCraft. In the ribbon's
+   **Paths** form, choose **Remove preview sketch** to clear recorded previews. Use FCam-Fenster
+   for colored paths, rapids and simulation.
+7. With the intended setup or operation selected, **Write program…** opens the normal output
+   form for that setup. Check its machine/control and destination, then write the program and
+   setup sheet. Check the program as
    [`SAFETY.md`](SAFETY.md) says before it runs on the machine.
 
 **FCam Hilfe** (ribbon tab *Ausgabe*, or the plugin menu) explains every command, field and
 action in the app.
+
+See [Preview and output workflow](docs/guide/preview-and-output.md) for the selection rules,
+snapshot status, safe refresh and a repeatable example.
+
+| View | What it shows | Lifetime and limits |
+| --- | --- | --- |
+| SolidCraft **Preview sketch** | Planned tool-centre paths on the model, with optional rapids | A saved sketch and undo step; recreate after changing inputs; 20,000-point limit |
+| FCam-Fenster toolpaths | 2D/3D paths, model, arrows, rapid/operation visibility | Reloads from the running design; sampled display data, not an NC backplot |
+| FCam-Fenster simulation | Height-field stock removal and its warnings | Approximate stock model; no holder or fixture collision check |
+| FCam-Fenster program | Posted NC text and its read-back result | A snapshot with source status; machine output recalculates and checks current inputs |
+
+The jobs panel targets a selected setup or operation without making that setup current. A job
+row uses its current setup; a tool row or no selection asks for a job, setup or operation.
+Operation output always writes the entire owning setup, including its other active operations.
+Old program snapshots remain available through **Save snapshot as …**, clearly separated from
+current machine output. Assign a machine to the setup/job before writing into its program folder.
 
 ## Auf Deutsch: Kurzfassung
 
@@ -130,7 +151,7 @@ action in the app.
 `https://github.com/HansFel/CAM-Plugin` einfügen, `fcam-<version>.zip` wählen. Beim Installieren
 einen Ordner für `cam` wählen (Lesen und Schreiben): Dort liegen Werkzeugbibliothek,
 Maschinenliste und geschriebene Programme. Oder die Zip von den Releases laden und mit *Install
-plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.53.
+plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.62.
 
 **FCam-Fenster** ist ein eigenes Fenster neben SolidCraft. Es zeigt Werkzeugbahnen in 2D und 3D,
 die Abtragssimulation und den G-Code, schreibt Programme auch direkt in den Programmordner einer
@@ -144,7 +165,7 @@ einem Teil öffnen, dann FCam-Fenster starten. Fenster und Plugin müssen diesel
 zwei Zahlen) haben.
 
 **Erste Schritte:** Arbeitsumgebung *Fertigung* → *Maschine* (optional) → *Aufspannung* →
-*Werkzeug* → Bearbeitungen aus *Bohren* und *Fräsen* → *Bahnen zeigen* → *Job › Programm
+*Werkzeug* → Bearbeitungen aus *Bohren* und *Fräsen* → *Preview sketch* → *Job › Programm
 schreiben* → Programm nach `SAFETY.md` prüfen. *FCam Hilfe* erklärt alle Befehle.
 
 ## Building from source
@@ -159,6 +180,10 @@ $env:SOLIDCRAFT_CLI = 'C:\path\to\solidcraft-cli.exe'
 .\scripts\package.ps1 -Test      # plugin check and the host test cases with SolidCraft's CLI
 cargo test --workspace
 ```
+
+`-Test` always keeps artifacts under `target/package`, including with `-Fenster`. It ignores
+`FCAM_ABLAGE` for copying and does not change that environment variable. Non-test packaging
+retains the configured automatic copy behavior.
 
 `scripts\fenster-verknuepfung.ps1` puts a shortcut to a self-built FCam-Fenster on the desktop
 and in the Start menu.

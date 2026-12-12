@@ -15,9 +15,9 @@ use crate::library;
 use crate::machines::{self, MachineEntry};
 use crate::sheet::{self, Sheet, SheetOperation};
 use crate::stock::{self, StockKind, StockSetup, StockShape};
-use crate::turn::{Orientation, Turned};
+use crate::turn::{Frame, Orientation, Turned};
 use crate::zero::{self, AxisFrom, BoxSide, ZeroMode, ZeroSetup};
-use crate::{EntryError, Host, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
+use crate::{EntryError, Host, Planned, Post, Program, TimeModel, ToolKind, as_lines, estimate, post_program, refuse};
 use fcam_core::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -106,6 +106,10 @@ pub(crate) struct Setup {
     /// 1 to 6 for G54 to G59; none: the post's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_offset: Option<u8>,
+    /// How its program approaches each operation (FCam 0.60.0); none: as its machine says, or
+    /// the program's highest move without one ([`approach_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approach: Option<fcam_core::Approach>,
     /// Coolant for the operations that do not say (FCam up to 0.12 asked it per setup).
     #[serde(default)]
     pub(crate) coolant: bool,
@@ -113,12 +117,23 @@ pub(crate) struct Setup {
     /// without turned setups reads in FCam up to 0.14 too.
     #[serde(default, skip_serializing_if = "Orientation::is_default")]
     pub(crate) orientation: Orientation,
+    /// The model direction setup +X runs along, for a part turned on the table (FCam 0.53); none:
+    /// the orientation's own. Kept by [`Frame::new`], so never the orientation's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) x_axis: Option<Orientation>,
     /// The stock it cuts from (FCam up to 0.17: none, read as the box round the model); the box
     /// round the model is not written.
     #[serde(default, skip_serializing_if = "is_model_box")]
     pub(crate) stock: StockSetup,
     #[serde(default)]
     pub(crate) operations: Vec<OperationRecord>,
+}
+
+impl Setup {
+    /// How the setup's axes lie in the model: what the entries plan in.
+    pub(crate) fn frame(&self) -> Frame {
+        Frame { tool: self.orientation, x: self.x_axis }
+    }
 }
 
 /// A version 1 job: one setup, the operations beside it.
@@ -388,8 +403,10 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             post: old.setup.post,
             machine: None,
             work_offset: old.setup.work_offset,
+            approach: None,
             coolant: old.setup.coolant,
             orientation: Orientation::PlusZ,
+            x_axis: None,
             stock: StockSetup::default(),
             operations: old.operations,
         };
@@ -578,7 +595,7 @@ pub(crate) fn fill(
         return Err(refuse(key, format!("kommt im Job `{}` aus {from}", job.name)));
     }
     // The entries plan in the setup's frame (see `turn`), so the zero is turned the same way.
-    let zero = setup.orientation.to_setup(zero);
+    let zero = setup.frame().to_setup(zero);
     let values = [("zero_x", json!(zero[0])), ("zero_y", json!(zero[1])), ("zero_z", json!(zero[2])), ("post", json!(setup.post))];
     for (key, value) in values {
         if keys.contains(&key) {
@@ -587,6 +604,15 @@ pub(crate) fn fill(
     }
     if keys.contains(&"coolant") && !params.contains_key("coolant") {
         params.insert("coolant".into(), json!(setup.coolant));
+    }
+    // "Start bei Rohteil-Oberkante" (FCam 0.54): the stock's top in the setup's frame, read only
+    // when an operation starts there, as the stock can take a simulation to resolve.
+    if crate::heights::ENTRIES.contains(&entry) && params.get("start").and_then(Value::as_str) == Some(crate::heights::START_STOCK) {
+        let s = job.setups.iter().position(|x| x.name == setup.name).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+        let shape = setup_stock(host, job, s)?;
+        let (lo, hi) = crate::sheet::stock_in_work(&shape, [0.0; 3], setup.frame());
+        params.insert(crate::heights::STOCK_TOP_Z.into(), json!(hi[2]));
+        params.insert(crate::heights::STOCK_XY.into(), json!([lo[0], lo[1], hi[0], hi[1]]));
     }
     let number = match params.get("tool_number") {
         None => 1,
@@ -755,6 +781,14 @@ pub(crate) struct SetupInput {
     /// 1 to 6 for G54 to G59; 0: none, the control's active one. Omitted: keep an existing
     /// setup's value; a new setup gets G54.
     work_offset: Option<u8>,
+    /// How each operation is approached (FCam 0.60.0): `machine` (as the machine says),
+    /// `program` (the program's highest move), `height` (`approach_z`) or `machine_zero`
+    /// (`G53 G0 Z0`). Omitted: unchanged (a new setup: as the machine says).
+    #[serde(default)]
+    approach: Option<String>,
+    /// The safe height for `approach: height` (work Z, mm).
+    #[serde(default)]
+    approach_z: Option<f64>,
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
     coolant: Option<bool>,
@@ -766,6 +800,24 @@ pub(crate) struct SetupInput {
     /// A setup with operations keeps its orientation: their positions are in its frame.
     #[serde(default)]
     orientation: Option<Orientation>,
+    /// The model direction setup +X runs along (`+x` … `-z`), or [`X_AXIS_AUTO`] for the
+    /// orientation's own; none: unchanged while the orientation stays, else its own.
+    #[serde(default)]
+    x_axis: Option<String>,
+}
+
+/// The `x_axis` value for setup X along the orientation's own direction.
+pub(crate) const X_AXIS_AUTO: &str = "auto";
+
+/// What `x_axis` asks: none when it is not given, else the direction (none: the orientation's own).
+fn asked_x_axis(input: &SetupInput) -> Result<Option<Option<Orientation>>, EntryError> {
+    match input.x_axis.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(X_AXIS_AUTO) => Ok(Some(None)),
+        Some(text) => serde_json::from_value(json!(text.to_ascii_lowercase()))
+            .map(|x| Some(Some(x)))
+            .map_err(|_| refuse("x_axis", format!("`{text}` ist keine Richtung; +x, -x, +y, -y, +z, -z oder {X_AXIS_AUTO}"))),
+    }
 }
 
 pub(crate) fn default_job() -> String {
@@ -859,8 +911,8 @@ fn zero_of(host: &mut dyn Host, input: &SetupInput, was: Option<ZeroSetup>, stoc
 /// A new setup's zero when the call names none: the stock's corner where the machine's X and Y
 /// are lowest and the top the tool comes from (X min, Y min, Z max in the setup's frame),
 /// following the model.
-fn stock_zero(orientation: Orientation, shape: &StockShape) -> ZeroSetup {
-    let corner = orientation.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
+fn stock_zero(frame: Frame, shape: &StockShape) -> ZeroSetup {
+    let corner = frame.model_corner([BoxSide::Min, BoxSide::Min, BoxSide::Max]);
     let (min, max) = shape.min_max();
     ZeroSetup { mode: ZeroMode::StockBox, at: corner.point(min, max), corner, follows: true, from: [AxisFrom::Stock; 3] }
 }
@@ -873,6 +925,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
     if input.new {
         let name = setup_name(named.unwrap_or(FIRST_SETUP))?;
         job_file(&input.job)?;
+        let frame = Frame::new(input.orientation.unwrap_or_default(), asked_x_axis(&input)?.flatten())?;
         let setup = Setup {
             name: name.clone(),
             zero: ZeroSetup::default(),
@@ -883,8 +936,10 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 Some(n) => Some(n),
                 None => Some(NEW_WORK_OFFSET),
             },
+            approach: approach_input(&input, None)?,
             coolant: input.coolant.unwrap_or(false),
-            orientation: input.orientation.unwrap_or_default(),
+            orientation: frame.tool,
+            x_axis: frame.x,
             stock: stock_of(&input, None),
             operations: Vec::new(),
         };
@@ -902,6 +957,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             set_machine(host, &mut job, Some(machine))?;
         }
         finish_setup(host, &mut job, 0, &input, None)?;
+        crate::preview::clear_context(host, &job.name, None)?;
         save(host, &job)?;
         return Ok(summary(&job));
     }
@@ -917,25 +973,32 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
         if count > 0 {
             return Err(refuse("remove", format!("`{name}` hat {count} Bearbeitungen; entferne sie zuerst mit „Job“")));
         }
+        crate::preview::clear_context(host, &job.name, Some(&name))?;
         job.setups.remove(i);
         if job.current == name {
             job.current = job.setups.first().map(|s| s.name.clone()).unwrap_or_default();
         }
     } else {
         let coolant = input.coolant.unwrap_or_else(|| found.is_some_and(|i| job.setups[i].coolant));
-        let was = found.map(|i| job.setups[i].orientation);
-        let orientation = input.orientation.or(was).unwrap_or_default();
-        if let Some(i) = found
-            && was != Some(orientation)
+        let was = found.map(|i| job.setups[i].frame());
+        let orientation = input.orientation.or(was.map(|f| f.tool)).unwrap_or_default();
+        // X keeps its direction while the tool's does; a new tool direction starts from its own X.
+        let x = match asked_x_axis(&input)? {
+            Some(x) => x,
+            None => was.filter(|f| f.tool == orientation).and_then(|f| f.x),
+        };
+        let frame = Frame::new(orientation, x)?;
+        if let (Some(i), Some(was)) = (found, was)
+            && was != frame
             && !job.setups[i].operations.is_empty()
         {
             return Err(refuse(
-                "orientation",
+                if was.tool == frame.tool { "x_axis" } else { "orientation" },
                 format!(
                     "gewählt ist „{}“, aber `{name}` hat Bearbeitungen in der Lage „{}“ und behält sie; im Formular „{}“ lassen, die Bearbeitungen zuerst entfernen oder eine neue Aufspannung anlegen",
-                    orientation.label(),
-                    job.setups[i].orientation.label(),
-                    job.setups[i].orientation.label()
+                    frame.label(),
+                    was.label(),
+                    was.label()
                 ),
             ));
         }
@@ -984,8 +1047,20 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 None => Some(NEW_WORK_OFFSET),
             },
         };
-        let setup =
-            Setup { name: name.clone(), zero: was_zero.unwrap_or_default(), post, machine, work_offset, coolant, orientation, stock, operations };
+        let approach = approach_input(&input, found.and_then(|i| job.setups.get(i)).and_then(|s| s.approach))?;
+        let setup = Setup {
+            name: name.clone(),
+            zero: was_zero.unwrap_or_default(),
+            post,
+            machine,
+            work_offset,
+            approach,
+            coolant,
+            orientation: frame.tool,
+            x_axis: frame.x,
+            stock,
+            operations,
+        };
         let i = match found {
             Some(i) => {
                 job.setups[i] = setup;
@@ -1061,7 +1136,7 @@ fn stock_of(input: &SetupInput, was: Option<&StockSetup>) -> StockSetup {
 /// may sit on that stock, and checks the setup. A new setup whose call names no zero gets the
 /// stock zero ([`stock_zero`]); without a body to take the stock from, the model origin.
 fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupInput, was: Option<ZeroSetup>) -> Result<(), EntryError> {
-    let (kind, orientation) = job.setups.get(i).map(|s| (s.stock.kind, s.orientation)).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let (kind, frame) = job.setups.get(i).map(|s| (s.stock.kind, s.frame())).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
     let named = input.zero.is_some() || [input.zero_x, input.zero_y, input.zero_z].iter().any(Option::is_some);
     let default = was.is_none() && !named;
     let (mode, from) = zero_plan(input, was);
@@ -1077,7 +1152,7 @@ fn finish_setup(host: &mut dyn Host, job: &mut JobFile, i: usize, input: &SetupI
         None
     };
     let zero = match (default, &shape) {
-        (true, Some(shape)) => stock_zero(orientation, shape),
+        (true, Some(shape)) => stock_zero(frame, shape),
         (true, None) => ZeroSetup::default(),
         (false, _) => zero_of(host, input, was, shape.as_ref())?,
     };
@@ -1750,7 +1825,7 @@ pub(crate) fn op_tool(op: &OperationRecord) -> u64 {
 /// What the tree says of an operation besides its name and tool: its depth (or that it is picked
 /// on the model), its stepdown, the stock it leaves, and whether it is the finishing pass.
 pub(crate) fn op_detail(op: &OperationRecord) -> String {
-    OpSummary::of(&op.params).detail()
+    OpSummary::of(&op.params).detail(&op.entry)
 }
 
 /// The fields of an operation [`op_detail`] tells of; the panel reads them alone from the saved
@@ -1764,6 +1839,14 @@ pub(crate) struct OpSummary {
     pub(crate) stock_to_leave: Option<f64>,
     pub(crate) floor_stock: Option<f64>,
     pub(crate) finish: bool,
+    /// "Start bei" / "Ende bei" (FCam 0.54) as the panel reads them, for the height semantics.
+    pub(crate) start: Option<String>,
+    pub(crate) start_offset: Option<f64>,
+    pub(crate) end: Option<String>,
+    pub(crate) top: Option<f64>,
+    pub(crate) end_z: Option<f64>,
+    pub(crate) breakthrough: Option<f64>,
+    pub(crate) kind: Option<String>,
 }
 
 impl OpSummary {
@@ -1778,18 +1861,44 @@ impl OpSummary {
             stock_to_leave: number("stock_to_leave"),
             floor_stock: number("floor_stock"),
             finish: params.get("finish").and_then(Value::as_bool) == Some(true),
+            start: params.get("start").and_then(Value::as_str).map(str::to_owned).filter(|s| !s.is_empty()),
+            start_offset: number("start_offset"),
+            end: params.get("end").and_then(Value::as_str).map(str::to_owned).filter(|s| !s.is_empty()),
+            top: number("top"),
+            end_z: number("end_z"),
+            breakthrough: number("breakthrough"),
+            kind: params.get("kind").and_then(Value::as_str).map(str::to_owned),
         }
     }
 
-    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing.
-    pub(crate) fn detail(&self) -> String {
+    /// ` · Tiefe 5 · Zustellung 2,5 ...`, or nothing. With "Start bei"/"Ende bei" the height
+    /// semantics follow (UX-03): ` · Start Rohteil-Oberkante → Ende 5 mm tiefer`.
+    pub(crate) fn detail(&self, entry: &str) -> String {
         let mut parts = Vec::new();
+        // With "Start bei"/"Ende bei" the heights say the depth themselves, once.
+        let heights = match (&self.start, &self.end) {
+            (Some(start), Some(end)) => crate::heights::Words {
+                start: start.clone(),
+                offset: self.start_offset.unwrap_or(0.0),
+                top: self.top,
+                end: end.clone(),
+                depth: self.depth,
+                end_z: self.end_z,
+                breakthrough: self.breakthrough,
+                stock_top: None,
+                chamfer: entry == "sketch-edge" && self.kind.as_deref() != Some("engrave"),
+            }
+            .line(),
+            _ => None,
+        };
         if self.top_picked {
             parts.push("Oberkante am Modell".to_owned());
         }
         if self.bottom_picked {
-            parts.push("Tiefe bis Modell".to_owned());
-        } else if let Some(d) = self.depth.filter(|d| *d > 0.0) {
+            parts.push("Boden am Modell".to_owned());
+        } else if heights.is_none()
+            && let Some(d) = self.depth.filter(|d| *d > 0.0)
+        {
             parts.push(format!("Tiefe {}", mm(d)));
         }
         if let Some(s) = self.stepdown {
@@ -1805,6 +1914,9 @@ impl OpSummary {
         }
         if self.finish {
             parts.push("Schlichtgang".to_owned());
+        }
+        if let Some(heights) = heights {
+            parts.push(heights);
         }
         parts.iter().map(|p| format!(" · {p}")).collect()
     }
@@ -2059,6 +2171,7 @@ fn copy_job(host: &mut dyn Host, from: &str, to: Option<&str>, rename: bool) -> 
     }
     job.name = to.to_owned();
     if rename {
+        crate::preview::clear_context(host, &old, None)?;
         host.run(STORAGE_PATCH, json!({"patch": {JOBS: {old.as_str(): null}}}))?;
     }
     save(host, &job)?;
@@ -2081,6 +2194,7 @@ fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
             format!("diese Konstruktion hat keinen Job `{name}`; ein Job aus FCam bis 0.13 liegt als `cam/{path}` im Ordner und wird dort gelöscht"),
         ));
     }
+    crate::preview::clear_context(host, name, None)?;
     host.run(STORAGE_PATCH, json!({"patch": {JOBS: {name: null}}}))?;
     let rest: Vec<&String> = jobs.into_iter().flat_map(|jobs| jobs.keys()).filter(|k| k.as_str() != name).collect();
     Ok(json!({"deleted": name, "jobs": rest}))
@@ -2091,6 +2205,9 @@ fn delete(host: &mut dyn Host, name: &str) -> Result<Value, EntryError> {
 /// outvoted by an old field), its job and owning setup, and `replace`, so Apply changes it in place.
 pub(crate) fn form_params(job: &str, setup: &str, number: usize, op: &OperationRecord) -> Value {
     let mut params = op.params.clone();
+    // An operation kept before "Start bei" and "Ende bei" (FCam 0.54) gets the choices it was
+    // planned with, read before its picks' filled fields go.
+    crate::heights::legacy_choices(&op.entry, &mut params);
     if let Some(picked) = &op.picked {
         for key in &picked.filled {
             params.remove(key);
@@ -2181,21 +2298,43 @@ pub(crate) fn program_file(job: &JobFile, s: usize) -> String {
     format!("{stem}.{ending}")
 }
 
-/// Posts every operation of setup `s` that isn't skipped as one program: each planned again
-/// against the current model, in order, with a tool change wherever the tool changes.
-pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
+/// One operation of a setup as [`plan_setup`] planned it: the one seam the posted program
+/// ([`post_job`]) and the window's view ([`crate::preview::paths_data`]) both read their moves
+/// from, so the two cannot drift apart.
+pub(crate) struct PlannedOp {
+    pub(crate) number: usize,
+    pub(crate) name: String,
+    pub(crate) entry: String,
+    pub(crate) skip: bool,
+    /// The operation's tool number and sheet detail, kept from its record.
+    pub(crate) tool: u64,
+    pub(crate) detail: String,
+    /// `None` when the operation is skipped; `Some(Err)` when it did not plan.
+    pub(crate) result: Option<Result<Planned, EntryError>>,
+}
+
+/// A whole setup as planned: the resolved zero and stock, and every operation's plan in order.
+pub(crate) struct PlannedSetup {
+    pub(crate) zero: [f64; 3],
+    /// The stock resolved against the model as it is now, when the setup needs one or an
+    /// operation was planned (the floor check, FCam 0.59.0).
+    pub(crate) stock: Option<StockShape>,
+    pub(crate) operations: Vec<PlannedOp>,
+}
+
+/// Plans every operation of setup `s` against the model as it is now, in order: the shared
+/// setup/operation planning path. Skipped operations stay in the list as skipped; an operation
+/// that does not plan says why in its own place without stopping the others.
+pub(crate) fn plan_setup(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<PlannedSetup, EntryError> {
     let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
-    let mut operations = Vec::new();
-    let mut listed = Vec::new();
-    let mut canned: Option<(bool, usize)> = None;
     // The stock is checked against the model as it is now, and gives a stock zero its corner.
-    let shape = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
-    let zero = zero::current_with(host, &setup.zero, shape.as_ref())?;
-    // What the setup sheet lists beside the program: every operation, the skipped ones too.
-    let mut sheet_operations = Vec::new();
-    let mut travel: Option<([f64; 3], [f64; 3])> = None;
-    let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    let stock = if needs_stock(setup.stock.kind, setup.zero.uses_stock()) { Some(setup_stock(host, job, s)?) } else { None };
+    let zero = zero::current_with(host, &setup.zero, stock.as_ref())?;
     let count = setup.operations.len();
+    let mut operations = Vec::with_capacity(count);
+    // The stock the floor check holds every operation to, resolved once and only when needed
+    // (the model's box is not resolved above).
+    let mut floor_stock: Option<Option<StockShape>> = None;
     for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
         // A long job shows how far it is in the app's operations panel, and stops when cancelled
@@ -2204,12 +2343,212 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
             return Err(refuse("job", format!("abgebrochen vor Bearbeitung {number} von {count}; nichts geschrieben")));
         }
         host.progress(i as f32 / count as f32, &format!("Bearbeitung {number} von {count}: {}", op.name));
+        let head = PlannedOp {
+            number,
+            name: op.name.clone(),
+            entry: op.entry.clone(),
+            skip: op.skip,
+            tool: op_tool(op),
+            detail: op_detail(op),
+            result: None,
+        };
         if op.skip {
-            let tool = u32::try_from(op_tool(op)).unwrap_or(u32::MAX);
+            operations.push(head);
+            continue;
+        }
+        let mut params = op.params.clone();
+        let floor = match stock {
+            Some(shape) => Some(shape),
+            None => *floor_stock.get_or_insert_with(|| setup_stock(host, job, s).ok()),
+        };
+        let result = fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params)
+            .and_then(|()| crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params))
+            .and_then(|planned| match &floor {
+                Some(shape) => above_stock_floor(&planned, &op.params, shape, zero, setup.frame()).map(|()| planned),
+                None => Ok(planned),
+            });
+        operations.push(PlannedOp { result: Some(result), ..head });
+    }
+    // The stock resolved for the floor check is the one the sheet and the view would resolve.
+    let stock = stock.or(floor_stock.flatten());
+    Ok(PlannedSetup { zero, stock, operations })
+}
+
+/// How far below the stock's bottom a cut may reach without a breakthrough of its own (mm): a
+/// cut through the part into the board under it (FCam 0.59.0).
+pub(crate) const BELOW_STOCK: f64 = 1.0;
+
+/// Refuses a planned operation that cuts deeper below the stock's bottom than it may: into the
+/// table, the vice or the fixture (FCam 0.59.0). It may reach [`BELOW_STOCK`], or its own
+/// `breakthrough` when larger, and a drill also its point below that. `params` are the
+/// operation's fields as recorded; `zero` the setup's zero (model coordinates), `turn` its frame.
+/// The refusal names the field that sets the depth.
+pub(crate) fn above_stock_floor(
+    planned: &crate::Planned,
+    params: &Map<String, Value>,
+    stock: &StockShape,
+    zero: [f64; 3],
+    turn: Frame,
+) -> Result<(), EntryError> {
+    let floor = crate::sheet::stock_in_work(stock, zero, turn).0[2];
+    if !floor.is_finite() {
+        return Ok(());
+    }
+    let through = params.get("breakthrough").and_then(Value::as_f64).filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
+    let base = BELOW_STOCK.max(through);
+    for o in &planned.program.operations {
+        let allowed = base + o.tool.point_length();
+        let lowest = o.path.points(SHEET_TOLERANCE).into_iter().filter(|(_, cutting)| *cutting).map(|(p, _)| p.z).fold(f64::INFINITY, f64::min);
+        if lowest.is_finite() && lowest < floor - allowed - 1e-6 {
+            let field = if params.contains_key("end") { "end" } else { "depth" };
+            return Err(refuse(
+                field,
+                format!(
+                    "fräst bis Z {}, {} mm unter der Rohteil-Unterkante Z {}; erlaubt sind {} mm (Durchbruch). Boden bzw. Tiefe prüfen: darunter liegen Tisch oder Spannmittel",
+                    mm(lowest),
+                    mm(floor - lowest),
+                    mm(floor),
+                    mm(allowed)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Warnings for cuts deeper into the stock than the tool's flutes are long (FCam 0.59.0): the
+/// shank would rub in the material. The depth counts from the stock's top (or the operation's
+/// highest cutting point, when lower) down to its lowest cutting point. A warning, not a refusal:
+/// a wall cut in a pocket that is open on its side is fine.
+pub(crate) fn flute_warnings(operations: &[fcam_core::Operation], stock: &StockShape, zero: [f64; 3], turn: Frame) -> Vec<String> {
+    let top = crate::sheet::stock_in_work(stock, zero, turn).1[2];
+    if !top.is_finite() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for o in operations {
+        let (low, high) = o
+            .path
+            .points(SHEET_TOLERANCE)
+            .into_iter()
+            .filter(|(_, cutting)| *cutting)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (p, _)| (l.min(p.z), h.max(p.z)));
+        let depth = high.min(top) - low;
+        let flutes = o.tool.flute_length;
+        if depth.is_finite() && flutes > 0.0 && depth > flutes + 0.01 {
+            let line = format!(
+                "{}: T{} schneidet {} mm tief, seine Schneide ist nur {} mm lang; der Schaft reibt im Material: ein Werkzeug mit längerer Schneide wählen oder weniger tief fräsen",
+                o.name,
+                o.tool.number,
+                mm(depth),
+                mm(flutes)
+            );
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out
+}
+
+/// The approach of the setup's program: its own, else its machine's, else the program's highest
+/// move (FCam 0.60.0).
+pub(crate) fn approach_of(setup: &Setup, machine: Option<&crate::machines::MachineEntry>) -> fcam_core::Approach {
+    setup.approach.or_else(|| machine.map(|m| m.machine.approach)).unwrap_or_default()
+}
+
+/// The approach the `setup` or `machine` form gives (`approach`, `approach_z`); `keep` when the
+/// form leaves it out. `machine` (follow the machine) is none.
+pub(crate) fn approach_choice(
+    choice: Option<&str>,
+    z: Option<f64>,
+    keep: Option<fcam_core::Approach>,
+    follow: bool,
+) -> Result<Option<fcam_core::Approach>, EntryError> {
+    use fcam_core::Approach;
+    Ok(match choice.map(str::trim).filter(|c| !c.is_empty()) {
+        None => keep,
+        Some("machine") if follow => None,
+        Some("program") => Some(Approach::Program),
+        Some("machine_zero") => Some(Approach::MachineZero),
+        Some("height") => {
+            let z = z.filter(|z| z.is_finite()).ok_or_else(|| refuse("approach_z", "„Sicherheitshöhe Z“ eingeben (Z im Werkstück-Nullpunkt)"))?;
+            Some(Approach::Height { z })
+        }
+        Some(other) => {
+            let also = if follow { "machine, " } else { "" };
+            return Err(refuse("approach", format!("`{other}` gibt es nicht; {also}program, height oder machine_zero")));
+        }
+    })
+}
+
+fn approach_input(input: &SetupInput, keep: Option<fcam_core::Approach>) -> Result<Option<fcam_core::Approach>, EntryError> {
+    approach_choice(input.approach.as_deref(), input.approach_z, keep, true)
+}
+
+/// The form fields of an approach: its choice and, for a fixed height, the height.
+pub(crate) fn approach_form(approach: Option<fcam_core::Approach>) -> (&'static str, Option<f64>) {
+    use fcam_core::Approach;
+    match approach {
+        None => ("machine", None),
+        Some(Approach::Program) => ("program", None),
+        Some(Approach::Height { z }) => ("height", Some(z)),
+        Some(Approach::MachineZero) => ("machine_zero", None),
+    }
+}
+
+/// The approach in words, for the setup sheet; `safe` is the program's highest move (work Z).
+fn approach_label(approach: fcam_core::Approach, safe: f64) -> String {
+    use fcam_core::Approach;
+    match approach {
+        Approach::Program => format!("über Z {} (höchster Punkt des Programms), dann quer, dann hinunter", mm(safe)),
+        Approach::Height { z } => format!("über Z {} (Sicherheitshöhe), dann quer, dann hinunter", mm(z)),
+        Approach::MachineZero => "G53 G0 Z0 (Maschine ganz oben), dann quer, dann hinunter".to_owned(),
+    }
+}
+
+/// Refuses an approach the program cannot keep, by its field, before the post would: a fixed
+/// height below the program's highest move, `G53` for Heidenhain.
+pub(crate) fn check_approach(approach: fcam_core::Approach, safe: f64, post: &str, setup: &str) -> Result<(), EntryError> {
+    use fcam_core::Approach;
+    match approach {
+        Approach::Height { z } if z < safe - 1e-9 => Err(refuse(
+            "approach_z",
+            format!(
+                "die Sicherheitshöhe Z {} von `{setup}` liegt unter der höchsten Bewegung des Programms Z {}: höher wählen oder „höchster Punkt des Programms“",
+                mm(z),
+                mm(safe)
+            ),
+        )),
+        Approach::MachineZero if Post::builtin(post).is_some_and(|p| p.language == fcam_core::Language::Klartext) => Err(refuse(
+            "approach",
+            format!("`{setup}` schreibt Heidenhain-Klartext, das kein G53 kennt: „höchster Punkt des Programms“ oder „Sicherheitshöhe Z“ wählen"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Posts every operation of setup `s` that isn't skipped as one program: each planned again
+/// against the current model, in order, with a tool change wherever the tool changes.
+pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
+    let setup = job.setups.get(s).ok_or_else(|| refuse("setup", "keine solche Aufspannung"))?;
+    let crate::job::PlannedSetup { zero, stock: shape, operations: planned_ops } = plan_setup(host, job, s)?;
+    let mut operations = Vec::new();
+    let mut listed = Vec::new();
+    let mut canned: Option<(bool, usize)> = None;
+    // What the setup sheet lists beside the program: every operation, the skipped ones too.
+    let mut sheet_operations = Vec::new();
+    let mut travel: Option<([f64; 3], [f64; 3])> = None;
+    let mut cutting: std::collections::BTreeMap<u32, (Vec<f64>, Vec<f64>)> = std::collections::BTreeMap::new();
+    for op in planned_ops {
+        let number = op.number;
+        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
+        if op.skip {
+            let tool = u32::try_from(op.tool).unwrap_or(u32::MAX);
             sheet_operations.push(SheetOperation {
                 number,
                 name: op.name.clone(),
-                detail: op_detail(op),
+                detail: op.detail.clone(),
                 tools: vec![tool],
                 skip: true,
                 seconds: None,
@@ -2217,10 +2556,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
             });
             continue;
         }
-        let at = |e: EntryError| EntryError { reason: format!("Bearbeitung {number} ({}): {}", op.name, e.reason), ..e };
-        let mut params = op.params.clone();
-        fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params).map_err(at)?;
-        let planned = crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.orientation }, &op.entry, params).map_err(at)?;
+        let planned = op.result.unwrap().map_err(at)?;
         if let Some(c) = planned.canned_cycles {
             match canned {
                 Some((other, first)) if other != c => {
@@ -2263,7 +2599,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         sheet_operations.push(SheetOperation {
             number,
             name: op.name.clone(),
-            detail: op_detail(op),
+            detail: op.detail.clone(),
             tools: tools.clone(),
             skip: false,
             seconds: Some(seconds),
@@ -2275,6 +2611,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     if operations.is_empty() {
         return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
+    let flutes = shape.as_ref().map(|sh| flute_warnings(&operations, sh, zero, setup.frame())).unwrap_or_default();
     let mut program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset, ..Default::default() };
     // On the setup's machine: within its travel, spindle and feed, in its ending and folder.
     let machine = match job.runs_on(setup) {
@@ -2304,7 +2641,15 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         }
         None => None,
     };
+    // Where each operation is approached: the setup's choice, else its machine's (FCam 0.60.0).
+    let approach = approach_of(setup, machine.as_ref());
+    let safe = fcam_core::safe_height(&program);
+    check_approach(approach, safe, &setup.post, &setup.name)?;
+    program.approach = approach;
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
+    if !flutes.is_empty() {
+        result["warnings"] = json!(flutes);
+    }
     let mut file = program_file(job, s);
     if let Some(ending) = machine.as_ref().and_then(|m| m.program_ending.as_deref()) {
         let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();
@@ -2345,7 +2690,8 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         program_file: &file,
         control: post_label(&setup.post),
         work_offset: setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n))),
-        orientation: setup.orientation,
+        approach: approach_label(approach, safe),
+        orientation: setup.frame(),
         zero,
         zero_note: zero_note(&setup.zero),
         stock_label: stock_label(&setup.stock),
@@ -2501,8 +2847,8 @@ pub(crate) fn tree(job: &JobFile) -> Vec<String> {
         lines.push(format!("{branch} {}{current} · {}{machine} · {offset}", setup.name, post_label(&setup.post)));
         let [x, y, z] = setup.zero.at;
         lines.push(format!("{stem}├─ Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)));
-        if !setup.orientation.is_default() {
-            lines.push(format!("{stem}├─ {}", setup.orientation.label()));
+        if !setup.frame().is_default() {
+            lines.push(format!("{stem}├─ {}", setup.frame().label()));
         }
         if setup.stock != StockSetup::default() {
             lines.push(format!("{stem}├─ Rohteil: {}", stock_label(&setup.stock)));
@@ -2723,8 +3069,14 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
         form.insert("machine".into(), json!(machine));
     }
     form.insert("work_offset".into(), json!(setup.work_offset.unwrap_or(0)));
+    let (approach, approach_z) = approach_form(setup.approach);
+    form.insert("approach".into(), json!(approach));
+    if let Some(z) = approach_z {
+        form.insert("approach_z".into(), json!(z));
+    }
     form.insert("coolant".into(), json!(setup.coolant));
     form.insert("orientation".into(), json!(setup.orientation));
+    form.insert("x_axis".into(), setup.x_axis.map_or(json!(X_AXIS_AUTO), |x| json!(x)));
     let stock = &setup.stock;
     form.insert("stock_kind".into(), json!(stock.kind));
     form.insert("stock_margin".into(), json!(stock.margin));
@@ -2757,6 +3109,48 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
     Value::Object(form)
 }
 
+/// What is missing on a setup before it can run, as action-specific problems the user fixes on
+/// that setup (UX-03): a machine that is not in the list, no operations, or all skipped.
+fn setup_problems(job: &JobFile, setup: &Setup) -> Vec<(String, Value)> {
+    let mut problems = Vec::new();
+    if let Some(name) = job.runs_on(setup)
+        && job.machine_of(setup).is_none()
+    {
+        problems.push((
+            format!("Machine \"{name}\" is not in the machine list. Choose another machine or add it to the list."),
+            json!({"code": "missing_machine", "machine": name}),
+        ));
+    }
+    if setup.operations.is_empty() {
+        problems.push(("No operations yet. Add an operation to this setup.".to_owned(), json!({"code": "no_operations"})));
+    } else if setup.operations.iter().all(|op| op.skip) {
+        problems.push(("All operations are skipped. Include an operation to create a program.".to_owned(), json!({"code": "all_skipped"})));
+    }
+    problems
+}
+
+/// The first prerequisite of an operation that does not hold (UX-03): its tool missing from the
+/// job and the machine's set, or of a kind the entry cannot cut with. `None` when it can plan.
+fn op_problem(job: &JobFile, setup: &Setup, op: &OperationRecord) -> Option<(String, Value)> {
+    let number = u32::try_from(op_tool(op)).ok()?;
+    let Some(tool) = job.tool_in(setup, number) else {
+        return Some((
+            format!("T{number} is missing from this setup. Choose an available tool or add it to the job or machine tool set."),
+            json!({"code": "missing_tool", "number": number}),
+        ));
+    };
+    let kinds = tool_kinds(&op.entry, &op.params);
+    if !kinds.contains(&tool.kind) {
+        let wanted: Vec<String> = kinds.iter().map(|k| kind_name(*k)).collect();
+        Some((
+            format!("T{number} has kind {}; this operation needs {}. Choose a compatible tool.", kind_name(tool.kind), wanted.join(" or ")),
+            json!({"code": "unsuitable_tool", "number": number, "actual": kind_name(tool.kind), "expected": wanted}),
+        ))
+    } else {
+        None
+    }
+}
+
 /// A job as the overview's data: each setup with its fully prefilled form and operations, each
 /// operation with the entry and fields its form opens with (`ui.start` `plugin.edit`), then tools.
 fn job_data_of(job: &JobFile) -> Value {
@@ -2777,8 +3171,8 @@ fn job_data_of(job: &JobFile) -> Value {
                 offset,
                 format!("Nullpunkt X{} Y{} Z{}{}", mm(x), mm(y), mm(z), zero_note(&setup.zero)),
             ]);
-            if !setup.orientation.is_default() {
-                about.push(setup.orientation.label().to_owned());
+            if !setup.frame().is_default() {
+                about.push(setup.frame().label());
             }
             if setup.stock != StockSetup::default() {
                 about.push(format!("Rohteil: {}", stock_label(&setup.stock)));
@@ -2788,7 +3182,7 @@ fn job_data_of(job: &JobFile) -> Value {
                 .iter()
                 .enumerate()
                 .map(|(n, op)| {
-                    json!({
+                    let mut row = json!({
                         "number": n + 1,
                         "name": op.name,
                         "entry": op.entry,
@@ -2797,7 +3191,13 @@ fn job_data_of(job: &JobFile) -> Value {
                         "skip": op.skip,
                         "detail": op_detail(op).trim_start_matches(" · ").to_owned(),
                         "form": form_params(&job.name, &setup.name, n + 1, op),
-                    })
+                    });
+                    // UX-03: the operation's prerequisite problem, where the user fixes it.
+                    if let Some((problem, detail)) = op_problem(job, setup, op) {
+                        row["problem"] = json!(problem);
+                        row["problem_detail"] = detail;
+                    }
+                    row
                 })
                 .collect();
             // The tools it cuts with, each where it is kept: its machine's tool set or the job.
@@ -2815,8 +3215,11 @@ fn job_data_of(job: &JobFile) -> Value {
                     row
                 })
                 .collect();
+            // Keep the text fields for older clients; additive details allow translated UI text.
+            let (problems, problem_details): (Vec<_>, Vec<_>) = setup_problems(job, setup).into_iter().unzip();
             json!({"name": setup.name, "current": setup.name == job.current, "about": about, "form": setup_form(&job.name, setup),
-                "machine": setup.machine, "runs_on": job.runs_on(setup), "tools": tools, "operations": operations})
+                "machine": setup.machine, "runs_on": job.runs_on(setup), "problems": problems, "problem_details": problem_details,
+                "tools": tools, "operations": operations})
         })
         .collect();
     json!({"name": job.name, "machine": job.machine, "setups": setups, "tools": job.tools.iter().map(|t| tool_data(t, Owner::Job(&job.name))).collect::<Vec<_>>()})
@@ -2854,7 +3257,7 @@ pub(crate) fn summary(job: &JobFile) -> Value {
         .map(|(i, op)| json!({"number": i + 1, "name": op.name, "entry": op.entry, "tool": op_tool(op), "skip": op.skip}))
         .collect();
     let setup = current.map(
-        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "stock": s.stock}),
+        |s| json!({"name": s.name, "zero": s.zero, "post": s.post, "machine": s.machine, "runs_on": job.runs_on(s), "work_offset": s.work_offset, "coolant": s.coolant, "orientation": s.orientation, "x_axis": s.x_axis, "stock": s.stock}),
     );
     let setups: Vec<Value> = job
         .setups

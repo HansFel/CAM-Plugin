@@ -20,11 +20,15 @@
 //! | `-y` | +X | +Z | −Y |
 //!
 //! In the four side frames the model's top (+Z) points along setup +Y.
+//!
+//! A setup can also say which model direction its X runs along ([`Frame::x`], FCam 0.53): the part
+//! turned on the table by a quarter turn or more. Setup Y is then Z × X, so the frame stays a
+//! right-handed signed permutation; with the six tool directions that gives all 24 such frames.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{EntryError, Host};
+use crate::{EntryError, Host, refuse};
 
 /// The model direction the tool comes from in a setup.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,19 +65,40 @@ impl Orientation {
         }
     }
 
-    /// The box corner in model axes that is `sides` (X, Y, Z) in this setup's frame: a setup axis
-    /// that runs against its model axis takes the other side.
-    pub(crate) fn model_corner(self, sides: [crate::zero::BoxSide; 3]) -> crate::zero::BoxCorner {
-        use crate::zero::BoxSide;
-        let mut model = [BoxSide::Min; 3];
-        for ((axis, sign), side) in self.axes().into_iter().zip(sides) {
-            model[axis] = match (sign < 0.0, side) {
-                (true, BoxSide::Min) => BoxSide::Max,
-                (true, BoxSide::Max) => BoxSide::Min,
-                (_, side) => side,
-            };
+    /// This direction as a model axis (0 X, 1 Y, 2 Z) and its sign.
+    pub(crate) fn signed_axis(self) -> (usize, f64) {
+        match self {
+            Orientation::PlusX => (0, 1.0),
+            Orientation::MinusX => (0, -1.0),
+            Orientation::PlusY => (1, 1.0),
+            Orientation::MinusY => (1, -1.0),
+            Orientation::PlusZ => (2, 1.0),
+            Orientation::MinusZ => (2, -1.0),
         }
-        crate::zero::BoxCorner { x: model[0], y: model[1], z: model[2] }
+    }
+
+    /// The direction along model axis `axis` (0 X, 1 Y, 2 Z) with the sign of `sign`.
+    pub(crate) fn along(axis: usize, sign: f64) -> Orientation {
+        match (axis, sign >= 0.0) {
+            (0, true) => Orientation::PlusX,
+            (0, false) => Orientation::MinusX,
+            (1, true) => Orientation::PlusY,
+            (1, false) => Orientation::MinusY,
+            (_, true) => Orientation::PlusZ,
+            (_, false) => Orientation::MinusZ,
+        }
+    }
+
+    /// The direction as the tree says it: `+X`, `−Y`, ...
+    pub(crate) fn axis_name(self) -> &'static str {
+        match self {
+            Orientation::PlusX => "+X",
+            Orientation::MinusX => "−X",
+            Orientation::PlusY => "+Y",
+            Orientation::MinusY => "−Y",
+            Orientation::PlusZ => "+Z",
+            Orientation::MinusZ => "−Z",
+        }
     }
 
     /// The orientation whose tool comes from `normal` (a model direction along an axis): the
@@ -84,34 +109,7 @@ impl Orientation {
             return None;
         }
         let axis = normal.iter().position(|c| (c / len).abs() > 0.999_999)?;
-        let plus = normal[axis] > 0.0;
-        Some(match (axis, plus) {
-            (0, true) => Orientation::PlusX,
-            (0, false) => Orientation::MinusX,
-            (1, true) => Orientation::PlusY,
-            (1, false) => Orientation::MinusY,
-            (_, true) => Orientation::PlusZ,
-            (_, false) => Orientation::MinusZ,
-        })
-    }
-
-    /// The exact signed row-major matrix of `to_setup`, for a display mesh to use the same frame.
-    pub(crate) fn matrix(self) -> [[f64; 3]; 3] {
-        self.axes().map(|(axis, sign)| std::array::from_fn(|column| if column == axis { sign } else { 0.0 }))
-    }
-
-    /// A model point or direction in setup coordinates.
-    pub(crate) fn to_setup(self, p: [f64; 3]) -> [f64; 3] {
-        self.axes().map(|(axis, sign)| sign * p[axis])
-    }
-
-    /// A setup point or direction in model coordinates.
-    pub(crate) fn to_model(self, p: [f64; 3]) -> [f64; 3] {
-        let mut out = [0.0; 3];
-        for (i, (axis, sign)) in self.axes().into_iter().enumerate() {
-            out[axis] = sign * p[i];
-        }
-        out
+        Some(Orientation::along(axis, normal[axis]))
     }
 
     /// The direction the tool comes from, as the program name says it; none for `+z`.
@@ -135,6 +133,101 @@ impl Orientation {
             Orientation::MinusX => "Werkzeug von −X (Teil auf der Seite)",
             Orientation::PlusY => "Werkzeug von +Y (Teil auf der Seite)",
             Orientation::MinusY => "Werkzeug von −Y (Teil auf der Seite)",
+        }
+    }
+}
+
+/// How a setup's axes lie in the model: the direction the tool comes from and, for a part turned
+/// on the table, the model direction setup +X runs along. Setup Y is Z × X.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Frame {
+    pub(crate) tool: Orientation,
+    /// The model direction of setup +X; none: the one the table above gives the tool direction.
+    pub(crate) x: Option<Orientation>,
+}
+
+impl From<Orientation> for Frame {
+    fn from(tool: Orientation) -> Frame {
+        Frame { tool, x: None }
+    }
+}
+
+impl Frame {
+    /// The frame whose tool comes from `tool` and whose X runs along `x`. An `x` that is the tool
+    /// direction's own X is kept as none, so one frame has one value; an `x` along the tool's
+    /// axis is refused on `x_axis`.
+    pub(crate) fn new(tool: Orientation, x: Option<Orientation>) -> Result<Frame, EntryError> {
+        let Some(x) = x else { return Ok(Frame { tool, x: None }) };
+        let (axis, sign) = x.signed_axis();
+        if axis == tool.signed_axis().0 {
+            return Err(refuse(
+                "x_axis",
+                format!("X kann nicht entlang der Werkzeugachse liegen ({}); eine Richtung quer dazu wählen", tool.label()),
+            ));
+        }
+        Ok(Frame { tool, x: (tool.axes()[0] != (axis, sign)).then_some(x) })
+    }
+
+    pub(crate) fn is_default(&self) -> bool {
+        self.tool.is_default() && self.x.is_none()
+    }
+
+    /// For each setup axis: the model axis it is (0 X, 1 Y, 2 Z) and its sign.
+    fn axes(self) -> [(usize, f64); 3] {
+        let base = self.tool.axes();
+        let Some(x) = self.x else { return base };
+        let (xa, xs) = x.signed_axis();
+        let (za, zs) = base[2];
+        // Y = Z × X; for unit axes e_a × e_b = +e_c when (a, b, c) is in cyclic order.
+        let ya = 3 - xa - za;
+        let cyclic = if (za + 1) % 3 == xa { 1.0 } else { -1.0 };
+        [(xa, xs), (ya, zs * xs * cyclic), (za, zs)]
+    }
+
+    /// The box corner in model axes that is `sides` (X, Y, Z) in this setup's frame: a setup axis
+    /// that runs against its model axis takes the other side.
+    pub(crate) fn model_corner(self, sides: [crate::zero::BoxSide; 3]) -> crate::zero::BoxCorner {
+        use crate::zero::BoxSide;
+        let mut model = [BoxSide::Min; 3];
+        for ((axis, sign), side) in self.axes().into_iter().zip(sides) {
+            model[axis] = match (sign < 0.0, side) {
+                (true, BoxSide::Min) => BoxSide::Max,
+                (true, BoxSide::Max) => BoxSide::Min,
+                (_, side) => side,
+            };
+        }
+        crate::zero::BoxCorner { x: model[0], y: model[1], z: model[2] }
+    }
+
+    /// The exact signed row-major matrix of `to_setup`, for a display mesh to use the same frame.
+    pub(crate) fn matrix(self) -> [[f64; 3]; 3] {
+        self.axes().map(|(axis, sign)| std::array::from_fn(|column| if column == axis { sign } else { 0.0 }))
+    }
+
+    /// A model point or direction in setup coordinates.
+    pub(crate) fn to_setup(self, p: [f64; 3]) -> [f64; 3] {
+        self.axes().map(|(axis, sign)| sign * p[axis])
+    }
+
+    /// A setup point or direction in model coordinates.
+    pub(crate) fn to_model(self, p: [f64; 3]) -> [f64; 3] {
+        let mut out = [0.0; 3];
+        for (i, (axis, sign)) in self.axes().into_iter().enumerate() {
+            out[axis] = sign * p[i];
+        }
+        out
+    }
+
+    /// Whether the tool's axis is the model's Z, so a bar standing on the table stays round.
+    pub(crate) fn tool_along_z(self) -> bool {
+        matches!(self.tool, Orientation::PlusZ | Orientation::MinusZ)
+    }
+
+    /// How the tree says it: the tool direction, and where X runs when that is not its own.
+    pub(crate) fn label(self) -> String {
+        match self.x {
+            None => self.tool.label().to_owned(),
+            Some(x) => format!("{}, X entlang {} des Modells", self.tool.label(), x.axis_name()),
         }
     }
 
@@ -187,7 +280,7 @@ fn triple(v: &Value) -> Option<[f64; 3]> {
 /// The host as a turned setup sees it.
 pub(crate) struct Turned<'a> {
     pub(crate) host: &'a mut dyn Host,
-    pub(crate) turn: Orientation,
+    pub(crate) turn: Frame,
 }
 
 impl Host for Turned<'_> {

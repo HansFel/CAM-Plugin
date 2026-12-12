@@ -58,6 +58,7 @@ pub(crate) const MODEL_EDGES_KEYS: &[&str] = &[
     "finish",
     "overmill_bores",
     "dogbone",
+    "rest_after",
     "zero_x",
     "zero_y",
     "zero_z",
@@ -128,6 +129,9 @@ pub(crate) struct ModelEdgesInput {
     /// Pocket and closed contour beside a wall: relieve every sharp inner corner (a dog bone).
     #[serde(default)]
     dogbone: bool,
+    /// Pocket only: rest machining after a larger tool of this diameter (mm), see
+    /// [`crate::PocketInput`].
+    rest_after: Option<f64>,
     #[serde(default)]
     zero_x: f64,
     #[serde(default)]
@@ -422,7 +426,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
                 let rows: Vec<&EdgeRow> = reply
                     .edges
                     .iter()
-                    .filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face.as_str()))))
+                    .filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == face.as_str())))
                     .collect();
                 if rows.is_empty() {
                     return Err(refuse("face", format!("keine Kante von `{}` um die Fläche `{face}`", input.body)));
@@ -583,6 +587,9 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
             }
             map.insert("name".into(), json!(format!("{} pocket", input.body)));
             map.insert("ramp_angle".into(), json!(opts.ramp_angle));
+            if let Some(prior) = input.rest_after {
+                map.insert("rest_after".into(), json!(prior));
+            }
             let overmilled = if input.overmill_bores {
                 Some(crate::model::overmill_bores(host, &mut map, [input.zero_x, input.zero_y, input.zero_z])?)
             } else {
@@ -616,9 +623,32 @@ pub(crate) struct FaceOutline {
     pub(crate) above: Vec<Seg2>,
 }
 
-/// The edges of `body` around the face `face`.
+/// The faces an edge's name lists, split at the `|` between them, never at one inside brackets:
+/// a chamfer's face is named after the two faces it replaced, `F14:blend(F8:side:c1|F8:top)`, and
+/// the edge under it `F14:blend(F8:side:c1|F8:top)|F8:side:c1` (FCam 0.55.1). Split at every
+/// `|`, that edge seemed to lie on `F8:top)`, which still contained the picked `F8:top`.
+pub(crate) fn name_parts(name: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (i, c) in name.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                parts.push(&name[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&name[start..]);
+    parts.into_iter()
+}
+
+/// The edges of `body` around the face `face`: those whose name lists it.
 fn rows_of<'a>(reply: &'a EdgeList, face: &str) -> Vec<&'a EdgeRow> {
-    reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face)))).collect()
+    reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == face))).collect()
 }
 
 /// [`FaceOutline`]s of the faces `names` of `body`, one per height, the highest first: each face
@@ -655,7 +685,7 @@ fn face_outline(
 ) -> Result<FaceOutline, EntryError> {
     let points = |e: &EdgeRow| [e.start, Some(e.mid), e.end].into_iter().flatten().collect::<Vec<[f64; 3]>>();
     let top = |e: &EdgeRow| points(e).iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
-    let picked = |part: &str| names.iter().any(|f| face_part(part).contains(f.as_str()));
+    let picked = |part: &str| names.iter().any(|f| face_part(part) == f.as_str());
     let mut plane_z: Option<f64> = None;
     let mut regions: Vec<Region2> = Vec::new();
     // The outline's edges with their segments, to tell the walls among them.
@@ -731,7 +761,7 @@ fn face_outline(
                 }
             }
         };
-        for part in e.name.as_deref().unwrap_or_default().split('|').filter(|p| !p.is_empty()) {
+        for part in name_parts(e.name.as_deref().unwrap_or_default()).filter(|p| !p.is_empty()) {
             above_of.entry(face_part(part)).or_default().extend(segs.iter().copied());
         }
         above.extend(segs);
@@ -742,11 +772,7 @@ fn face_outline(
     let mut walls: Vec<Seg2> = Vec::new();
     for (row, seg) in outline {
         let mid = Vec2 { x: row.mid[0], y: row.mid[1] };
-        let rises = row
-            .name
-            .as_deref()
-            .unwrap_or_default()
-            .split('|')
+        let rises = name_parts(row.name.as_deref().unwrap_or_default())
             .filter(|p| !p.is_empty() && !picked(p))
             .filter_map(|p| above_of.get(face_part(p)))
             .flatten()
@@ -756,6 +782,81 @@ fn face_outline(
         }
     }
     Ok(FaceOutline { z, regions, walls, above })
+}
+
+/// What of `body` stands above height `z`, seen from above (model coordinates, FCam 0.54.1): one
+/// area per face of it that faces up and reaches above `z`, planar or curved (a chamfer, a blend),
+/// but no vertical wall and no face pointing down. Facing the whole stock down to a face keeps the
+/// tool out of them ([`fcam_core::Island`]). A face whose edges do not close into an outline
+/// counts as the box around its edges, which keeps more than needed, never less.
+pub(crate) fn islands_above(host: &mut dyn Host, body: &str, z: f64) -> Result<Vec<Region2>, EntryError> {
+    let reply: EdgeList = host_reply("model.edges", host.run("model.edges", json!({"body": body}))?)?;
+    if reply.edges.len() > MAX_EDGES * 10 {
+        return Err(refuse("faces", format!("`{body}` hat mehr als {} Kanten", MAX_EDGES * 10)));
+    }
+    let faces = body_faces(host, body);
+    if faces.is_empty() {
+        return Err(EntryError::host("model.faces", format!("keine Flächen von `{body}`")));
+    }
+    let tops = |e: &EdgeRow| [e.start, Some(e.mid), e.end].into_iter().flatten().collect::<Vec<[f64; 3]>>();
+    let mut out = Vec::new();
+    for face in &faces {
+        let Some(name) = face.name.as_deref() else { continue };
+        let up = match (face.plane_normal, &face.cylinder) {
+            (Some(n), _) => n[2] > 1e-6,
+            // A wall round a vertical axis seen from above is a line; a lying one is a rounded top.
+            (None, Some(c)) => c.axis[2].abs() < 1.0 - 1e-6,
+            // A cone (chamfer round a boss, the tip of a bore) or another surface.
+            (None, None) => true,
+        };
+        if !up {
+            continue;
+        }
+        let rows: Vec<&EdgeRow> =
+            reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == name))).collect();
+        let points: Vec<[f64; 3]> = rows.iter().flat_map(|e| tops(e)).collect();
+        if points.is_empty() || !points.iter().any(|p| p[2] > z + SAME) {
+            continue;
+        }
+        let mut segs: Vec<(String, Seg2)> = Vec::new();
+        for row in &rows {
+            let zs: Vec<f64> = tops(row).iter().map(|p| p[2]).collect();
+            let flat = zs.iter().all(|v| (v - zs[0]).abs() <= SAME);
+            let exact = if flat { edge_seg(row).ok().or_else(|| cylinder_seg(row, &faces)) } else { None };
+            match (exact, row.start, row.end) {
+                (Some(seg), _, _) => segs.push((row.index.to_string(), seg)),
+                (None, Some(a), Some(b)) => {
+                    let (a, m, b) = (Vec2 { x: a[0], y: a[1] }, Vec2 { x: row.mid[0], y: row.mid[1] }, Vec2 { x: b[0], y: b[1] });
+                    segs.push((format!("{}a", row.index), Seg2::Line { a, b: m }));
+                    segs.push((format!("{}b", row.index), Seg2::Line { a: m, b }));
+                }
+                _ => {}
+            }
+        }
+        // Seen from above, a face with no area (a wall that is not quite vertical) is no island.
+        let closed = match chains_of(segs, false) {
+            Ok((Chains::Closed(found), _)) => Some(found),
+            _ => None,
+        };
+        match closed {
+            Some(found) => out.extend(found),
+            None => {
+                let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+                for p in &points {
+                    for k in 0..2 {
+                        lo[k] = lo[k].min(p[k]);
+                        hi[k] = hi[k].max(p[k]);
+                    }
+                }
+                if hi[0] - lo[0] > SAME && hi[1] - lo[1] > SAME {
+                    let c = [Vec2 { x: lo[0], y: lo[1] }, Vec2 { x: hi[0], y: lo[1] }, Vec2 { x: hi[0], y: hi[1] }, Vec2 { x: lo[0], y: hi[1] }];
+                    let segs = (0..4).map(|k| Seg2::Line { a: c[k], b: c[(k + 1) % 4] }).collect();
+                    out.push(Region2 { outer: Loop2 { segs }, holes: Vec::new() });
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Open chains of edges cut as open contours, the tool on `open_side`, as the `sketch` entry cuts
@@ -875,7 +976,7 @@ fn body_faces(host: &mut dyn Host, body: &str) -> Vec<FaceRow> {
 /// whose name lists the faces it lies between); `None` without one.
 fn wall_normal(id: &str, rows: &BTreeMap<usize, &EdgeRow>, faces: &[FaceRow]) -> Option<[f64; 2]> {
     let row = rows.get(&id.parse::<usize>().ok()?)?;
-    row.name.as_deref()?.split('|').find_map(|part| {
+    name_parts(row.name.as_deref()?).find_map(|part| {
         let n = faces.iter().find(|f| f.name.as_deref() == Some(face_part(part)))?.plane_normal?;
         let xy = n[0].hypot(n[1]);
         (n[2].abs() <= 1e-6 && xy > 0.999).then(|| [n[0] / xy, n[1] / xy])
@@ -902,7 +1003,7 @@ fn cylinder_seg(row: &EdgeRow, faces: &[FaceRow]) -> Option<Seg2> {
         return None;
     }
     let name = row.name.as_deref()?;
-    let beside = |face: &FaceRow| face.name.as_deref().is_some_and(|f| name.split('|').any(|part| face_part(part) == f));
+    let beside = |face: &FaceRow| face.name.as_deref().is_some_and(|f| name_parts(name).any(|part| face_part(part) == f));
     faces
         .iter()
         .filter(|f| beside(f))

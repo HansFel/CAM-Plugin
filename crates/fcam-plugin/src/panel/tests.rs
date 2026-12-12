@@ -45,7 +45,7 @@ fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
         }
     }
     // What `describe` builds in code is exactly what the manifest declares, each panel's layout
-    // in its own file (FCam 0.49.2: they took a tenth of plugin.json's 64 KiB).
+    // in its own file (FCam 0.49.2: they took a tenth of plugin.json's 64 KiB cap of then).
     assert_eq!(Ok(d.clone()), parse(MANIFEST));
     for (panel, declared) in d.panels.iter().zip(m["runtime"]["ui"]["panels"].as_array().unwrap()) {
         assert_eq!(declared["layout"], serde_json::json!({"file": format!("layouts/{}.json", panel.id)}), "{}", panel.id);
@@ -56,6 +56,8 @@ fn the_manifest_declares_the_jobs_panel_and_describe_returns_exactly_it() {
 
 #[test]
 fn the_panels_stay_within_the_hosts_limits() {
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    assert!(manifest["runtime"]["entries"].as_array().unwrap().len() <= 32, "SolidCraft permits at most 32 plugin entries");
     // SolidCraft 0.53 `crates/craft-plugin/src/ui.rs`.
     let d = declarations();
     assert!(d.panels.len() <= 8);
@@ -289,11 +291,11 @@ fn the_help_opens_its_panel_with_every_topic_filled() {
     assert_eq!(reply["entries"], serde_json::json!(ENTRIES));
     assert_eq!(reply["help"][0], "Start");
     // The first row of "Start" names the plugin's version.
-    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.55 oder neuer", env!("CARGO_PKG_VERSION")));
+    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.62 oder neuer", env!("CARGO_PKG_VERSION")));
     assert_eq!(host.panels.cell(help::HELP_PANEL, "/start/0/text"), Some(&version));
     // The oldest SolidCraft the help names is the one plugin.json asks for.
     let oldest = manifest()["min_host_version"].as_str().unwrap().to_owned();
-    assert_eq!(oldest.rsplit_once('.').unwrap().0, "0.55", "{oldest}");
+    assert_eq!(oldest.rsplit_once('.').unwrap().0, "0.62", "{oldest}");
     assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
     for topic in help::TOPICS {
         assert!(!topic.rows.is_empty() && !topic.rows[0].0.is_empty(), "{}", topic.label);
@@ -325,25 +327,44 @@ fn every_job_action_of_the_form_is_a_job_kind() {
     }
 }
 
-/// FCam 0.51.0 (SolidCraft 0.55, `"initially_visible": false`): only the help panel waits until
-/// „FCam Hilfe“ opens it; the workspace keeps its place. The host takes the flag from plugin.json,
-/// so the code's declaration must say the same (the manifest test compares them).
+/// The help stays out of the dock until „FCam Hilfe“ opens it; the other panels dock as soon as
+/// FCam loads (FCam 0.55.0). FCam 0.51.0 to 0.52.0 hid the help too, but SolidCraft 0.55 kept a
+/// hidden panel that the workspace placed closed for good, so 0.52.1 to 0.54.1 docked it from the
+/// start; SolidCraft 0.59 opens it on `show-panel` (#26946). The host takes the flag from
+/// plugin.json, so the code's declaration must say the same (the manifest test compares them).
 #[test]
-fn only_the_help_panel_starts_hidden_and_about_opens_it() {
-    let hidden: Vec<String> = declarations().panels.iter().filter(|p| !p.initially_visible).map(|p| p.id.clone()).collect();
-    assert_eq!(hidden, vec![help::HELP_PANEL.to_owned()]);
+fn only_the_help_starts_hidden_and_about_shows_it() {
+    for panel in &declarations().panels {
+        assert_eq!(panel.initially_visible, panel.id != help::HELP_PANEL, "{}", panel.id);
+    }
     let declared = &manifest()["runtime"]["ui"]["panels"];
     for panel in declared.as_array().unwrap() {
-        let flag = panel.get("initially_visible");
-        if panel["id"] == help::HELP_PANEL {
-            assert_eq!(flag, Some(&serde_json::json!(false)));
-        } else {
-            assert_eq!(flag, None, "{}: docked as soon as FCam loads", panel["id"]);
-        }
+        let hidden = panel.get("initially_visible") == Some(&serde_json::json!(false));
+        assert_eq!(hidden, panel["id"] == help::HELP_PANEL, "{}", panel["id"]);
     }
     let placed = &manifest()["runtime"]["ui"]["workspaces"][0]["panels"][0][1];
     assert!(placed.as_array().unwrap().iter().any(|p| p == help::HELP_PANEL), "the workspace keeps the help's place");
     let mut host = PanelHost::default();
     crate::execute_with(&mut host, "about", "{}").unwrap();
     assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
+}
+
+/// FCam 0.55.0: the tools, machines and help panels open smaller than SolidCraft's 320 points, the
+/// jobs panel at the host's height. SolidCraft 0.59 refuses a height that is not a positive
+/// number and opens one above 1200 at 1200 (`crates/craft-plugin/src/ui.rs`).
+#[test]
+fn the_side_panels_open_smaller_than_the_jobs_panel() {
+    let d = declarations();
+    let height = |id: &str| d.panels.iter().find(|p| p.id == id).unwrap().default_height;
+    assert_eq!(height(JOBS_PANEL), None, "the jobs panel keeps the host's 320");
+    for id in [lists::TOOLS_PANEL, lists::MACHINES_PANEL, help::HELP_PANEL] {
+        let h = height(id).unwrap_or_else(|| panic!("{id}: a height"));
+        assert!(h.is_finite() && h > 0.0 && h < 320.0, "{id}: {h}");
+    }
+    // The manifest says the same (plain numbers, as the host reads them).
+    for panel in manifest()["runtime"]["ui"]["panels"].as_array().unwrap() {
+        let declared = panel.get("default_height").and_then(Value::as_f64);
+        let code = height(panel["id"].as_str().unwrap()).map(f64::from);
+        assert_eq!(declared, code, "{}", panel["id"]);
+    }
 }
