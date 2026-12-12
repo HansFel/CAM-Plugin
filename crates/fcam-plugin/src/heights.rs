@@ -243,10 +243,30 @@ pub(crate) fn apply(host: &mut dyn Host, entry: &str, fields: &mut Map<String, V
                 let body = text(fields, "body")?;
                 let z = body_bottom(host, body.as_deref())?;
                 fields.insert("bottom_z".into(), json!(z - extra));
+                if entry == "hole-pattern" {
+                    // A drill's full diameter, not its tip, goes the breakthrough below the part
+                    // (FCam 0.60.1): the plan adds the drill's point.
+                    fields.insert("through_point".into(), json!(true));
+                }
             }
             End::Value => {
                 fields.remove("depth");
                 let z = end_z.ok_or_else(|| refuse("end_z", "„Boden: Z-Wert“: die Boden-Höhe Z eingeben"))?;
+                // Under the start, said in the work Z both were given in (FCam 0.60.1); a start
+                // on the operation's own plane is checked where the plan knows the plane.
+                let top = match (number(fields, "top_z")?, number(fields, "top")?) {
+                    (Some(model), _) => Some(model - zero_z),
+                    (None, Some(work)) if !fields.contains_key("top_offset") => Some(work),
+                    _ => None,
+                };
+                if let Some(top) = top
+                    && z >= top - 1e-9
+                {
+                    return Err(refuse(
+                        "end_z",
+                        format!("der Boden Z {} liegt nicht unter dem Start Z {}: tiefer wählen", crate::job::mm(z), crate::job::mm(top)),
+                    ));
+                }
                 fields.insert("bottom_z".into(), json!(z + zero_z));
             }
             End::Pick => {

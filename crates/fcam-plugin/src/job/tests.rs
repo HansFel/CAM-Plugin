@@ -2208,8 +2208,12 @@ fn a_rectangle_and_a_hole_pattern_take_start_and_boden() {
     // A bottom as work Z, from a start typed as work Z.
     let out = run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 25, "end": "value", "end_z": 12}))).unwrap();
     assert_eq!(feed_z(&out).0, 12.0);
-    // A bottom not under the start is refused.
-    assert!(run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 10, "end": "value", "end_z": 12}))).is_err());
+    // A bottom not under the start is refused on "Boden Z", in the work Z both were given in.
+    let e = run_plate(&mut plate, "rect", rect(json!({"start": "value", "top": 10, "end": "value", "end_z": 12}))).unwrap_err();
+    assert_eq!(e.field, "end_z");
+    assert!(e.reason.contains("Z 12") && e.reason.contains("Start Z 10"), "{}", e.reason);
+    let e = run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "value", "end_z": 30}))).unwrap_err();
+    assert!(e.field == "end_z" && e.reason.contains("Start Z 25"), "{e:?}");
     // No face of their own.
     assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "face", "end": "depth", "depth": 5}))).unwrap_err().field, "start");
     assert_eq!(run_plate(&mut plate, "rect", rect(json!({"start": "stock", "end": "below", "depth": 5}))).unwrap_err().field, "end");
@@ -2219,6 +2223,12 @@ fn a_rectangle_and_a_hole_pattern_take_start_and_boden() {
     let (low, high) = feed_z(&out);
     assert!(low < 17.0 + 1e-9 && low > 15.0, "8 mm below Z25, with or without the point: {low}");
     assert!(high <= 30.0, "{high}");
+    // Through the part: the drill's full diameter goes the breakthrough below it, so its tip
+    // goes deeper by the point (Ø5 at 118°: 1.502 mm).
+    let holes = json!({"job": "Platte", "at": "30, 10", "start": "stock", "end": "through", "breakthrough": 0.5, "tool_number": 1, "add": false});
+    let low = feed_z(&run_plate(&mut plate, "hole-pattern", holes).unwrap()).0;
+    let point = 2.5 / (59f64).to_radians().tan();
+    assert!((low - (-0.5 - point)).abs() < 0.001, "{low}");
 }
 
 #[test]
@@ -2274,7 +2284,9 @@ fn the_approach_height_comes_from_the_machine_unless_the_setup_chooses() {
     run(&mut folder, "setup", json!({"job": "Platte", "approach": "machine"})).unwrap();
     run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
     assert!(gcode(&mut folder).contains("G53 G0 Z0\nG0 X"));
-    // Heidenhain has no G53: the machine refuses it.
+    // Heidenhain has no G53: a setup refuses it when it is applied, and so does the machine.
+    let e = run(&mut platte(), "setup", json!({"job": "Platte", "approach": "machine_zero", "post": "heidenhain"})).unwrap_err();
+    assert_eq!(e.field, "approach");
     routron["post"] = json!("heidenhain");
     assert_eq!(run(&mut folder, "machine", routron).unwrap_err().field, "approach");
 }

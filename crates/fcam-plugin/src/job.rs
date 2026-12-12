@@ -943,6 +943,9 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             stock: stock_of(&input, None),
             operations: Vec::new(),
         };
+        if let Some(a) = setup.approach {
+            check_approach(a, f64::NEG_INFINITY, &setup.post, &setup.name)?;
+        }
         let mut job = JobFile {
             format: FORMAT.into(),
             version: VERSION,
@@ -1061,6 +1064,10 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
             stock,
             operations,
         };
+        // G53 for Heidenhain is refused here already, not only when the program is written.
+        if let Some(a) = setup.approach {
+            check_approach(a, f64::NEG_INFINITY, &setup.post, &setup.name)?;
+        }
         let i = match found {
             Some(i) => {
                 job.setups[i] = setup;

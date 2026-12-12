@@ -1557,7 +1557,7 @@ const FLAT_KEYS: &[&str] = &[
 const RECT_KEYS: &[&str] =
     &["x", "y", "length", "width", "stepdown", "side", "stepover", "kind", "stock_to_leave", "floor_stock", "finish", "zero_z"];
 const PATTERN_KEYS: &[&str] =
-    &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles"];
+    &["x", "y", "columns", "rows", "spacing_x", "spacing_y", "at", "zero_x", "zero_y", "zero_z", "peck", "dwell", "canned_cycles", "through_point"];
 
 fn flat_input<T: DeserializeOwned>(params: Value, keys: &[&str]) -> Result<T, EntryError> {
     if let Some(map) = params.as_object()
@@ -1849,6 +1849,10 @@ pub(crate) struct HolePatternInput {
     /// The work zero's model Z, for a top or bottom given as model Z (FCam 0.59).
     #[serde(default)]
     zero_z: f64,
+    /// "Boden: durch das Teil" (FCam 0.60.1): the bottom is where the drill's full diameter
+    /// ends, so its point goes deeper by its length.
+    #[serde(default)]
+    through_point: bool,
     #[serde(default)]
     x: f64,
     #[serde(default)]
@@ -1877,6 +1881,10 @@ const MAX_PATTERN_HOLES: u64 = 10_000;
 /// [`hole_pattern`] before posting.
 pub(crate) fn hole_pattern_plan(mut input: HolePatternInput) -> Result<Planned, EntryError> {
     input.flat.resolve_bottom(0.0, input.zero_z)?;
+    if input.through_point {
+        let drill = Tool::new(input.flat.tool_number, ToolKind::Drill, input.flat.tool_diameter, input.flat.flute_length);
+        input.flat.depth += drill.point_length();
+    }
     let (columns, rows) = (u64::from(input.columns), u64::from(input.rows));
     if columns == 0 || rows == 0 || columns * rows > MAX_PATTERN_HOLES {
         return Err(refuse("columns", format!("a pattern needs 1 to {MAX_PATTERN_HOLES} holes, columns × rows is {}", columns * rows)));

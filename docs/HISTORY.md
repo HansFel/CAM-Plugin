@@ -4,6 +4,21 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.60.1 — Fixes from the acceptance test in SolidCraft 0.62
+
+Found running 0.60.0 in the SolidCraft 0.62 app (a plate with a sketch pocket, a rectangle and
+a hole pattern):
+
+- **A drilled hole "durch das Teil" now really goes through.** The breakthrough was measured to
+  the drill's tip, so a Ø5 drill (118°) in a 20 mm plate with 1 mm breakthrough stopped its
+  full diameter at Z −19.5 and left a burr. The full diameter now goes the breakthrough below
+  the part: the tip goes deeper by the drill's point (`through_point`). The stock floor check
+  already allows the point.
+- **"Boden Z" not under the start** is refused on "Boden Z" in the work Z both were given in
+  ("der Boden Z 5 liegt nicht unter dem Start Z 0"), not on the hidden "Boden bei" in model Z.
+- **G53 with Heidenhain** is refused when the setup is applied, not only when the program is
+  written.
+
 ## 0.60.0 — The approach height: per setup, by default the machine's
 
 FCam 0.59.0 approaches every operation up, across, down, at the program's highest move. Where
