@@ -4,6 +4,41 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.59.0 — Simpler, safer heights: "Boden", a safe approach, a stock floor
+
+The heights of the milling and facing operations were asked in two questions ("Start bei",
+"Ende bei") whose depth counted from the start, so a depth typed for a sketch counted from the
+stock top and cut too shallow or too deep. FCam 0.59 asks for one thing first: where the cutter
+ends.
+
+- **"Boden"** replaces "Ende bei" in `sketch`, `sketch-slot`, `sketch-edge` and `model-face`,
+  first in the dialog: "Tiefe unter Fläche / Skizzenebene" (the default; the depth counts from
+  the sketch plane or the picked face, never from the stock), "auf Fläche / Skizzenebene",
+  "angeklickt" ("Boden bei"), "durch das Teil" (the lowest point of the body plus "Durchbruch",
+  0.5 mm by default) and "Z-Wert" ("Boden Z", work Z like "Oberkante Z"). The old "Tiefe ab
+  Start" stays for operations that have it and is offered only there; such operations plan
+  exactly as before. A new depth below the plane reaches the plan as `plane_depth`
+  (`Flat::on_plane`: bottom = plane − depth).
+- **"Start"** comes second and is automatic: the stock top, and without a job (no stock) the
+  highest model top instead of a refusal.
+- **Picked heights on round edges.** "Boden bei" and "Oberkante bei" take an arc or a circle
+  edge (the rim of a hole or a boss) when it lies flat: three distinct points of it at one Z
+  (start, middle, end; for a full circle the click point is the third).
+- **A safe approach.** Every operation, the first after a tool change included, now goes up to
+  the highest height of the whole program first, then across to its first plunge point, then
+  down (`gcode` and `klartext` writers: `safe_height`, `entering`). Before, an operation moved
+  across at its own clearance height, which can lie below the clearance of another operation
+  and so below a higher part of the model.
+- **No cut into the table.** An operation whose lowest cutting point lies more than 1 mm (or its
+  "Durchbruch") plus the tool's point below the stock's bottom is refused on "Boden" when it is
+  applied and where the job is planned (`job::above_stock_floor`).
+- **Flute length.** A cut deeper into the stock than the tool's flutes are long is warned (not
+  refused) when it is applied and when the job's program is written (`job::flute_warnings`).
+- The operation rows and the dialog say "Boden … · Start …"; the help names the new fields and
+  rules.
+
+Rectangle and hole pattern keep their own depth fields for now.
+
 ## 0.58.0 — For SolidCraft 0.62: tools by name, own button words, no empty dialogs
 
 FCam needs SolidCraft 0.62 (`min_host_version`); older versions refuse the manifest's new entry

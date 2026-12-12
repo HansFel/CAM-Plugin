@@ -125,6 +125,8 @@ struct ParamsLite {
     start_offset: Option<f64>,
     end: Option<String>,
     top: Option<f64>,
+    end_z: Option<f64>,
+    breakthrough: Option<f64>,
 }
 
 fn op_lite(raw: &RawValue) -> Option<OpView> {
@@ -155,6 +157,8 @@ fn op_lite(raw: &RawValue) -> Option<OpView> {
             start_offset: p.start_offset,
             end: p.end.filter(|s| !s.is_empty()),
             top: p.top,
+            end_z: p.end_z,
+            breakthrough: p.breakthrough,
             kind: p.kind.clone(),
         },
         skip,

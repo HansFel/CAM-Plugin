@@ -3089,3 +3089,67 @@ mod rest_tests {
         assert!(run(&Tool::new(2, ToolKind::Drill, 4.0, 20.0), &params(1.5, 10.0)).is_err());
     }
 }
+
+/// Two drilling operations: T3 clearing 30 mm (as over a tall boss), then T2 whose own clearance
+/// is 10 mm. Both start at X10 Y10.
+fn two_clearances() -> Program {
+    let mut program = drill_program();
+    program.operations[0].coolant = false;
+    for m in &mut program.operations[0].path.moves {
+        if let Move::Rapid { to } = m
+            && (to.z - 10.0).abs() < 1e-9
+        {
+            to.z = 30.0;
+        }
+    }
+    let mut second = drill_program().operations[0].clone();
+    second.coolant = false;
+    second.tool.number = 2;
+    program.operations = vec![program.operations[0].clone(), second];
+    program
+}
+
+/// FCam 0.59.0: every operation, after a tool change too, is approached at the program's safe
+/// height (the highest point any of its moves reaches): straight up there, across to the first
+/// point, then straight down to the operation's own clearance. Before, after a tool change
+/// without a macro the tool went down to the next operation's clearance first and across there,
+/// which could be below what another operation had to clear.
+#[test]
+fn every_operation_is_approached_at_the_programs_safe_height() {
+    let program = two_clearances();
+    assert_eq!(crate::gcode::safe_height(&program), 30.0);
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    let after_change = "T2 M6\nG43 H2\nS3000 M3\nG0 Z30\nG0 X10 Y10\nG0 Z10\nG0 Z2";
+    assert!(text.contains(after_change), "{text}");
+    // The first operation's own clearance is the safe height: up, across, nothing more.
+    assert!(text.contains("T3 M6\nG43 H3\nS3000 M3\nG0 Z30\nG0 X10 Y10\nG0 Z2"), "{text}");
+    // No sideways rapid below the safe height before an operation's first cut.
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains("M6") {
+            let next_xy = lines[i..].iter().find(|x| x.starts_with("G0 X")).unwrap();
+            let before: Vec<&&str> = lines[i..].iter().take_while(|x| !x.starts_with("G0 X")).filter(|x| x.starts_with("G0 Z")).collect();
+            assert_eq!(before.last().map(|z| **z), Some("G0 Z30"), "across at {next_xy} not at the safe height:\n{text}");
+        }
+    }
+    assert!(readback(&text, &program, &Post::linuxcnc()).unwrap().within());
+    // The same tool twice: the second operation too goes up, across, down.
+    let mut same = program.clone();
+    same.operations[1].tool.number = 3;
+    let text = emit(&same, &Post::linuxcnc()).unwrap();
+    assert_eq!(text.matches("M6").count(), 1, "{text}");
+    assert_eq!(text.matches("G0 Z30\nG0 X10 Y10").count(), 2, "{text}");
+    assert!(text.contains("G0 Z30\nG0 X10 Y10\nG0 Z10\nG0 Z2"), "{text}");
+}
+
+/// The Heidenhain post approaches the same way.
+#[test]
+fn a_klartext_operation_is_approached_at_the_programs_safe_height() {
+    let program = two_clearances();
+    let post = Post::heidenhain();
+    let text = emit(&program, &post).unwrap();
+    let lines: Vec<&str> = text.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+    let at = lines.iter().position(|l| *l == "TOOL CALL 2 Z S3000").unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(&lines[at + 1..at + 4], ["L Z+30 R0 FMAX M3", "L X+10 Y+10 R0 FMAX", "L Z+10 R0 FMAX"], "{text}");
+    assert!(readback(&text, &program, &post).unwrap().within());
+}

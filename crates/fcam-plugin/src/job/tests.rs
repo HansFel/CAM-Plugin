@@ -1927,13 +1927,13 @@ fn plan_setup_keeps_skipped_operations_and_reports_a_failing_one_in_place() {
 
 #[test]
 fn op_detail_names_the_height_semantics_of_start_and_end() {
-    // UX-03: an operation with "Start bei"/"Ende bei" says what they mean, once.
+    // UX-03/H-01: an operation says where its bottom and its start are, once.
     let params = json!({"start": "stock", "end": "depth", "depth": 5.0});
     let summary = super::OpSummary::of(params.as_object().unwrap());
-    assert_eq!(summary.detail("sketch"), " · Start Rohteil-Oberkante → Ende 5 mm tiefer");
+    assert_eq!(summary.detail("sketch"), " · Boden 5 mm unter dem Start · Start Rohteil-Oberkante");
     let params = json!({"start": "value", "start_offset": 2.0, "top": 10.0, "end": "depth", "depth": 3.0});
     let summary = super::OpSummary::of(params.as_object().unwrap());
-    assert_eq!(summary.detail("sketch"), " · Start Z 10 → Ende Z 7 (3 mm tiefer)");
+    assert_eq!(summary.detail("sketch"), " · Boden Z 7 (3 mm unter dem Start) · Start Z 10");
     // Without start/end the plain depth stands, as before.
     let params = json!({"depth": 5.0, "stepdown": 2.5});
     let summary = super::OpSummary::of(params.as_object().unwrap());
@@ -2113,4 +2113,51 @@ fn the_seams_moves_match_the_posted_program_block_for_block_in_order() {
         }
         prev = *target;
     }
+}
+
+/// FCam 0.59.0: no operation cuts deeper under the stock's bottom than a breakthrough, in the
+/// dialog's run and when the job is planned (post, view): below lie the table and the vice.
+#[test]
+fn no_operation_cuts_into_the_table_under_the_stock() {
+    // The plate's box is the stock, Z0…25; the zero on its top, so the stock's bottom is work Z−25.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 40, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let contour =
+        |depth: f64| json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": depth, "stepdown": 5, "tool_number": 3});
+    // 1 mm into the board under the part is a cut through: allowed.
+    run_plate(&mut plate, "rect", contour(26.0)).unwrap();
+    // 2 mm is not: refused on the depth, with the heights in the reason, and nothing is added.
+    let e = run_plate(&mut plate, "rect", contour(27.0)).unwrap_err();
+    assert_eq!(e.field, "depth");
+    assert!(e.reason.contains("Z -27") && e.reason.contains("2 mm unter der Rohteil-Unterkante Z -25"), "{}", e.reason);
+    assert_eq!(plate.folder.job("Platte")["setups"][0]["operations"].as_array().unwrap().len(), 2);
+    // A drill may go its point further: T1 Ø5 has a 118° point of 1.5 mm.
+    run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "0, 0", "depth": 27.5, "tool_number": 1})).unwrap();
+    let e = run_plate(&mut plate, "hole-pattern", json!({"job": "Platte", "at": "0, 0", "depth": 28, "tool_number": 1})).unwrap_err();
+    assert_eq!(e.field, "depth", "{}", e.reason);
+    // An operation kept from before is refused where the job is planned, in its own place.
+    let mut job = plate.folder.job("Platte");
+    job["setups"][0]["operations"][1]["params"]["depth"] = json!(30);
+    plate.folder.storage.put_job("Platte", job);
+    let e = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap_err();
+    assert!(e.reason.contains("Bearbeitung 2") && e.reason.contains("unter der Rohteil-Unterkante"), "{}", e.reason);
+}
+
+#[test]
+fn a_cut_deeper_than_the_flutes_is_warned_not_refused() {
+    // The plate's stock Z0…25 with the zero on its top; T3 has 10 mm of flutes.
+    let mut plate = plate_job(json!({"zero": "model_box", "box_z": "max"}));
+    let mill = json!({"job": "Platte", "number": 3, "kind": "flat_endmill", "diameter": 6, "flute_length": 10, "feed": 600, "spindle_rpm": 12000});
+    run_plate(&mut plate, "tool", mill).unwrap();
+    let contour =
+        |depth: f64| json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": depth, "stepdown": 5, "tool_number": 3});
+    let out = run_plate(&mut plate, "rect", contour(10.0)).unwrap();
+    assert!(out.get("warnings").is_none(), "{:?}", out.get("warnings"));
+    let out = run_plate(&mut plate, "rect", contour(15.0)).unwrap();
+    let w = out["warnings"].to_string();
+    assert!(w.contains("T3 schneidet 15 mm tief") && w.contains("nur 10 mm lang"), "{w}");
+    // The job's program says it too, and is written all the same.
+    let out = run_plate(&mut plate, "job", json!({"job": "Platte", "kind": "post"})).unwrap();
+    assert!(out["warnings"].to_string().contains("T3 schneidet 15 mm tief"), "{}", out["warnings"]);
 }

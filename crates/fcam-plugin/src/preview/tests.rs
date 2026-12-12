@@ -256,7 +256,8 @@ fn a_refused_preview_leaves_the_record_as_it_was() {
     assert_eq!(e.field, "number");
     assert_eq!(host.storage.document, document, "a refused call changes nothing");
     assert_eq!(host.storage.writes, 0);
-    assert!(host.calls.is_empty(), "no host command ran: {:?}", host.calls);
+    // Only reads: the stock floor check (FCam 0.59.0) reads the model's box for the stock.
+    assert!(host.calls.iter().all(|(c, _)| c == "document.inspect"), "no host command that changes anything ran: {:?}", host.calls);
 }
 
 #[test]

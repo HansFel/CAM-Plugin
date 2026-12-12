@@ -16,7 +16,7 @@
 //! - The operation entries: the tool dropdown `tool`, narrowed to the tools that suit
 //!   ([`crate::toolchoice`], FCam 0.48.0); with "andere Nummer" which tool the typed number is in
 //!   the job (or that the job lacks it), as a hint on `tool_number`; a hint on `job` when the
-//!   design has no job of that name; and on the milling entries "Start … → Ende …" on „Ende bei“
+//!   design has no job of that name; and on the milling entries "Boden … · Start …" on „Boden“
 //!   ([`crate::heights::summary`], FCam 0.54), in work Z where the job alone gives the heights.
 //!
 //! The app's hook may not mark a field invalid, and its budget is small: 250 ms, 10 M fuel and 16
@@ -70,7 +70,7 @@ pub(crate) fn edits(entry: &str) -> bool {
 }
 
 /// A refusal as the app shows it: the reason after the dialog's name of the field at fault
-/// (`Feld „Tiefe bis“: …`). A failed host command, or a field the dialog doesn't have, keeps
+/// (`Feld „Boden bei“: …`). A failed host command, or a field the dialog doesn't have, keeps
 /// the reason alone.
 pub(crate) fn explain(entry: &str, e: &EntryError) -> String {
     if e.command.is_some() {
@@ -394,6 +394,17 @@ fn operation_fields(host: &mut dyn Host, entry: &str, values: &Map<String, Value
     }
     for (field, patch) in crate::toolchoice::dialog_fields(host, entry, values, found.as_ref()) {
         reply.insert(field, patch);
+    }
+    // "Boden" (FCam 0.59): "Tiefe ab Start" only for an operation made with it.
+    if crate::heights::ENTRIES.contains(&entry)
+        && let Some(all) = properties(entry).and_then(|p| {
+            p.get("end")?.get("oneOf")?.as_array().map(|o| o.iter().filter_map(|c| c["const"].as_str().map(str::to_owned)).collect::<Vec<_>>())
+        })
+    {
+        let choices = crate::heights::end_choices(&all, values.get("end").and_then(Value::as_str));
+        if choices.len() < all.len() {
+            reply.insert("end".to_owned(), json!({"choices": choices}));
+        }
     }
     // "Start … → Ende …" (FCam 0.54), on "Ende bei", or on "Start bei" of a chamfer, whose end
     // is greyed.

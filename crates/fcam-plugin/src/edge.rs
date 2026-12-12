@@ -102,7 +102,7 @@ pub(crate) fn sketch_edge(host: &mut dyn Host, input: EdgeInput) -> Result<Value
 /// [`sketch_edge`] before posting.
 pub(crate) fn sketch_edge_plan(host: &mut dyn Host, mut input: EdgeInput) -> Result<Planned, EntryError> {
     // "Start bei Fläche" and "Ende bei Fläche" are measured from the sketch plane (FCam 0.54).
-    if input.flat.top_offset.is_some() || input.flat.bottom_plane {
+    if input.flat.top_offset.is_some() || input.flat.bottom_plane || input.flat.plane_depth.is_some() {
         let zero = [input.zero_x, input.zero_y, input.zero_z];
         let (_, _, plane_z) = inspect_sketch(host, &input.sketch, zero)?;
         input.flat.on_plane(plane_z, input.zero_z)?;
@@ -112,7 +112,7 @@ pub(crate) fn sketch_edge_plan(host: &mut dyn Host, mut input: EdgeInput) -> Res
     match input.kind.unwrap_or(EdgeKind::Chamfer) {
         // A chamfer's depth comes from its width and the cone, so there is no bottom to pick.
         EdgeKind::Chamfer if input.flat.bottom_z.is_some() => {
-            Err(refuse(crate::selection::DEPTH_AT, "„Tiefe bis“ gilt nur für die Gravur; eine Fase ergibt sich aus ihrer Breite"))
+            Err(refuse(crate::selection::DEPTH_AT, "„Boden bei“ gilt nur für die Gravur; eine Fase ergibt sich aus ihrer Breite"))
         }
         EdgeKind::Chamfer => chamfer_plan(host, &input),
         EdgeKind::Engrave => {

@@ -65,6 +65,11 @@ struct Writer<'a> {
     radius: String,
     /// Whether a macro took the tool up in machine coordinates: across first, then down.
     raised: bool,
+    /// The program's safe height ([`crate::gcode::safe_height`]): every operation is approached
+    /// at it (FCam 0.59.0).
+    safe_z: f64,
+    /// Whether the next rapid is the operation's first.
+    entering: bool,
 }
 
 impl Writer<'_> {
@@ -143,8 +148,16 @@ impl Writer<'_> {
     fn rapid(&mut self, to: Vec3) -> Result<()> {
         // Up first when going up (and when nothing is known yet), down last when going down;
         // after a macro took the tool up in machine coordinates, across first.
+        let entering = std::mem::take(&mut self.entering);
         if self.pos.is_none() && std::mem::take(&mut self.raised) {
             self.line_to(to, true, false, None)?;
+            self.line_to(to, false, true, None)?;
+        } else if entering {
+            // An operation's approach (FCam 0.59.0): up to the program's safe height, across,
+            // then down, as in the G-code post.
+            let up = Vec3::new(to.x, to.y, self.safe_z.max(to.z));
+            self.line_to(up, false, true, None)?;
+            self.line_to(up, true, false, None)?;
             self.line_to(to, false, true, None)?;
         } else if self.pos.is_none_or(|p| to.z > p.z) {
             self.line_to(to, false, true, None)?;
@@ -227,6 +240,8 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         pending: Vec::new(),
         radius: "R0".into(),
         raised: false,
+        safe_z: crate::gcode::safe_height(program),
+        entering: false,
     };
     let raises = crate::check_macro("tool change macro", &program.tool_change_macro, post.language)?;
     crate::check_macro("park macro", &program.park_macro, post.language)?;
@@ -283,6 +298,7 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
             coolant = op.coolant;
         }
         crate::gcode::check_comp(op, post)?;
+        w.entering = true;
         let mut runs = op.path.comp.iter().peekable();
         let mut skip_to = 0usize;
         for (index, m) in op.path.moves.iter().enumerate() {

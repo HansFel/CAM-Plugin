@@ -1828,6 +1828,8 @@ pub(crate) struct OpSummary {
     pub(crate) start_offset: Option<f64>,
     pub(crate) end: Option<String>,
     pub(crate) top: Option<f64>,
+    pub(crate) end_z: Option<f64>,
+    pub(crate) breakthrough: Option<f64>,
     pub(crate) kind: Option<String>,
 }
 
@@ -1847,6 +1849,8 @@ impl OpSummary {
             start_offset: number("start_offset"),
             end: params.get("end").and_then(Value::as_str).map(str::to_owned).filter(|s| !s.is_empty()),
             top: number("top"),
+            end_z: number("end_z"),
+            breakthrough: number("breakthrough"),
             kind: params.get("kind").and_then(Value::as_str).map(str::to_owned),
         }
     }
@@ -1857,22 +1861,25 @@ impl OpSummary {
         let mut parts = Vec::new();
         // With "Start bei"/"Ende bei" the heights say the depth themselves, once.
         let heights = match (&self.start, &self.end) {
-            (Some(start), Some(end)) => crate::heights::summary_fields(
-                start,
-                self.start_offset.unwrap_or(0.0),
-                self.top,
-                end,
-                self.depth,
-                None,
-                entry == "sketch-edge" && self.kind.as_deref() != Some("engrave"),
-            ),
+            (Some(start), Some(end)) => crate::heights::Words {
+                start: start.clone(),
+                offset: self.start_offset.unwrap_or(0.0),
+                top: self.top,
+                end: end.clone(),
+                depth: self.depth,
+                end_z: self.end_z,
+                breakthrough: self.breakthrough,
+                stock_top: None,
+                chamfer: entry == "sketch-edge" && self.kind.as_deref() != Some("engrave"),
+            }
+            .line(),
             _ => None,
         };
         if self.top_picked {
             parts.push("Oberkante am Modell".to_owned());
         }
         if self.bottom_picked {
-            parts.push("Tiefe bis Modell".to_owned());
+            parts.push("Boden am Modell".to_owned());
         } else if heights.is_none()
             && let Some(d) = self.depth.filter(|d| *d > 0.0)
         {
@@ -2293,7 +2300,8 @@ pub(crate) struct PlannedOp {
 /// A whole setup as planned: the resolved zero and stock, and every operation's plan in order.
 pub(crate) struct PlannedSetup {
     pub(crate) zero: [f64; 3],
-    /// The stock resolved against the model as it is now, when the setup needs one.
+    /// The stock resolved against the model as it is now, when the setup needs one or an
+    /// operation was planned (the floor check, FCam 0.59.0).
     pub(crate) stock: Option<StockShape>,
     pub(crate) operations: Vec<PlannedOp>,
 }
@@ -2308,6 +2316,9 @@ pub(crate) fn plan_setup(host: &mut dyn Host, job: &JobFile, s: usize) -> Result
     let zero = zero::current_with(host, &setup.zero, stock.as_ref())?;
     let count = setup.operations.len();
     let mut operations = Vec::with_capacity(count);
+    // The stock the floor check holds every operation to, resolved once and only when needed
+    // (the model's box is not resolved above).
+    let mut floor_stock: Option<Option<StockShape>> = None;
     for (i, op) in setup.operations.iter().enumerate() {
         let number = i + 1;
         // A long job shows how far it is in the app's operations panel, and stops when cancelled
@@ -2330,11 +2341,98 @@ pub(crate) fn plan_setup(host: &mut dyn Host, job: &JobFile, s: usize) -> Result
             continue;
         }
         let mut params = op.params.clone();
+        let floor = match stock {
+            Some(shape) => Some(shape),
+            None => *floor_stock.get_or_insert_with(|| setup_stock(host, job, s).ok()),
+        };
         let result = fill(host, job, setup, zero, &op.entry, &crate::entry_keys(&op.entry), &mut params)
-            .and_then(|()| crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params));
+            .and_then(|()| crate::plan_entry(&mut Turned { host: &mut *host, turn: setup.frame() }, &op.entry, params))
+            .and_then(|planned| match &floor {
+                Some(shape) => above_stock_floor(&planned, &op.params, shape, zero, setup.frame()).map(|()| planned),
+                None => Ok(planned),
+            });
         operations.push(PlannedOp { result: Some(result), ..head });
     }
+    // The stock resolved for the floor check is the one the sheet and the view would resolve.
+    let stock = stock.or(floor_stock.flatten());
     Ok(PlannedSetup { zero, stock, operations })
+}
+
+/// How far below the stock's bottom a cut may reach without a breakthrough of its own (mm): a
+/// cut through the part into the board under it (FCam 0.59.0).
+pub(crate) const BELOW_STOCK: f64 = 1.0;
+
+/// Refuses a planned operation that cuts deeper below the stock's bottom than it may: into the
+/// table, the vice or the fixture (FCam 0.59.0). It may reach [`BELOW_STOCK`], or its own
+/// `breakthrough` when larger, and a drill also its point below that. `params` are the
+/// operation's fields as recorded; `zero` the setup's zero (model coordinates), `turn` its frame.
+/// The refusal names the field that sets the depth.
+pub(crate) fn above_stock_floor(
+    planned: &crate::Planned,
+    params: &Map<String, Value>,
+    stock: &StockShape,
+    zero: [f64; 3],
+    turn: Frame,
+) -> Result<(), EntryError> {
+    let floor = crate::sheet::stock_in_work(stock, zero, turn).0[2];
+    if !floor.is_finite() {
+        return Ok(());
+    }
+    let through = params.get("breakthrough").and_then(Value::as_f64).filter(|b| b.is_finite() && *b > 0.0).unwrap_or(0.0);
+    let base = BELOW_STOCK.max(through);
+    for o in &planned.program.operations {
+        let allowed = base + o.tool.point_length();
+        let lowest = o.path.points(SHEET_TOLERANCE).into_iter().filter(|(_, cutting)| *cutting).map(|(p, _)| p.z).fold(f64::INFINITY, f64::min);
+        if lowest.is_finite() && lowest < floor - allowed - 1e-6 {
+            let field = if params.contains_key("end") { "end" } else { "depth" };
+            return Err(refuse(
+                field,
+                format!(
+                    "fräst bis Z {}, {} mm unter der Rohteil-Unterkante Z {}; erlaubt sind {} mm (Durchbruch). Boden bzw. Tiefe prüfen: darunter liegen Tisch oder Spannmittel",
+                    mm(lowest),
+                    mm(floor - lowest),
+                    mm(floor),
+                    mm(allowed)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Warnings for cuts deeper into the stock than the tool's flutes are long (FCam 0.59.0): the
+/// shank would rub in the material. The depth counts from the stock's top (or the operation's
+/// highest cutting point, when lower) down to its lowest cutting point. A warning, not a refusal:
+/// a wall cut in a pocket that is open on its side is fine.
+pub(crate) fn flute_warnings(operations: &[fcam_core::Operation], stock: &StockShape, zero: [f64; 3], turn: Frame) -> Vec<String> {
+    let top = crate::sheet::stock_in_work(stock, zero, turn).1[2];
+    if !top.is_finite() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for o in operations {
+        let (low, high) = o
+            .path
+            .points(SHEET_TOLERANCE)
+            .into_iter()
+            .filter(|(_, cutting)| *cutting)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(l, h), (p, _)| (l.min(p.z), h.max(p.z)));
+        let depth = high.min(top) - low;
+        let flutes = o.tool.flute_length;
+        if depth.is_finite() && flutes > 0.0 && depth > flutes + 0.01 {
+            let line = format!(
+                "{}: T{} schneidet {} mm tief, seine Schneide ist nur {} mm lang; der Schaft reibt im Material: ein Werkzeug mit längerer Schneide wählen oder weniger tief fräsen",
+                o.name,
+                o.tool.number,
+                mm(depth),
+                mm(flutes)
+            );
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out
 }
 
 /// Posts every operation of setup `s` that isn't skipped as one program: each planned again
@@ -2420,6 +2518,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
     if operations.is_empty() {
         return Err(refuse("job", format!("`{}` im Job `{}` hat keine Bearbeitung, die nicht übersprungen ist", setup.name, job.name)));
     }
+    let flutes = shape.as_ref().map(|sh| flute_warnings(&operations, sh, zero, setup.frame())).unwrap_or_default();
     let mut program = Program { name: program_name(job, s), operations, work_offset: setup.work_offset, ..Default::default() };
     // On the setup's machine: within its travel, spindle and feed, in its ending and folder.
     let machine = match job.runs_on(setup) {
@@ -2450,6 +2549,9 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         None => None,
     };
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
+    if !flutes.is_empty() {
+        result["warnings"] = json!(flutes);
+    }
     let mut file = program_file(job, s);
     if let Some(ending) = machine.as_ref().and_then(|m| m.program_ending.as_deref()) {
         let stem = file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned();

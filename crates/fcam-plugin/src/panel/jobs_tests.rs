@@ -574,7 +574,7 @@ fn an_operation_row_shows_its_height_semantics_and_a_missing_tool() {
             _ => String::new(),
         }
     };
-    assert!(info("1 Rectangle contour").contains("Start Rohteil-Oberkante → Ende"), "{}", info("1 Rectangle contour"));
+    assert!(info("1 Rectangle contour").contains("Boden 5 mm unter dem Start · Start Rohteil-Oberkante"), "{}", info("1 Rectangle contour"));
     assert_eq!(state("2 Hole pattern"), "Missing T7");
     // The fast lite reading shows the same as the long one.
     let current = serde_json::to_vec(&app.storage.document).unwrap();

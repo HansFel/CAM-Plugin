@@ -571,9 +571,13 @@ pub(crate) fn top_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String
 
 /// A height picked in the selection field `key`: the model Z (in the setup's turned frame, as
 /// every reply) of the one picked horizontal planar face, straight horizontal model edge, vertex
-/// or sketch point. `None` when nothing is picked there. More than one pick, a slanted face or
-/// edge, a curved edge and anything else are refused on `key`; `what` names the height there.
+/// or sketch point, or of a horizontal arc or circle edge (FCam 0.59: the rim of a hole or a
+/// boss). `None` when nothing is picked there. More than one pick, a slanted face or edge, a
+/// curved edge not lying flat and anything else are refused on `key`; `what` names the height
+/// there.
 fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>, key: &str, what: &str) -> Result<Option<f64>, EntryError> {
+    // The click point of an edge is in the raw pick only.
+    let clicked = fields.get(key).and_then(Value::as_array).and_then(|a| a.first()).and_then(|r| point(r.get("point")));
     let Some(items) = given_at(host, entry, fields, key)? else { return Ok(None) };
     let [it] = items.as_slice() else {
         return Err(refuse(key, format!("für {what} genau eine Fläche, Kante oder einen Punkt wählen")));
@@ -597,16 +601,19 @@ fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>
                 .cloned()
                 .ok_or_else(|| refuse(key, format!("{body} hat keine Kante {index} mehr; neu auswählen")))?;
             let (Some(start), Some(end)) = (point(row.get("start")), point(row.get("end"))) else {
-                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
+                return Err(refuse(key, format!("die gewählte Kante nennt ihre Enden nicht; für {what} eine andere Kante oder die Fläche wählen")));
             };
             let along = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
             let chord = (along[0] * along[0] + along[1] * along[1] + along[2] * along[2]).sqrt();
             let length = row.get("length").and_then(Value::as_f64).unwrap_or(chord);
-            if !(chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0)) {
-                return Err(refuse(key, format!("die gewählte Kante ist nicht gerade; für {what} eine gerade Kante oder die Fläche wählen")));
-            }
-            if along[2].abs() > 1e-6 * chord.max(1.0) {
-                return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
+            let straight = chord > 1e-9 && (length - chord).abs() <= 1e-6 * length.max(1.0);
+            if straight {
+                if along[2].abs() > 1e-6 * chord.max(1.0) {
+                    return Err(refuse(key, format!("die gewählte Kante liegt nicht waagrecht; für {what} eine waagrechte Kante wählen")));
+                }
+            } else {
+                flat_curve(&start, &end, point(row.get("mid")), clicked, length)
+                    .map_err(|why| refuse(key, format!("{why}; für {what} eine waagrechte Kante oder die Fläche wählen")))?;
             }
             start[2]
         }
@@ -616,6 +623,26 @@ fn height_pick(host: &mut dyn Host, entry: &str, fields: &mut Map<String, Value>
         return Err(refuse(key, "die gewählte Höhe ist keine Zahl"));
     }
     Ok(Some(z))
+}
+
+/// Whether a curved edge (an arc or a circle) lies flat: three distinct points on it at one Z. A
+/// circle is planar and three distinct points of it are never on one line, so they span its plane:
+/// equal heights mean that plane is horizontal. An open arc has its start, middle and end; a full
+/// circle (start = end) has only two of its own, so the point it was clicked at is the third.
+fn flat_curve(start: &[f64; 3], end: &[f64; 3], mid: Option<[f64; 3]>, clicked: Option<[f64; 3]>, length: f64) -> Result<(), &'static str> {
+    let tol = 1e-6 * length.max(1.0);
+    let apart = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() > 1e-3 * length.max(1.0);
+    let mid = mid.ok_or("die gewählte Kante nennt ihre Mitte nicht")?;
+    let level = |p: &[f64; 3], within: f64| (p[2] - start[2]).abs() <= within;
+    if apart(start, end) {
+        return if level(&mid, tol) && level(end, tol) { Ok(()) } else { Err("die gewählte gebogene Kante liegt nicht waagrecht") };
+    }
+    // A circle: the click may be a little off the rim, so it is held to a looser height.
+    let c = clicked.ok_or("der gewählte Kreis nennt keinen Klickpunkt")?;
+    if !(apart(&c, start) && apart(&c, &mid)) {
+        return Err("der Kreis wurde zu nah an seinem Anfang oder seiner Mitte angeklickt; ihn an anderer Stelle anklicken");
+    }
+    if level(&mid, tol) && level(&c, 0.01) { Ok(()) } else { Err("der gewählte Kreis liegt nicht waagrecht") }
 }
 
 /// Where an open contour's cut begins, from the selection field [`START_AT`]: the point an edge

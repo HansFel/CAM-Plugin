@@ -314,7 +314,7 @@ fn the_setup_dialog_marks_what_the_entry_would_refuse() {
 #[test]
 fn a_refusal_names_the_field_by_its_title() {
     use crate::{explain, refuse};
-    assert_eq!(explain("sketch", &refuse("depth_at", "nicht waagrecht")), "Feld „Tiefe bis“: nicht waagrecht");
+    assert_eq!(explain("sketch", &refuse("depth_at", "nicht waagrecht")), "Feld „Boden bei“: nicht waagrecht");
     assert_eq!(explain("setup", &refuse("remove", "x")), "Feld „Aufspannung entfernen“: x");
     assert_eq!(explain("setup", &refuse("params", "x")), "x", "a field the dialog lacks");
     assert_eq!(explain("setup", &EntryError::host("model.faces", "weg")), "weg", "a failed command");
@@ -364,25 +364,38 @@ fn the_operation_dialog_says_where_the_cut_starts_and_ends() {
     };
     assert_eq!(
         line(&mut host, "sketch", "end", job(json!({"start": "stock", "start_offset": 0.5, "end": "depth", "depth": 3}))).as_deref(),
-        Some("Start Z 2,5 (Rohteil-Oberkante +0,5) → Ende Z -0,5 (3 mm tiefer)")
+        Some("Boden Z -0,5 (3 mm unter dem Start) · Start Z 2,5 (Rohteil-Oberkante +0,5)")
     );
     assert_eq!(
         line(&mut host, "model-face", "end", job(json!({"start": "face", "start_offset": -1, "end": "pick"}))).as_deref(),
-        Some("Start Fläche / Skizzenebene -1 → Ende angeklickte Höhe")
+        Some("Boden angeklickte Höhe · Start Fläche / Skizzenebene -1")
     );
     assert_eq!(
         line(&mut host, "sketch-slot", "end", job(json!({"start": "value", "top": 4, "end": "depth"}))).as_deref(),
-        Some("Start Z 4 → Ende Tiefe fehlt")
+        Some("Boden Tiefe fehlt · Start Z 4")
     );
-    // A chamfer's end is greyed: the line is on "Start bei".
+    // A chamfer's end is greyed: the line is on "Start".
     assert_eq!(
         line(&mut host, "sketch-edge", "start", job(json!({"kind": "chamfer", "start": "body", "end": "depth"}))).as_deref(),
-        Some("Start Körper-Oberkante → Ende aus der Fasenbreite")
+        Some("Boden aus der Fasenbreite · Start Körper-Oberkante")
     );
     // Without a job the stock is unknown.
     assert_eq!(
         line(&mut host, "sketch", "end", json!({"start": "stock", "end": "depth", "depth": 2})).as_deref(),
-        Some("Start Rohteil-Oberkante → Ende 2 mm tiefer")
+        Some("Boden 2 mm unter dem Start · Start Rohteil-Oberkante")
+    );
+    // The new choices: depth under the face, through the part, a Z value.
+    assert_eq!(
+        line(&mut host, "sketch", "end", job(json!({"start": "stock", "end": "below", "depth": 2}))).as_deref(),
+        Some("Boden 2 mm unter Fläche / Skizzenebene · Start Z 2 (Rohteil-Oberkante)")
+    );
+    assert_eq!(
+        line(&mut host, "sketch", "end", job(json!({"start": "stock", "end": "through", "breakthrough": 0.5}))).as_deref(),
+        Some("Boden durch das Teil + 0,5 mm · Start Z 2 (Rohteil-Oberkante)")
+    );
+    assert_eq!(
+        line(&mut host, "sketch", "end", job(json!({"start": "stock", "end": "value", "end_z": -3}))).as_deref(),
+        Some("Boden Z -3 · Start Z 2 (Rohteil-Oberkante)")
     );
     // Other entries, and a call without `start`: no line.
     assert!(line(&mut host, "rect", "end", job(json!({"start": "stock", "end": "depth"}))).is_none());

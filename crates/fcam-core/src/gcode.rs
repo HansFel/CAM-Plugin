@@ -100,6 +100,11 @@ struct Writer<'a> {
     /// Whether a macro took the tool up in machine coordinates: the next rapid goes across in X
     /// and Y first and comes down last (FCam 0.49.0).
     raised: bool,
+    /// The program's safe height: the highest Z any of its moves reaches (work Z, mm). Every
+    /// operation is approached at it (FCam 0.59.0, [`safe_height`]).
+    safe_z: f64,
+    /// Whether the next rapid is the operation's first: the approach (see `rapid`).
+    entering: bool,
 }
 
 impl Writer<'_> {
@@ -191,9 +196,19 @@ impl Writer<'_> {
     }
 
     fn rapid(&mut self, to: Vec3) {
+        let entering = std::mem::take(&mut self.entering);
         // Above everything after a macro: across first, then down.
         if self.pos.is_none() && std::mem::take(&mut self.raised) {
             self.linear(0, to, true, false, None);
+            self.linear(0, to, false, true, None);
+        } else if entering {
+            // An operation's approach, after a tool change too (FCam 0.59.0): straight up to the
+            // program's safe height, across to the first point there, then straight down to it.
+            // Without a macro the machine's Z after the change is unknown, and the operation's
+            // own clearance may lie below another operation's or the part's highest point.
+            let up = Vec3::new(to.x, to.y, self.safe_z.max(to.z));
+            self.linear(0, up, false, true, None);
+            self.linear(0, up, true, false, None);
             self.linear(0, to, false, true, None);
         } else if self.pos.is_none_or(|p| to.z > p.z) {
             // At program start or after a tool change the machine position is unknown:
@@ -357,6 +372,14 @@ fn cycle_start(c: &DrillCycle, moves: &[Move], from: Option<Vec3>) -> Option<f64
     ((lowest - c.bottom).abs() <= 1e-9 && (last.z - z0).abs() <= 1e-9).then_some(z0)
 }
 
+/// The program's safe height (work Z, mm): the highest point any move of any operation goes to,
+/// which is at least every operation's clearance. Each operation is approached at it: up there
+/// first, across, then down (FCam 0.59.0), so the way in never runs below a height the program
+/// uses to clear the part elsewhere.
+pub fn safe_height(program: &Program) -> f64 {
+    program.operations.iter().flat_map(|op| op.path.moves.iter()).filter_map(Move::target).map(|p| p.z).fold(f64::NEG_INFINITY, f64::max)
+}
+
 /// Writes `program` for the controller `post` describes.
 pub fn emit(program: &Program, post: &Post) -> Result<String> {
     post.validate()?;
@@ -382,6 +405,8 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         feed: None,
         prefix: None,
         raised: false,
+        safe_z: safe_height(program),
+        entering: false,
     };
     let offset = program.work_offset.unwrap_or(1);
     // A post that leaves the offset to the operator can only mean the first one.
@@ -449,6 +474,7 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
             coolant = op.coolant;
         }
         w.reset();
+        w.entering = true;
         check_comp(op, post)?;
         let mut runs = op.path.comp.iter().peekable();
         // Tapped holes are always written as their cycle; drilled ones when the post has canned cycles.

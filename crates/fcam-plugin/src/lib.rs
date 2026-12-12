@@ -740,6 +740,17 @@ fn in_job(host: &mut dyn Host, entry: &str, name: &str, change: Change, params: 
     let mut fields = recorded.clone();
     job::fill(host, &job, &job.setups[s], zero, entry, &entry_keys(entry), &mut fields)?;
     let mut planned = plan_entry(&mut turn::Turned { host: &mut *host, turn: job.setups[s].frame() }, entry, fields)?;
+    // Never deeper under the stock than a breakthrough (FCam 0.59.0), as the job plans it too.
+    if let Ok(stock) = job::setup_stock(host, &job, s) {
+        job::above_stock_floor(&planned, &recorded, &stock, zero, job.setups[s].frame())?;
+        // Deeper than the flutes: said, not refused.
+        let flutes = job::flute_warnings(&planned.program.operations, &stock, zero, job.setups[s].frame());
+        if !flutes.is_empty() {
+            let mut all: Vec<Value> = planned.extra.get("warnings").and_then(Value::as_array).cloned().unwrap_or_default();
+            all.extend(flutes.into_iter().map(Value::from));
+            planned.extra.insert("warnings".into(), Value::Array(all));
+        }
+    }
     planned.program.work_offset = job.setups[s].work_offset;
     let op_name = planned.program.name.clone();
     let mut result = post_planned(planned)?;
@@ -1531,6 +1542,7 @@ const FLAT_KEYS: &[&str] = &[
     "top",
     "top_z",
     "top_offset",
+    "plane_depth",
     "depth",
     "bottom_z",
     "bottom_plane",
@@ -1569,14 +1581,18 @@ struct Flat {
     /// pick; it wins over `top` ([`Flat::resolve_top`]).
     #[serde(default)]
     top_z: Option<f64>,
-    /// The top this far above the operation's own plane (mm), from "Start bei Fläche"
+    /// The top this far above the operation's own plane (mm), from "Start: Fläche / Skizzenebene"
     /// ([`heights`]); it wins over `top` ([`Flat::on_plane`]).
     #[serde(default)]
     top_offset: Option<f64>,
-    /// The cut ends on the operation's own plane, from "Ende bei Fläche" ([`heights`]); it wins
+    /// The cut ends on the operation's own plane, from "Boden: auf Fläche / Skizzenebene" ([`heights`]); it wins
     /// over `depth` and `bottom_z` ([`Flat::on_plane`]).
     #[serde(default)]
     bottom_plane: bool,
+    /// The cut ends this far below the operation's own plane (mm), from "Boden: Tiefe unter
+    /// Fläche / Skizzenebene" ([`heights`], FCam 0.59); it wins over `depth` and `bottom_z`.
+    #[serde(default)]
+    plane_depth: Option<f64>,
     /// How deep below `top` (mm, positive). Not needed when `bottom_z` is given.
     #[serde(default)]
     depth: f64,
@@ -1652,6 +1668,12 @@ impl Flat {
         if std::mem::take(&mut self.bottom_plane) {
             self.bottom_z = Some(plane + zero_z);
         }
+        if let Some(depth) = self.plane_depth.take() {
+            if !(depth.is_finite() && depth > 0.0) {
+                return Err(refuse("depth", "die Tiefe unter Fläche / Skizzenebene ist größer als 0 mm"));
+            }
+            self.bottom_z = Some(plane - depth + zero_z);
+        }
         Ok(())
     }
 
@@ -1681,7 +1703,7 @@ impl Flat {
         if self.top_z.is_some() {
             return Err(refuse(selection::TOP_AT, "diese Bearbeitung nimmt keine am Modell gewählte Oberkante; „Oberkante Z“ eingeben"));
         }
-        if self.top_offset.is_some() || self.bottom_plane {
+        if self.top_offset.is_some() || self.bottom_plane || self.plane_depth.is_some() {
             return Err(refuse("start", "diese Bearbeitung hat keine eigene Fläche; Oberkante und Tiefe als Zahl eingeben"));
         }
         let top = self.top.unwrap_or(default_top);
