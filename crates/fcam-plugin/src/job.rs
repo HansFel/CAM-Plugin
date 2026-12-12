@@ -106,6 +106,10 @@ pub(crate) struct Setup {
     /// 1 to 6 for G54 to G59; none: the post's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) work_offset: Option<u8>,
+    /// How its program approaches each operation (FCam 0.60.0); none: as its machine says, or
+    /// the program's highest move without one ([`approach_of`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) approach: Option<fcam_core::Approach>,
     /// Coolant for the operations that do not say (FCam up to 0.12 asked it per setup).
     #[serde(default)]
     pub(crate) coolant: bool,
@@ -399,6 +403,7 @@ fn parse(bytes: &[u8], path: &str) -> Result<JobFile, EntryError> {
             post: old.setup.post,
             machine: None,
             work_offset: old.setup.work_offset,
+            approach: None,
             coolant: old.setup.coolant,
             orientation: Orientation::PlusZ,
             x_axis: None,
@@ -776,6 +781,14 @@ pub(crate) struct SetupInput {
     /// 1 to 6 for G54 to G59; 0: none, the control's active one. Omitted: keep an existing
     /// setup's value; a new setup gets G54.
     work_offset: Option<u8>,
+    /// How each operation is approached (FCam 0.60.0): `machine` (as the machine says),
+    /// `program` (the program's highest move), `height` (`approach_z`) or `machine_zero`
+    /// (`G53 G0 Z0`). Omitted: unchanged (a new setup: as the machine says).
+    #[serde(default)]
+    approach: Option<String>,
+    /// The safe height for `approach: height` (work Z, mm).
+    #[serde(default)]
+    approach_z: Option<f64>,
     /// Coolant for operations that do not say; none: unchanged (a new setup: off).
     #[serde(default)]
     coolant: Option<bool>,
@@ -923,6 +936,7 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 Some(n) => Some(n),
                 None => Some(NEW_WORK_OFFSET),
             },
+            approach: approach_input(&input, None)?,
             coolant: input.coolant.unwrap_or(false),
             orientation: frame.tool,
             x_axis: frame.x,
@@ -1033,12 +1047,14 @@ pub(crate) fn setup(host: &mut dyn Host, input: SetupInput) -> Result<Value, Ent
                 None => Some(NEW_WORK_OFFSET),
             },
         };
+        let approach = approach_input(&input, found.and_then(|i| job.setups.get(i)).and_then(|s| s.approach))?;
         let setup = Setup {
             name: name.clone(),
             zero: was_zero.unwrap_or_default(),
             post,
             machine,
             work_offset,
+            approach,
             coolant,
             orientation: frame.tool,
             x_axis: frame.x,
@@ -2435,6 +2451,83 @@ pub(crate) fn flute_warnings(operations: &[fcam_core::Operation], stock: &StockS
     out
 }
 
+/// The approach of the setup's program: its own, else its machine's, else the program's highest
+/// move (FCam 0.60.0).
+pub(crate) fn approach_of(setup: &Setup, machine: Option<&crate::machines::MachineEntry>) -> fcam_core::Approach {
+    setup.approach.or_else(|| machine.map(|m| m.machine.approach)).unwrap_or_default()
+}
+
+/// The approach the `setup` or `machine` form gives (`approach`, `approach_z`); `keep` when the
+/// form leaves it out. `machine` (follow the machine) is none.
+pub(crate) fn approach_choice(
+    choice: Option<&str>,
+    z: Option<f64>,
+    keep: Option<fcam_core::Approach>,
+    follow: bool,
+) -> Result<Option<fcam_core::Approach>, EntryError> {
+    use fcam_core::Approach;
+    Ok(match choice.map(str::trim).filter(|c| !c.is_empty()) {
+        None => keep,
+        Some("machine") if follow => None,
+        Some("program") => Some(Approach::Program),
+        Some("machine_zero") => Some(Approach::MachineZero),
+        Some("height") => {
+            let z = z.filter(|z| z.is_finite()).ok_or_else(|| refuse("approach_z", "„Sicherheitshöhe Z“ eingeben (Z im Werkstück-Nullpunkt)"))?;
+            Some(Approach::Height { z })
+        }
+        Some(other) => {
+            let also = if follow { "machine, " } else { "" };
+            return Err(refuse("approach", format!("`{other}` gibt es nicht; {also}program, height oder machine_zero")));
+        }
+    })
+}
+
+fn approach_input(input: &SetupInput, keep: Option<fcam_core::Approach>) -> Result<Option<fcam_core::Approach>, EntryError> {
+    approach_choice(input.approach.as_deref(), input.approach_z, keep, true)
+}
+
+/// The form fields of an approach: its choice and, for a fixed height, the height.
+pub(crate) fn approach_form(approach: Option<fcam_core::Approach>) -> (&'static str, Option<f64>) {
+    use fcam_core::Approach;
+    match approach {
+        None => ("machine", None),
+        Some(Approach::Program) => ("program", None),
+        Some(Approach::Height { z }) => ("height", Some(z)),
+        Some(Approach::MachineZero) => ("machine_zero", None),
+    }
+}
+
+/// The approach in words, for the setup sheet; `safe` is the program's highest move (work Z).
+fn approach_label(approach: fcam_core::Approach, safe: f64) -> String {
+    use fcam_core::Approach;
+    match approach {
+        Approach::Program => format!("über Z {} (höchster Punkt des Programms), dann quer, dann hinunter", mm(safe)),
+        Approach::Height { z } => format!("über Z {} (Sicherheitshöhe), dann quer, dann hinunter", mm(z)),
+        Approach::MachineZero => "G53 G0 Z0 (Maschine ganz oben), dann quer, dann hinunter".to_owned(),
+    }
+}
+
+/// Refuses an approach the program cannot keep, by its field, before the post would: a fixed
+/// height below the program's highest move, `G53` for Heidenhain.
+pub(crate) fn check_approach(approach: fcam_core::Approach, safe: f64, post: &str, setup: &str) -> Result<(), EntryError> {
+    use fcam_core::Approach;
+    match approach {
+        Approach::Height { z } if z < safe - 1e-9 => Err(refuse(
+            "approach_z",
+            format!(
+                "die Sicherheitshöhe Z {} von `{setup}` liegt unter der höchsten Bewegung des Programms Z {}: höher wählen oder „höchster Punkt des Programms“",
+                mm(z),
+                mm(safe)
+            ),
+        )),
+        Approach::MachineZero if Post::builtin(post).is_some_and(|p| p.language == fcam_core::Language::Klartext) => Err(refuse(
+            "approach",
+            format!("`{setup}` schreibt Heidenhain-Klartext, das kein G53 kennt: „höchster Punkt des Programms“ oder „Sicherheitshöhe Z“ wählen"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Posts every operation of setup `s` that isn't skipped as one program: each planned again
 /// against the current model, in order, with a tool change wherever the tool changes.
 pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<Value, EntryError> {
@@ -2548,6 +2641,11 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         }
         None => None,
     };
+    // Where each operation is approached: the setup's choice, else its machine's (FCam 0.60.0).
+    let approach = approach_of(setup, machine.as_ref());
+    let safe = fcam_core::safe_height(&program);
+    check_approach(approach, safe, &setup.post, &setup.name)?;
+    program.approach = approach;
     let mut result = as_lines(post_program(program, &setup.post, canned.map(|(c, _)| c))?);
     if !flutes.is_empty() {
         result["warnings"] = json!(flutes);
@@ -2592,6 +2690,7 @@ pub(crate) fn post_job(host: &mut dyn Host, job: &JobFile, s: usize) -> Result<V
         program_file: &file,
         control: post_label(&setup.post),
         work_offset: setup.work_offset.map_or_else(|| "Nullpunktspeicher der Steuerung".to_owned(), |n| format!("G{}", 53 + u32::from(n))),
+        approach: approach_label(approach, safe),
         orientation: setup.frame(),
         zero,
         zero_note: zero_note(&setup.zero),
@@ -2970,6 +3069,11 @@ pub(crate) fn setup_form(job: &str, setup: &Setup) -> Value {
         form.insert("machine".into(), json!(machine));
     }
     form.insert("work_offset".into(), json!(setup.work_offset.unwrap_or(0)));
+    let (approach, approach_z) = approach_form(setup.approach);
+    form.insert("approach".into(), json!(approach));
+    if let Some(z) = approach_z {
+        form.insert("approach_z".into(), json!(z));
+    }
     form.insert("coolant".into(), json!(setup.coolant));
     form.insert("orientation".into(), json!(setup.orientation));
     form.insert("x_axis".into(), setup.x_axis.map_or(json!(X_AXIS_AUTO), |x| json!(x)));

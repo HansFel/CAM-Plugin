@@ -3153,3 +3153,43 @@ fn a_klartext_operation_is_approached_at_the_programs_safe_height() {
     assert_eq!(&lines[at + 1..at + 4], ["L Z+30 R0 FMAX M3", "L X+10 Y+10 R0 FMAX", "L Z+10 R0 FMAX"], "{text}");
     assert!(readback(&text, &program, &post).unwrap().within());
 }
+
+/// FCam 0.60.0: a fixed safe height replaces the program's highest move as the approach height,
+/// and is refused below it.
+#[test]
+fn a_fixed_safe_height_is_where_every_operation_is_approached() {
+    let mut program = two_clearances();
+    program.approach = crate::Approach::Height { z: 50.0 };
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    assert!(text.contains("T2 M6\nG43 H2\nS3000 M3\nG0 Z50\nG0 X10 Y10\nG0 Z10\nG0 Z2"), "{text}");
+    assert!(!text.contains("G0 Z30\nG0 X10"), "{text}");
+    assert!(readback(&text, &program, &Post::linuxcnc()).unwrap().within());
+    let klartext = emit(&program, &Post::heidenhain()).unwrap();
+    assert!(klartext.contains("L Z+50 R0 FMAX"), "{klartext}");
+    // Below the highest move (Z30): refused, for both languages.
+    program.approach = crate::Approach::Height { z: 20.0 };
+    let e = emit(&program, &Post::linuxcnc()).unwrap_err().to_string();
+    assert!(e.contains("Z20") && e.contains("Z30"), "{e}");
+    assert!(emit(&program, &Post::heidenhain()).is_err());
+}
+
+/// FCam 0.60.0: `G53 G0 Z0` before every operation, then across, then down; the work Z up there
+/// is unknown, so the way down states it. Heidenhain has no G53 and refuses it.
+#[test]
+fn the_machine_zero_approach_goes_up_in_machine_coordinates() {
+    let mut program = two_clearances();
+    program.approach = crate::Approach::MachineZero;
+    let text = emit(&program, &Post::linuxcnc()).unwrap();
+    assert!(text.contains("T2 M6\nG43 H2\nS3000 M3\nG53 G0 Z0\nG0 X10 Y10\nG0 Z10\nG0 Z2"), "{text}");
+    assert_eq!(text.matches("G53 G0 Z0").count(), 2, "{text}");
+    // The same tool twice: Z is stated again after it, even where it was the same before.
+    let mut same = program.clone();
+    same.operations[1].tool.number = 3;
+    let text = emit(&same, &Post::linuxcnc()).unwrap();
+    assert_eq!(text.matches("G53 G0 Z0\nG0 X10 Y10\nG0 Z").count(), 2, "{text}");
+    assert!(readback(&text, &same, &Post::linuxcnc()).unwrap().within());
+    // A post with padded codes pads it too.
+    let fanuc = emit(&program, &Post::fanuc()).unwrap();
+    assert!(fanuc.contains("G53 G00 Z0") || fanuc.contains("G53 G0 Z0"), "{fanuc}");
+    assert!(emit(&program, &Post::heidenhain()).unwrap_err().to_string().contains("G53"));
+}

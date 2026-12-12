@@ -240,7 +240,14 @@ pub fn emit(program: &Program, post: &Post) -> Result<String> {
         pending: Vec::new(),
         radius: "R0".into(),
         raised: false,
-        safe_z: crate::gcode::safe_height(program),
+        safe_z: match program.approach {
+            crate::gcode::Approach::MachineZero => {
+                return Err(crate::CamError::Invalid(
+                    "Heidenhain Klartext has no G53: approach at the program's highest move or a fixed safe height, or move up in the tool change macro (M91/M92)".into(),
+                ));
+            }
+            a => a.height(program)?,
+        },
         entering: false,
     };
     let raises = crate::check_macro("tool change macro", &program.tool_change_macro, post.language)?;

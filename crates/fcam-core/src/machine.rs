@@ -124,6 +124,10 @@ pub struct Machine {
     /// position (`G53 G0 Z0`, `G53 G0 X500 Y-200`). Empty: the program ends where it is.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub park_macro: Vec<String>,
+    /// How its programs approach each operation by default (FCam 0.60.0); a setup may choose
+    /// its own. See [`crate::Approach`].
+    #[serde(default, skip_serializing_if = "crate::Approach::is_program")]
+    pub approach: crate::Approach,
 }
 
 /// Something a cut asks of a machine that it does not give.
@@ -166,6 +170,7 @@ impl Machine {
             torch: None,
             tool_change_macro: Vec::new(),
             park_macro: Vec::new(),
+            approach: crate::Approach::Program,
         }
     }
 

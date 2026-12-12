@@ -42,7 +42,7 @@ pub use area::{AreaFacing, FaceArea, Island, Keepout, face_area};
 pub use check::verify;
 pub use comp::{ARC_ROOM, CompArc, CompParams, Compensation, ENTRY_DIAMETERS, contour_compensated};
 pub use cutting::{CuttingData, Load, MATERIALS, SPINDLE_EFFICIENCY, Speeds, chip_thinning, cutting_force, load, valid_material};
-pub use gcode::{Operation, Program, emit, parse, parse_lines, work_offset_code};
+pub use gcode::{Approach, Operation, Program, emit, parse, parse_lines, safe_height, work_offset_code};
 pub use helix::{HelixParams, ThreadParams, helical_bore, thread_mill};
 pub use lead::{Lead, Leads};
 pub use machine::{MAX_MACHINE_NAME, Machine, MachineKind, Overload, RotaryAxis, Torch, reach};

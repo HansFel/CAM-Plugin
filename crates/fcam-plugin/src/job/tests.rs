@@ -2236,3 +2236,45 @@ fn a_rectangle_from_before_plans_as_it_did_when_its_form_is_applied_again() {
     crate::heights::legacy_choices("hole-pattern", &mut params);
     assert_eq!(Value::Object(params), json!({"top": 3.0, "depth": 4.0, "start": "value", "end": "depth"}));
 }
+
+/// FCam 0.60.0: the approach height comes from the machine and each setup may choose its own.
+#[test]
+fn the_approach_height_comes_from_the_machine_unless_the_setup_chooses() {
+    let mut folder = platte();
+    run(&mut folder, "rect", with(rect(), json!({"job": "Platte"}))).unwrap();
+    let gcode = |folder: &mut Folder| {
+        let posted = run(folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
+        posted["gcode"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_owned()).collect::<Vec<_>>().join("\n")
+    };
+    // Without a machine: the program's highest move (the clearance, Z10).
+    let plain = gcode(&mut folder);
+    assert!(!plain.contains("G53") && plain.contains("G0 Z10\nG0 X"), "{plain}");
+    // The machine says G53 G0 Z0: every operation comes from up there.
+    a_machine(&mut folder, "Routron", "linuxcnc", 300.0);
+    run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"})).unwrap();
+    let mut routron = crate::job::machine_named(&mut folder, "Routron").map(|e| crate::machines::form(&e)).unwrap();
+    assert_eq!(routron["approach"], "program");
+    routron["approach"] = json!("machine_zero");
+    run(&mut folder, "machine", routron.clone()).unwrap();
+    let out = gcode(&mut folder);
+    assert!(out.contains("G53 G0 Z0\nG0 X"), "{out}");
+    // The setup opens with "wie die Maschine" and may choose a fixed height instead.
+    let overview = run(&mut folder, "overview", json!({"data": true})).unwrap();
+    assert_eq!(overview["data"]["jobs"][0]["setups"][0]["form"]["approach"], "machine", "{overview}");
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "height", "approach_z": 40})).unwrap();
+    let out = gcode(&mut folder);
+    assert!(!out.contains("G53") && out.contains("G0 Z40\nG0 X"), "{out}");
+    // Below the program's highest move: refused on the height, naming both.
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "height", "approach_z": 5})).unwrap();
+    let e = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap_err();
+    assert_eq!(e.field, "approach_z");
+    assert!(e.reason.contains("Z 5") && e.reason.contains("Z 10"), "{}", e.reason);
+    // A height needs its value; a change without the field keeps the setup's choice.
+    assert_eq!(run(&mut folder, "setup", json!({"job": "Platte", "approach": "height"})).unwrap_err().field, "approach_z");
+    run(&mut folder, "setup", json!({"job": "Platte", "approach": "machine"})).unwrap();
+    run(&mut folder, "setup", json!({"job": "Platte", "coolant": true})).unwrap();
+    assert!(gcode(&mut folder).contains("G53 G0 Z0\nG0 X"));
+    // Heidenhain has no G53: the machine refuses it.
+    routron["post"] = json!("heidenhain");
+    assert_eq!(run(&mut folder, "machine", routron).unwrap_err().field, "approach");
+}

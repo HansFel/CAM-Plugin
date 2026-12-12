@@ -66,6 +66,7 @@ fn sheet<'a>(tools: Vec<&'a Tool>, readback: &'a serde_json::Value) -> Sheet<'a>
         program_file: "Platte.ngc",
         control: "LinuxCNC",
         work_offset: "G54".into(),
+        approach: "über Z 10 (höchster Punkt des Programms), dann quer, dann hinunter".to_owned(),
         orientation: Orientation::PlusZ.into(),
         zero: [0.0, 0.0, 10.0],
         zero_note: " (Modellkasten X min Y min Z max)".into(),
@@ -101,6 +102,7 @@ fn the_page_says_where_the_zero_is_on_the_stock_and_lists_tools_and_operations()
     let page = html(&sheet(vec![&t1], &readback));
     assert!(page.starts_with("<!doctype html>"));
     assert!(!page.contains("<script") && !page.contains("http"), "self-contained");
+    assert!(page.contains("Anfahrt") && page.contains("über Z 10 (höchster Punkt des Programms)"), "{page}");
     // The zero on the top corner X− Y− of the 80 × 60 × 10 box.
     assert!(page.contains("80 × 60 × 10 mm"), "{page}");
     assert!(page.contains("X 0 von der Kante X−, 80 bis zur Kante X+"), "{page}");

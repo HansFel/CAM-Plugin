@@ -39,6 +39,8 @@ pub(crate) struct Sheet<'a> {
     pub(crate) control: &'a str,
     /// `G54` … or the control's own offset.
     pub(crate) work_offset: String,
+    /// How each operation is approached, in words (FCam 0.60.0).
+    pub(crate) approach: String,
     pub(crate) orientation: Frame,
     /// The zero in model coordinates, and how it was found (the tree's note).
     pub(crate) zero: [f64; 3],
@@ -223,6 +225,7 @@ pub(crate) fn html(sheet: &Sheet) -> String {
     };
     row(&mut h, "Steuerung", &escape(sheet.control));
     row(&mut h, "Nullpunktspeicher", &escape(&sheet.work_offset));
+    row(&mut h, "Anfahrt", &escape(&sheet.approach));
     row(&mut h, "Teil liegt", &escape(&sheet.orientation.label()));
     let [x, y, z] = sheet.zero;
     row(&mut h, "Nullpunkt im Modell", &escape(&format!("X {} Y {} Z {}{}", mm(x), mm(y), mm(z), sheet.zero_note)));

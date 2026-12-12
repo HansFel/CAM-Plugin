@@ -146,6 +146,8 @@ pub(crate) const TOPICS: &[Topic] = &[
             ("Versatz Start", "Über (+) oder unter (−) dem gewählten Start, z. B. 0,5 mm über der Rohteil-Oberkante."),
             ("Anfahrt", "Jede Bearbeitung, auch nach dem Werkzeugwechsel: erst hoch auf die höchste Höhe des Programms,"),
             ("", "dann quer zum ersten Einstich, dann senkrecht hinunter."),
+            ("Anfahrhöhe", "An der Maschine die Vorgabe, je Aufspannung änderbar: höchster Punkt des Programms,"),
+            ("", "feste Sicherheitshöhe Z (nie tiefer als das Programm) oder G53 G0 Z0 (Maschine ganz oben)."),
             ("Zustellung", "Wie tief jeder Durchgang geht."),
             ("Bahnabstand", "Seitlicher Abstand der Bahnen beim Ausräumen und Planen."),
             ("Aufmaß", "Was für den Schlichtgang stehen bleibt (Wand und Boden)."),

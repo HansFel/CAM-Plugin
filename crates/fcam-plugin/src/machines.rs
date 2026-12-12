@@ -61,6 +61,8 @@ pub(crate) const MACHINE_KEYS: &[&str] = &[
     "program_ending",
     "tool_change_macro",
     "park_macro",
+    "approach",
+    "approach_z",
     "kerf",
     "torch_feed",
     "pierce_height",
@@ -132,6 +134,11 @@ pub(crate) struct MachineInput {
     tool_change_macro: Option<String>,
     /// Lines at the end of the program, separated by `|`: its park position; empty: none.
     park_macro: Option<String>,
+    /// How its programs approach each operation by default (FCam 0.60.0): `program`, `height`
+    /// (`approach_z`) or `machine_zero` (`G53 G0 Z0`); empty: `program`.
+    approach: Option<String>,
+    /// The safe height for `approach: height` (work Z, mm).
+    approach_z: Option<f64>,
     /// Plasma only: the kerf width (mm).
     kerf: Option<f64>,
     /// Plasma only: the cutting feed (mm/min).
@@ -330,6 +337,8 @@ pub(crate) fn form(entry: &MachineEntry) -> Value {
         ("program_ending", entry.program_ending.as_ref().map(|e| json!(e))),
         ("tool_change_macro", (!m.tool_change_macro.is_empty()).then(|| json!(m.tool_change_macro.join(" | ")))),
         ("park_macro", (!m.park_macro.is_empty()).then(|| json!(m.park_macro.join(" | ")))),
+        ("approach", (m.kind != MachineKind::Plasma).then(|| json!(crate::job::approach_form(Some(m.approach)).0))),
+        ("approach_z", crate::job::approach_form(Some(m.approach)).1.map(|z| json!(z))),
     ];
     for (key, value) in optional {
         if let Some(v) = value {
@@ -497,6 +506,8 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
     };
     machine.tool_change_macro = input.tool_change_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
     machine.park_macro = input.park_macro.as_deref().map(fcam_core::macro_lines).unwrap_or_default();
+    machine.approach = crate::job::approach_choice(input.approach.as_deref(), input.approach_z, None, false)?.unwrap_or_default();
+    check_approach(&machine)?;
     check_limits(&machine)?;
     check_torch(&machine)?;
     check_macros(&machine)?;
@@ -514,6 +525,21 @@ fn build(input: &MachineInput, name: String) -> Result<MachineEntry, EntryError>
     // The folder a program is written to is checked now, not only when it is written.
     program_folder(&entry)?;
     Ok(entry)
+}
+
+/// A machine's approach (FCam 0.60.0): a mill's only, and `G53` not for Heidenhain.
+fn check_approach(machine: &Machine) -> Result<(), EntryError> {
+    if machine.approach.is_program() {
+        return Ok(());
+    }
+    if machine.kind == MachineKind::Plasma {
+        return Err(refuse("approach", "die Anfahrhöhe gibt es nur für Fräsen"));
+    }
+    let klartext = machine.post.as_deref().and_then(Post::builtin).is_some_and(|p| p.language == fcam_core::Language::Klartext);
+    if klartext && machine.approach == fcam_core::Approach::MachineZero {
+        return Err(refuse("approach", "Heidenhain-Klartext kennt kein G53: „höchster Punkt des Programms“ oder „Sicherheitshöhe Z“ wählen"));
+    }
+    Ok(())
 }
 
 /// A machine's macros, in its post's language: only moves FCam can vouch for (see

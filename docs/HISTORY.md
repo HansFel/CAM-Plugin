@@ -4,6 +4,27 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.60.0 — The approach height: per setup, by default the machine's
+
+FCam 0.59.0 approaches every operation up, across, down, at the program's highest move. Where
+"up" is can now be chosen:
+
+- **Machine** ("Anfahrhöhe", mills only): "höchster Punkt des Programms" (the default, as in
+  0.59), "Sicherheitshöhe Z" (`approach_z`, work Z) or "G53 G0 Z0 (Maschine ganz oben)". It is
+  the default of the setups that run on the machine. Heidenhain has no G53 and refuses it.
+- **Setup** ("Anfahrhöhe"): "wie die Maschine" (the default; without a machine the program's
+  highest move) or one of the three. A change that leaves the field out keeps the choice.
+- A fixed height below the program's highest move is refused on "Sicherheitshöhe Z" when the
+  program is written, naming both heights; the approach never runs lower than 0.59's.
+- With `G53 G0 Z0` each operation's approach is `G53 G0 Z0`, across, then down, with Z stated
+  again on the way down. After a tool change macro that already went up (`G53 G0 Z0` there),
+  the first operation goes across and down without another G53.
+- The setup sheet says how each operation is approached ("Anfahrt").
+
+In `fcam-core`: `Approach` (`Program`, `Height { z }`, `MachineZero`) on `Program` and on
+`Machine`, both left out of the JSON at the default, so older files read as before; the
+G-code writer and the Klartext writer use it (`Approach::height`).
+
 ## 0.59.1 — Rectangle and hole pattern with "Boden" and "Start"
 
 The rectangle and the hole pattern ask for their heights as the other operations do (FCam
