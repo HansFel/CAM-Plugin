@@ -334,7 +334,7 @@ pub(crate) fn bores(faces: &[Face], edges: &[Edge]) -> (Vec<Bore>, Vec<String>) 
         let rims: Vec<(f64, &str, Option<f64>)> = edges
             .iter()
             .filter_map(|e| {
-                let mut parts = e.name.as_deref()?.split('|');
+                let mut parts = crate::edges::name_parts(e.name.as_deref()?);
                 let (a, b) = (parts.next()?, parts.next()?);
                 if parts.next().is_some() || !e.mid[2].is_finite() {
                     return None;

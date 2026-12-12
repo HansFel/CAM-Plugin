@@ -617,3 +617,17 @@ fn a_rest_pocket_cuts_only_the_corners_a_larger_tool_left_and_is_refused_where_i
     p["tool_diameter"] = json!(4);
     assert!(run(&mut host_with(rect_face_edges()), p).is_ok(), "a slightly larger prior tool still leaves the corners");
 }
+
+/// FCam 0.55.1: an edge's name splits at the `|` between faces, never at one inside brackets.
+#[test]
+fn an_edge_name_splits_only_between_its_faces() {
+    fn parts(n: &str) -> Vec<&str> {
+        super::name_parts(n).collect()
+    }
+    assert_eq!(parts("F2:top|F8:side:c1"), ["F2:top", "F8:side:c1"]);
+    assert_eq!(parts("F14:blend(F8:side:c1|F8:top)|F8:side:c1"), ["F14:blend(F8:side:c1|F8:top)", "F8:side:c1"]);
+    assert_eq!(parts("F14:blend(F8:side:c1|F8:top)"), ["F14:blend(F8:side:c1|F8:top)"]);
+    assert_eq!(parts("F17:bottom#[F17:side:l11,F17:side:l12]|F2:side:l2"), ["F17:bottom#[F17:side:l11,F17:side:l12]", "F2:side:l2"]);
+    assert_eq!(parts("F2:side:a2|F2:side:l2~2"), ["F2:side:a2", "F2:side:l2~2"]);
+    assert_eq!(parts("F8:side:c1"), ["F8:side:c1"]);
+}

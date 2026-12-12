@@ -4,6 +4,18 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.57.3 — Facing a chamfered boss top
+
+The top of a chamfered or filleted boss can be faced again. SolidCraft names a
+chamfer's face after the two faces it replaced, `F14:blend(F8:side:c1|F8:top)`, and the edge under
+it `F14:blend(F8:side:c1|F8:top)|F8:side:c1`. FCam split edge names at every `|` and matched a
+picked face by `contains`, so that edge at the chamfer's foot (Z 22) seemed to lie on the picked
+top `F8:top` (Z 25), and "Planen" refused: "die gewählten Flächen liegen nicht auf einer Höhe
+(Z 25 und Z 22)". `edges::name_parts` now splits only at a `|` outside `(…)` and `[…]`, and a
+face matches only by its whole name; every place that reads edge names uses it (facing, edges
+from a face, walls, bores).
+First made as 0.55.1 on `rest-pocket`; 0.57.3 is 0.57.2 with this correction.
+
 ## 0.57.2 — Integrated planning, display and prerequisite corrections
 
 This version combines the DATA-01 follow-up with the prerequisite and simulation corrections.

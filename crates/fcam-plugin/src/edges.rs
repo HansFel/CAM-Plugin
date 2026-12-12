@@ -426,7 +426,7 @@ pub(crate) fn model_edges_plan(host: &mut dyn Host, mut input: ModelEdgesInput) 
                 let rows: Vec<&EdgeRow> = reply
                     .edges
                     .iter()
-                    .filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face.as_str()))))
+                    .filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == face.as_str())))
                     .collect();
                 if rows.is_empty() {
                     return Err(refuse("face", format!("keine Kante von `{}` um die Fläche `{face}`", input.body)));
@@ -623,9 +623,32 @@ pub(crate) struct FaceOutline {
     pub(crate) above: Vec<Seg2>,
 }
 
-/// The edges of `body` around the face `face`.
+/// The faces an edge's name lists, split at the `|` between them, never at one inside brackets:
+/// a chamfer's face is named after the two faces it replaced, `F14:blend(F8:side:c1|F8:top)`, and
+/// the edge under it `F14:blend(F8:side:c1|F8:top)|F8:side:c1` (FCam 0.55.1). Split at every
+/// `|`, that edge seemed to lie on `F8:top)`, which still contained the picked `F8:top`.
+pub(crate) fn name_parts(name: &str) -> impl Iterator<Item = &str> {
+    let mut depth = 0usize;
+    let mut start = 0;
+    let mut parts = Vec::new();
+    for (i, c) in name.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
+                parts.push(&name[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&name[start..]);
+    parts.into_iter()
+}
+
+/// The edges of `body` around the face `face`: those whose name lists it.
 fn rows_of<'a>(reply: &'a EdgeList, face: &str) -> Vec<&'a EdgeRow> {
-    reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part).contains(face)))).collect()
+    reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == face))).collect()
 }
 
 /// [`FaceOutline`]s of the faces `names` of `body`, one per height, the highest first: each face
@@ -662,7 +685,7 @@ fn face_outline(
 ) -> Result<FaceOutline, EntryError> {
     let points = |e: &EdgeRow| [e.start, Some(e.mid), e.end].into_iter().flatten().collect::<Vec<[f64; 3]>>();
     let top = |e: &EdgeRow| points(e).iter().map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
-    let picked = |part: &str| names.iter().any(|f| face_part(part).contains(f.as_str()));
+    let picked = |part: &str| names.iter().any(|f| face_part(part) == f.as_str());
     let mut plane_z: Option<f64> = None;
     let mut regions: Vec<Region2> = Vec::new();
     // The outline's edges with their segments, to tell the walls among them.
@@ -738,7 +761,7 @@ fn face_outline(
                 }
             }
         };
-        for part in e.name.as_deref().unwrap_or_default().split('|').filter(|p| !p.is_empty()) {
+        for part in name_parts(e.name.as_deref().unwrap_or_default()).filter(|p| !p.is_empty()) {
             above_of.entry(face_part(part)).or_default().extend(segs.iter().copied());
         }
         above.extend(segs);
@@ -749,11 +772,7 @@ fn face_outline(
     let mut walls: Vec<Seg2> = Vec::new();
     for (row, seg) in outline {
         let mid = Vec2 { x: row.mid[0], y: row.mid[1] };
-        let rises = row
-            .name
-            .as_deref()
-            .unwrap_or_default()
-            .split('|')
+        let rises = name_parts(row.name.as_deref().unwrap_or_default())
             .filter(|p| !p.is_empty() && !picked(p))
             .filter_map(|p| above_of.get(face_part(p)))
             .flatten()
@@ -794,7 +813,7 @@ pub(crate) fn islands_above(host: &mut dyn Host, body: &str, z: f64) -> Result<V
             continue;
         }
         let rows: Vec<&EdgeRow> =
-            reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| n.split('|').any(|part| face_part(part) == name))).collect();
+            reply.edges.iter().filter(|e| e.name.as_deref().is_some_and(|n| name_parts(n).any(|part| face_part(part) == name))).collect();
         let points: Vec<[f64; 3]> = rows.iter().flat_map(|e| tops(e)).collect();
         if points.is_empty() || !points.iter().any(|p| p[2] > z + SAME) {
             continue;
@@ -957,7 +976,7 @@ fn body_faces(host: &mut dyn Host, body: &str) -> Vec<FaceRow> {
 /// whose name lists the faces it lies between); `None` without one.
 fn wall_normal(id: &str, rows: &BTreeMap<usize, &EdgeRow>, faces: &[FaceRow]) -> Option<[f64; 2]> {
     let row = rows.get(&id.parse::<usize>().ok()?)?;
-    row.name.as_deref()?.split('|').find_map(|part| {
+    name_parts(row.name.as_deref()?).find_map(|part| {
         let n = faces.iter().find(|f| f.name.as_deref() == Some(face_part(part)))?.plane_normal?;
         let xy = n[0].hypot(n[1]);
         (n[2].abs() <= 1e-6 && xy > 0.999).then(|| [n[0] / xy, n[1] / xy])
@@ -984,7 +1003,7 @@ fn cylinder_seg(row: &EdgeRow, faces: &[FaceRow]) -> Option<Seg2> {
         return None;
     }
     let name = row.name.as_deref()?;
-    let beside = |face: &FaceRow| face.name.as_deref().is_some_and(|f| name.split('|').any(|part| face_part(part) == f));
+    let beside = |face: &FaceRow| face.name.as_deref().is_some_and(|f| name_parts(name).any(|part| face_part(part) == f));
     faces
         .iter()
         .filter(|f| beside(f))
