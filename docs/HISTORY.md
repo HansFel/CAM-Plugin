@@ -4,6 +4,34 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.58.0 — For SolidCraft 0.62: tools by name, own button words, no empty dialogs
+
+FCam needs SolidCraft 0.62 (`min_host_version`); older versions refuse the manifest's new entry
+field `host_ui`.
+
+- **Tools by name.** The operation dialogs' "Werkzeug" lists the tools that suit as
+  "T3 Schaftfräser Ø6 · im Job", "T7 … · Werkzeugliste, kommt in den Job", a tool that does not
+  suit as "⚠ T2 Bohrer Ø5 · passt nicht". `$defs/tool` is a plain string marked
+  `"x-solidcraft-choices": "hook"` (SolidCraft 0.61, upstream #30332); the dialog hook lists the
+  choices with their titles, up to 200 tools, then "andere Nummer". Up to 0.57 the manifest listed
+  "T1" … "T99" without names and the hook could only narrow them; the cap of 99 is gone, so T120
+  is listed like any other. The value stays the number as text: forms, scripts and the job record
+  are unchanged.
+- **Button words.** The dialogs of the operations and of "Aufspannung" say "Übernehmen", "Bahnen
+  zeigen" says "Bahnen zeichnen", instead of "Ausführen" (`x-solidcraft-submit-label`, #30416).
+- **No empty dialogs.** "FCam Hilfe" and "Übersicht" (ribbon "Panels") have no fields; their
+  buttons run at once (`"x-solidcraft-dialog": false`, #30769).
+- **Panel commands off the Plugins menu.** The 16 entries the panels' buttons run (`panel`,
+  `panel-new` … `panel-machines-tool`, `tools-filter`) and `overview` (FCam-Fenster, agents) set
+  `"host_ui": false` (#30327): they stay commands for panels, scripts and agents, but no longer
+  fill the Plugins menu.
+
+SolidCraft 0.62 also shows a failed or stopped plugin run in a banner at the top of FCam's panels,
+with **Copy** (#30452), and "Vorschau wird erstellt…" under a slow dialog preview (#29631); FCam
+needs no change for either. The manifest test checks the new keys: a submit label of one line and
+at most 60 characters, `x-solidcraft-dialog` only on entries without fields or hook that have a
+button, `host_ui` only on entries without slots, and the hook's choices only on the tool field.
+
 ## 0.57.3 — Facing a chamfered boss top
 
 The top of a chamfered or filleted boss can be faced again. SolidCraft names a

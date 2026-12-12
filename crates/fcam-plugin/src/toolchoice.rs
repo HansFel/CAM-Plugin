@@ -1,11 +1,14 @@
-//! The operation dialogs' tool dropdown (FCam 0.48.0): the field `tool` ("Werkzeug").
+//! The operation dialogs' tool dropdown (FCam 0.48.0, titles since 0.58.0): the field `tool`
+//! ("Werkzeug").
 //!
-//! SolidCraft 0.53 draws a dropdown only for a string field with fixed `oneOf` options, and a
-//! dialog hook may only narrow them to an ordered subset; it cannot write option titles. So the
-//! manifest offers "automatisch", "T1" … "T99" and "andere Nummer" once (`$defs/tool`), and the hook
-//! narrows the list to the tools that suit the operation: the setup's own (its machine's tool set
-//! and the job's), then those of the tool library. A line under the field names the chosen tool.
-//! "andere Nummer" turns the number field `tool_number` on, for numbers over 99.
+//! Since SolidCraft 0.61 a string field marked `"x-solidcraft-choices": "hook"` takes its choices,
+//! each with a title, from the dialog hook (upstream #30332). So the manifest declares `tool` as a
+//! plain string (`$defs/tool`), and the hook lists the tools that suit the operation: the setup's
+//! own (its machine's tool set and the job's), then those of the tool library, each as
+//! "T3 Schaftfräser Ø6 · im Job". "automatisch" (hole entries) and "andere Nummer" are listed too;
+//! "andere Nummer" turns the number field `tool_number` on, for a tool the list does not name.
+//! Until the hook replies the field is a text box. Up to FCam 0.57 the manifest listed "T1" …
+//! "T99" and the hook only narrowed them, without titles.
 //!
 //! The hook gets no folder grant, so it cannot read the library file. Each entry that reads the
 //! library keeps a short copy of it in FCam's per-user settings (`user-storage@0.1`, [`mirror`]),
@@ -30,8 +33,8 @@ const NUMBER: &str = "tool_number";
 pub(crate) const AUTO: &str = "auto";
 /// "andere Nummer": the number field counts.
 pub(crate) const OTHER: &str = "other";
-/// The highest number the dropdown offers.
-pub(crate) const MAX_CHOICE: u32 = 99;
+/// Most choices the hook lists (SolidCraft takes 256); the rest stay reachable by "andere Nummer".
+const MAX_LISTED: usize = 200;
 /// The entries that choose their own tool when none is named (`toolpick::CHOOSES`).
 const CHOOSES: &[&str] = &["model-holes", "model-bore"];
 /// The per-user settings key of the library copy.
@@ -55,8 +58,8 @@ pub(crate) fn apply(fields: &mut Map<String, Value>) -> Result<(), EntryError> {
             _ => Err(refuse(NUMBER, "„andere Nummer“: die Werkzeugnummer eintragen")),
         },
         Some(text) => {
-            let number: u32 = text.parse().ok().filter(|n| (1..=MAX_CHOICE).contains(n)).ok_or_else(|| {
-                refuse(FIELD, format!("`{text}` ist keine Wahl dieses Felds; eine Nummer von 1 bis {MAX_CHOICE}, „automatisch“ oder „andere Nummer“"))
+            let number: u32 = text.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                refuse(FIELD, format!("`{text}` ist keine Wahl dieses Felds; eine Werkzeugnummer ab 1, „automatisch“ oder „andere Nummer“"))
             })?;
             fields.insert(NUMBER.into(), json!(number));
             Ok(())
@@ -65,10 +68,10 @@ pub(crate) fn apply(fields: &mut Map<String, Value>) -> Result<(), EntryError> {
     }
 }
 
-/// What the dropdown shows for tool `number`: itself, or "andere Nummer" past [`MAX_CHOICE`].
+/// What the dropdown holds for tool `number`: itself, or "andere Nummer" for one no `u32` holds.
 pub(crate) fn choice_of(number: u64) -> String {
     match u32::try_from(number) {
-        Ok(n) if (1..=MAX_CHOICE).contains(&n) => n.to_string(),
+        Ok(n) if n >= 1 => n.to_string(),
         _ => OTHER.to_owned(),
     }
 }
@@ -165,6 +168,20 @@ fn brief(t: &Tool) -> String {
     format!("T{} {} Ø{}", t.number, crate::sheet::kind_label(t.kind), job::mm(t.diameter))
 }
 
+/// What the dropdown shows for choice `choice`: "T3 Schaftfräser Ø6 · im Job"; a tool of the
+/// wrong kind or one neither job nor library has is marked.
+fn title(choice: &str, all: &[Candidate], kinds: &[fcam_core::ToolKind]) -> String {
+    match choice {
+        AUTO => "automatisch".to_owned(),
+        OTHER => "andere Nummer".to_owned(),
+        n => match all.iter().find(|c| c.tool.number.to_string() == n) {
+            Some(c) if kinds.contains(&c.tool.kind) => format!("{} · {}", brief(&c.tool), c.place()),
+            Some(c) => format!("⚠ {} · passt nicht", brief(&c.tool)),
+            None => format!("⚠ T{n} · weder im Job noch in der Werkzeugliste"),
+        },
+    }
+}
+
 /// The hook's reply for `tool` (and `tool_number`) of operation `entry` with the dialog's
 /// `values`: the suitable tools as choices, the best one as the default, and a line naming the
 /// chosen one. `job` is the job the dialog names, when the design has it.
@@ -177,16 +194,16 @@ pub(crate) fn dialog_fields(host: &mut dyn Host, entry: &str, values: &Map<Strin
     if chooses {
         choices.push(AUTO.into());
     }
-    choices.extend(suits.iter().filter(|c| c.tool.number <= MAX_CHOICE).map(|c| c.tool.number.to_string()));
+    choices.extend(suits.iter().take(MAX_LISTED).map(|c| c.tool.number.to_string()));
     let chosen = values.get(FIELD).and_then(Value::as_str).map(str::to_owned);
     let number = values.get(NUMBER).and_then(Value::as_u64);
     // A choice already made (an operation opened for editing, a tool that does not suit) stays
-    // offered, so narrowing the list never changes it behind the user's back.
+    // offered, so the list never changes it behind the user's back.
     if let Some(c) = &chosen
         && c != AUTO
         && c != OTHER
         && !choices.contains(c)
-        && c.parse::<u32>().is_ok_and(|n| (1..=MAX_CHOICE).contains(&n))
+        && c.parse::<u32>().is_ok_and(|n| n >= 1)
     {
         choices.push(c.clone());
     }
@@ -194,7 +211,7 @@ pub(crate) fn dialog_fields(host: &mut dyn Host, entry: &str, values: &Map<Strin
         // A script's number, or a form's without the dropdown: the dropdown follows it.
         (true, Some(n)) => choice_of(n),
         _ if chooses => AUTO.to_owned(),
-        _ => suits.iter().find(|c| c.tool.number <= MAX_CHOICE).map_or_else(|| OTHER.to_owned(), |c| c.tool.number.to_string()),
+        _ => suits.first().map_or_else(|| OTHER.to_owned(), |c| c.tool.number.to_string()),
     };
     if default != OTHER && default != AUTO && !choices.contains(&default) {
         choices.push(default.clone());
@@ -222,7 +239,8 @@ pub(crate) fn dialog_fields(host: &mut dyn Host, entry: &str, values: &Map<Strin
         },
     };
     let mut reply = Map::new();
-    reply.insert(FIELD.into(), json!({"choices": choices, "default": default, "hint": crate::dialog::hint(hint)}));
+    let listed: Vec<Value> = choices.iter().map(|c| json!({"const": c, "title": title(c, &all, kinds)})).collect();
+    reply.insert(FIELD.into(), json!({"choices": listed, "default": default, "hint": crate::dialog::hint(hint)}));
     // The number field shows the dropdown's number; it counts only with "andere Nummer".
     if let Ok(n) = current.parse::<u32>() {
         reply.insert(NUMBER.into(), json!({"value": n}));

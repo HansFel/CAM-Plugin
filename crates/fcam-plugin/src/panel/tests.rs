@@ -291,11 +291,11 @@ fn the_help_opens_its_panel_with_every_topic_filled() {
     assert_eq!(reply["entries"], serde_json::json!(ENTRIES));
     assert_eq!(reply["help"][0], "Start");
     // The first row of "Start" names the plugin's version.
-    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.59 oder neuer", env!("CARGO_PKG_VERSION")));
+    let version = Cell::Text(format!("FCam {}, für SolidCraft 0.62 oder neuer", env!("CARGO_PKG_VERSION")));
     assert_eq!(host.panels.cell(help::HELP_PANEL, "/start/0/text"), Some(&version));
     // The oldest SolidCraft the help names is the one plugin.json asks for.
     let oldest = manifest()["min_host_version"].as_str().unwrap().to_owned();
-    assert_eq!(oldest.rsplit_once('.').unwrap().0, "0.59", "{oldest}");
+    assert_eq!(oldest.rsplit_once('.').unwrap().0, "0.62", "{oldest}");
     assert_eq!(host.panels.shown.get(help::HELP_PANEL), Some(&true));
     for topic in help::TOPICS {
         assert!(!topic.rows.is_empty() && !topic.rows[0].0.is_empty(), "{}", topic.label);

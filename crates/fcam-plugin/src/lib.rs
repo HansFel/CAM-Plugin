@@ -2627,11 +2627,31 @@ mod tests {
                     "x-solidcraft-icon",
                     "x-solidcraft-field-order",
                     "x-solidcraft-sections",
-                    "x-solidcraft-preview"
+                    "x-solidcraft-preview",
+                    "x-solidcraft-submit-label",
+                    "x-solidcraft-dialog"
                 ]
                 .contains(&k.as_str())),
                 "{name}: {schema:?}"
             );
+            // The Run button's own words (SolidCraft 0.62, #30416): one line of 1 to 60 characters.
+            if let Some(label) = schema.get("x-solidcraft-submit-label") {
+                let label = label.as_str().unwrap_or_default();
+                assert!((1..=60).contains(&label.chars().count()) && !label.contains('\n'), "{name}: submit label `{label}`");
+            }
+            // A button that runs without a dialog (SolidCraft 0.62, #30769): only `false`, only on
+            // an entry without fields and hook, where it changes something.
+            if let Some(dialog) = schema.get("x-solidcraft-dialog") {
+                assert_eq!(dialog, &json!(false), "{name}");
+                assert!(schema["properties"].as_object().unwrap().is_empty() && entry.get("dialog_hook").is_none(), "{name}: x-solidcraft-dialog");
+                assert!(entry.get("slots").is_some(), "{name}: x-solidcraft-dialog on an entry without a button");
+            }
+            // Off the ribbon and the Plugins menu (SolidCraft 0.62, #30327): only `false`, never
+            // with a place of its own.
+            if let Some(host_ui) = entry.get("host_ui") {
+                assert_eq!(host_ui, &json!(false), "{name}");
+                assert!(entry.get("slots").is_none(), "{name}: host_ui false with slots");
+            }
             // SolidCraft 0.54 titles the dialog, grouped menus and workspace buttons with the
             // schema's title and shows its description above the fields (the plugin's own
             // description no longer). A command with a menu place has both; the title is its menu
@@ -2715,6 +2735,13 @@ mod tests {
                             assert!(keys.iter().all(|k| ["const", "title", "description"].contains(k)), "{name}.{key}: {option}");
                         }
                         &["oneOf"]
+                    }
+                    // Choices the dialog hook lists, with titles (SolidCraft 0.61, #30332): only the
+                    // tool dropdown, which FCam's hook answers.
+                    ("string", false) if p.get("x-solidcraft-choices").is_some() => {
+                        assert_eq!((key.as_str(), &p["x-solidcraft-choices"]), (toolchoice::FIELD, &json!("hook")), "{name}.{key}");
+                        assert!(entry.get("dialog_hook").is_some(), "{name}.{key}: the hook lists the choices");
+                        &["x-solidcraft-choices"]
                     }
                     ("string", false) => &["minLength", "maxLength"],
                     // A selection field (SolidCraft 0.44): version 1, categories the app knows.
@@ -2851,6 +2878,10 @@ mod tests {
                 if f["type"] == "boolean" {
                     // A switch steers too (the stock's "Zugabe je Seite", FCam 0.49.7).
                     return Some(vec![Value::Bool(true), Value::Bool(false)]);
+                }
+                if f["x-solidcraft-choices"] == "hook" {
+                    // The tool dropdown: the hook's fixed choices besides the tool numbers.
+                    return Some(vec![json!(toolchoice::AUTO), json!(toolchoice::OTHER)]);
                 }
                 f["enum"].as_array().cloned().or_else(|| f["oneOf"].as_array().map(|options| options.iter().map(|o| o["const"].clone()).collect()))
             })
