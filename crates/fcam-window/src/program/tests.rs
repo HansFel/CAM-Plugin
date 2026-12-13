@@ -53,7 +53,7 @@ fn the_program_search_is_case_insensitive_and_keeps_original_line_numbers() {
 
 #[test]
 fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
-    let dir = std::env::temp_dir().join(format!("fcam-fenster-ziel-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fcam-window-ziel-{}", std::process::id()));
     let row = |name: &str, folder: Option<&str>| MachineRow {
         name: name.into(),
         line: String::new(),
@@ -86,7 +86,7 @@ fn a_machine_with_a_whole_folder_path_is_a_write_target_and_gets_the_program() {
 
 #[test]
 fn a_program_for_a_machine_with_a_whole_folder_brings_its_sheet_and_both_are_written_there() {
-    let dir = std::env::temp_dir().join(format!("fcam-fenster-blatt-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fcam-window-blatt-{}", std::process::id()));
     let reply = json!({"gcode": ["G21", "M30"], "program_file": "Platte.ngc", "file": "Platte.ngc",
         "machine_folder": dir.to_str().unwrap(), "sheet_file": "Platte.einrichteblatt.html", "sheet_html": "<html>Blatt</html>"});
     let mut p = Program::from_reply("Platte", "Oben", &reply).unwrap();

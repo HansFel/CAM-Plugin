@@ -1,4 +1,4 @@
-//! Which FCam-Fenster this is and whether the installed FCam plugin fits it.
+//! Which FCam-Window this is and whether the installed FCam plugin fits it.
 //!
 //! The window and the plugin are built from one workspace, so they share their version: this
 //! window fits the FCam plugin of the same major and minor version (`0.36.x`). A patch release
@@ -39,7 +39,7 @@ pub fn fit(installed: Option<&str>) -> Fit {
 
 /// The line the window shows: its version, the plugin it fits, the installed one and what to do.
 pub fn line(installed: Option<&str>) -> String {
-    let own = t!("FCam-Fenster {version} · fits FCam plugin {version}", version = VERSION);
+    let own = t!("FCam-Window {version} · fits FCam plugin {version}", version = VERSION);
     match (installed, fit(installed)) {
         (None, _) | (_, Fit::Unknown) => own,
         (Some(v), Fit::Fits) => t!("{own} · installed: FCam {installed} ✔", own = own, installed = v),
@@ -48,7 +48,7 @@ pub fn line(installed: Option<&str>) -> String {
         }
         (Some(v), Fit::PluginNewer) => {
             t!(
-                "{own} · ⚠ FCam {installed} is installed: build the FCam-Fenster that fits it (cargo build --release -p fcam-fenster)",
+                "{own} · ⚠ FCam {installed} is installed: build the FCam-Window that fits it (cargo build --release -p fcam-window)",
                 own = own,
                 installed = v
             )
@@ -73,7 +73,7 @@ mod tests {
 
     #[test]
     fn the_line_names_both_versions_and_what_to_do() {
-        assert_eq!(line(None), format!("FCam-Fenster {VERSION} · fits FCam plugin {VERSION}"));
+        assert_eq!(line(None), format!("FCam-Window {VERSION} · fits FCam plugin {VERSION}"));
         assert!(line(Some(VERSION)).ends_with('✔'));
         let old = line(Some("0.1.0"));
         assert!(old.contains("FCam 0.1.0 is installed") && old.contains(&format!("fcam-{VERSION}.zip")), "{old}");

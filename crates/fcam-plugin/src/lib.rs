@@ -87,7 +87,7 @@ pub const ENTRIES: &[&str] = &[
 /// The entries that plan one operation, and so can be added to a job.
 pub(crate) const OPERATION_ENTRIES: &[&str] =
     &["rect", "hole-pattern", "model-holes", "model-bore", "model-face", "sketch", "sketch-slot", "sketch-edge"];
-/// The operation entries the app offers for a new operation (menu, ribbon, FCam-Fenster): only
+/// The operation entries the app offers for a new operation (menu, ribbon, FCam-Window): only
 /// those made from the model or its sketches (FCam 0.46.0). `rect` takes only typed numbers; it
 /// stays for operations already in a job and for scripts, but has no menu or ribbon place.
 #[cfg(test)]
@@ -604,7 +604,7 @@ fn execute_entry(host: &mut dyn Host, entry: &str, params: &str) -> Result<Strin
     let copy_to = result.as_object_mut().and_then(|fields| fields.remove(job::COPY_TO));
     let in_cam = copy_to.as_ref().and_then(|c| c.get("cam")).and_then(Value::as_str).map(str::to_owned);
     // A whole machine folder is outside the plugin's grant: the reply carries the sheet, and
-    // FCam-Fenster writes the program and the sheet there.
+    // FCam-Window writes the program and the sheet there.
     if copy_to.as_ref().is_some_and(|c| c.get("path").is_some())
         && let (Some(page), Some(program)) = (&sheet_page, result.get("program_file").and_then(Value::as_str))
     {

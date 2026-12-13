@@ -125,10 +125,10 @@ impl Paths {
     fn validate(&self, overview_design: Option<&Value>) -> Result<(), String> {
         if let Some(contract) = &self.contract {
             if contract.name != PATHS_CONTRACT {
-                return Err(t!("toolpaths in an unknown format “{name}”: update FCam-Fenster", name = contract.name));
+                return Err(t!("toolpaths in an unknown format “{name}”: update FCam-Window", name = contract.name));
             }
             if contract.version > PATHS_VERSION {
-                return Err(t!("toolpaths from a newer FCam (contract version {version}): update FCam-Fenster", version = contract.version));
+                return Err(t!("toolpaths from a newer FCam (contract version {version}): update FCam-Window", version = contract.version));
             }
         }
         if let (Some(tree), Some(paths)) = (overview_design, self.design.as_ref())
@@ -564,7 +564,7 @@ pub fn parse(result: &Value) -> Result<Overview, String> {
         return Err(t!("tree data in the wrong format `{format}`", format = overview.format));
     }
     if overview.version > VERSION {
-        return Err(t!("tree data from a newer FCam (version {version}): update FCam-Fenster", version = overview.version));
+        return Err(t!("tree data from a newer FCam (version {version}): update FCam-Window", version = overview.version));
     }
     // A paths reply names its display contract and the design revision it was planned from
     // (FCam 0.57 on). Refuse a newer/unknown contract and a mismatch before drawing anything;

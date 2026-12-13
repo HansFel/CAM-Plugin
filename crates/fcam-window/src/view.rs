@@ -95,7 +95,7 @@ impl Default for ViewState {
             hidden: BTreeSet::new(),
             toolpaths: true,
             arrows: true,
-            // The 3D view first: the part in its stock reads at a glance (FCam-Fenster 0.38).
+            // The 3D view first: the part in its stock reads at a glance (FCam-Window 0.38).
             three_d: true,
             orbit: Orbit::ISO,
             zoom: 1.0,

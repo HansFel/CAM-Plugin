@@ -84,7 +84,7 @@ pub(crate) fn follows_job(name: &str) -> bool {
 pub(crate) struct MachineEntry {
     pub(crate) machine: Machine,
     /// Its own program folder: a folder in `cam` (each program and its sheet are also written
-    /// there) or a whole path (FCam-Fenster writes them there); none: only `cam` itself.
+    /// there) or a whole path (FCam-Window writes them there); none: only `cam` itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) folder: Option<String>,
     /// The ending its programs get; default: the post's.
@@ -762,7 +762,7 @@ fn checked_folder(value: &str, field: &str, what: &str) -> Result<String, EntryE
 
 /// Where a machine's programs go besides the `cam` folder: only a machine whose program folder is
 /// given has one. A folder name is written by the plugin as `cam/<folder>/`; a whole path is for
-/// FCam-Fenster, which the plugin cannot reach outside its grant.
+/// FCam-Window, which the plugin cannot reach outside its grant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CopyTo {
     Cam(String),
@@ -784,7 +784,7 @@ pub(crate) fn is_full_path(value: &str) -> bool {
     drive || value.starts_with(r"\\") || value.starts_with('/')
 }
 
-/// A whole program folder path: FCam-Fenster writes programs there itself; the plugin writes only
+/// A whole program folder path: FCam-Window writes programs there itself; the plugin writes only
 /// into the `cam` folder. At most [`MAX_PATH`] characters, no surrounding spaces, no control
 /// characters, none of `<>"|?*`, no colon but a drive's, and no `..`.
 fn checked_path(value: &str) -> Result<String, EntryError> {

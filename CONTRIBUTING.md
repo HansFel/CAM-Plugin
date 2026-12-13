@@ -7,7 +7,7 @@ tests first.
 
 Open an issue on the project's GitHub page. Please give:
 
-- the FCam version (FCam's `about` entry or FCam-Fenster's title bar) and the SolidCraft version,
+- the FCam version (FCam's `about` entry or FCam-Window's title bar) and the SolidCraft version,
 - what you did, what you expected and what happened,
 - for a toolpath or G-code problem: the design (`.sc`), the operation's settings, the machine and
   tool, and the program FCam wrote.
@@ -24,8 +24,8 @@ Please report problems with SolidCraft itself to SolidCraft, not here.
 3. **A change that can alter a toolpath or a program needs a test that pins the motion** (the
    coordinates, depths and feeds), not only the text of the program.
 4. Code, comments, identifiers and commit messages in English.
-5. FCam-Fenster's UI text goes through `t!("…")` with the English text; add the translation to
-   every `crates/fcam-fenster/locales/<lang>.json`. A test fails for a missing one.
+5. FCam-Window's UI text goes through `t!("…")` with the English text; add the translation to
+   every `crates/fcam-window/locales/<lang>.json`. A test fails for a missing one.
 6. Run before you open the pull request:
 
    ```powershell
@@ -45,9 +45,9 @@ Please report problems with SolidCraft itself to SolidCraft, not here.
 
 ## Translations
 
-Translations of FCam-Fenster are welcome. Copy `crates/fcam-fenster/locales/de.json` to
+Translations of FCam-Window are welcome. Copy `crates/fcam-window/locales/de.json` to
 `<language code>.json`, translate the values (keep the keys and the `{placeholders}`), add the
-language to `LANGUAGES` in `crates/fcam-fenster/src/i18n.rs`, and run `cargo test -p fcam-fenster`.
+language to `LANGUAGES` in `crates/fcam-window/src/i18n.rs`, and run `cargo test -p fcam-window`.
 
 ## Licence of contributions
 

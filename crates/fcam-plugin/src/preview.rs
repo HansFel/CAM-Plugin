@@ -165,7 +165,7 @@ pub(crate) fn preview(host: &mut dyn Host, input: PreviewInput) -> Result<Value,
     host.run("storage.patch", json!({"patch": {PREVIEWS: {name.clone(): id}, SNAPSHOTS: {id.to_string(): snapshot}}}))?;
     let mut reply = json!({"sketch": name, "id": id, "job": job.name, "setup": setup.name,
         "number": input.number, "snapshot": true, "operations": chosen.len(), "chains": chains.len(), "points": points,
-        "note": "Preview sketch: a snapshot of planned tool-centre paths. Recreate it after changing the model, setup or tools. Use FCam-Fenster for simulation."});
+        "note": "Preview sketch: a snapshot of planned tool-centre paths. Recreate it after changing the model, setup or tools. Use FCam-Window for simulation."});
     if replaced {
         reply["replaced"] = json!(true);
     }
@@ -246,7 +246,7 @@ fn remove_ids(host: &mut dyn Host, document: &Value, ids: &[u64]) -> Result<usiz
 }
 
 fn point_limit() -> EntryError {
-    refuse("number", "Preview exceeds 20,000 points; select one operation or use FCam-Fenster. No partial preview was created.")
+    refuse("number", "Preview exceeds 20,000 points; select one operation or use FCam-Window. No partial preview was created.")
 }
 
 /// The path's points as chains in model coordinates, split at every rapid. `points` counts all

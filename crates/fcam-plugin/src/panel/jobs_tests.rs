@@ -241,7 +241,7 @@ fn an_older_panel_acts_on_nothing() {
     let mut app = platte();
     let contour = app.row("1 Rectangle contour");
     let holes = app.row("2 Hole pattern");
-    // Someone changes the contour elsewhere (a script, FCam-Fenster): its stamp no longer fits.
+    // Someone changes the contour elsewhere (a script, FCam-Window): its stamp no longer fits.
     let deeper = json!({"job": "Platte", "kind": "contour", "length": 40, "width": 30, "depth": 7, "stepdown": 2.5, "tool_number": 1, "add": true, "replace": 1});
     run(&mut app, "rect", deeper).unwrap();
     let before = app.storage.document.clone();

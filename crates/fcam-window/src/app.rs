@@ -63,7 +63,14 @@ pub struct FcamWindow {
     tool_target: Option<String>,
     /// The language chosen in the window: a code, or [`crate::i18n::AUTO`].
     language: String,
+    /// When "Start SolidCraft" was clicked, until the window is connected.
+    starting: Option<std::time::Instant>,
+    /// The SolidCraft "Start SolidCraft" starts, looked for once while not connected.
+    found: Option<Option<crate::launch::Found>>,
 }
+
+/// How long "Start SolidCraft" waits for the app before it can be clicked again.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(45);
 
 impl FcamWindow {
     /// `program`: the setup whose program is made and shown once connected.
@@ -102,6 +109,8 @@ impl FcamWindow {
             tool_query: String::new(),
             tool_target: None,
             language,
+            starting: None,
+            found: None,
         }
     }
 
@@ -110,6 +119,8 @@ impl FcamWindow {
             match u {
                 Update::Connected(port) => {
                     self.connected = true;
+                    self.starting = None;
+                    self.found = None;
                     self.connection = t!("connected to SolidCraft (port {port})", port = port);
                 }
                 Update::Disconnected(why) => {
@@ -153,6 +164,91 @@ impl FcamWindow {
     fn send_chain(&mut self, actions: Vec<Action>) {
         self.confirm_remove = None;
         let _ = self.requests.send(Request::Chain(actions));
+    }
+
+    /// "Start SolidCraft" (the newest SolidCraft on the system) while no app is connected, "Open
+    /// design …", and "…" to choose the program by hand. Until the app answers, the buttons wait.
+    fn start_buttons(&mut self, ui: &mut egui::Ui) {
+        if self.connected {
+            return;
+        }
+        let waiting = self.starting.is_some_and(|t| t.elapsed() < START_WAIT);
+        if waiting {
+            ui.add_enabled(false, egui::Button::new(t!("SolidCraft is starting …")));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
+            return;
+        }
+        let found = self.found.get_or_insert_with(crate::launch::find).clone();
+        let hint = match &found {
+            Some(f) => t!(
+                "starts SolidCraft {version} ({path}); the window connects as soon as it is open",
+                version = f.version.as_deref().unwrap_or("?"),
+                path = f.path.display()
+            ),
+            None => t!("no SolidCraft found on this computer: asks where solidcraft.exe is").to_owned(),
+        };
+        if ui.add(palette::primary(ui, t!("Start SolidCraft"))).on_hover_text(hint).clicked() {
+            self.start_new();
+        }
+        if ui.button(t!("Open design …")).on_hover_text(t!("starts SolidCraft with a design (.sc) chosen here")).clicked() {
+            self.open_design();
+        }
+        if ui.button("…").on_hover_text(t!("choose which SolidCraft program (solidcraft.exe) to start")).clicked() {
+            self.choose_solidcraft();
+        }
+    }
+
+    /// The program to start: the newest SolidCraft found on the system, else the one asked for.
+    fn program(&mut self) -> Option<std::path::PathBuf> {
+        let found = crate::launch::find();
+        self.found = Some(found.clone());
+        found.map(|f| f.path).or_else(|| self.ask_program())
+    }
+
+    /// Start SolidCraft: the program found, else the one asked for (and kept).
+    fn start_new(&mut self) {
+        if let Some(exe) = self.program() {
+            self.start_solidcraft(&exe, None);
+        }
+    }
+
+    /// Asks for a design, then starts SolidCraft with it (asking for the program first when
+    /// none is found).
+    fn open_design(&mut self) {
+        let Some(design) = crate::launch::choose_design() else { return };
+        if let Some(dir) = design.parent() {
+            let _ = crate::i18n::save_setting(crate::launch::DESIGN_DIR, &dir.to_string_lossy());
+        }
+        if let Some(exe) = self.program() {
+            self.start_solidcraft(&exe, Some(&design));
+        }
+    }
+
+    /// Asks for the SolidCraft program, keeps the choice and starts it.
+    fn choose_solidcraft(&mut self) {
+        if let Some(exe) = self.ask_program() {
+            self.start_solidcraft(&exe, None);
+        }
+    }
+
+    /// Asks for the SolidCraft program and keeps it among those the next search looks at.
+    fn ask_program(&mut self) -> Option<std::path::PathBuf> {
+        let exe = crate::launch::choose()?;
+        if let Err(e) = crate::i18n::save_setting(crate::launch::SETTING, &exe.to_string_lossy()) {
+            self.message = Some((false, t!("choice not saved: {e}", e = e)));
+        }
+        self.found = None;
+        Some(exe)
+    }
+
+    fn start_solidcraft(&mut self, exe: &std::path::Path, design: Option<&std::path::Path>) {
+        match crate::launch::start(exe, design) {
+            Ok(()) => {
+                self.starting = Some(std::time::Instant::now());
+                self.message = Some((true, t!("SolidCraft started: {path}", path = exe.display())));
+            }
+            Err(e) => self.message = Some((false, e)),
+        }
     }
 
     /// The window's language: "Automatic" (with the language it means now) or one of the
@@ -216,6 +312,7 @@ impl eframe::App for FcamWindow {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("FCam").family(egui::FontFamily::Name(crate::style::SEMIBOLD.into())).size(18.0));
                 palette::status(ui, self.connected, &self.connection);
+                self.start_buttons(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.busy {
                         ui.spinner();

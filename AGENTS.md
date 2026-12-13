@@ -1,8 +1,8 @@
 # FCam: rules for agents
 
 FCam is a 2.5D CAM plugin for SolidCraft (`crates/fcam-plugin`, a WASM component, manifest
-`plugin/plugin.json`), its toolpath and G-code core (`crates/fcam-core`), and FCam-Fenster
-(`crates/fcam-fenster`), a native egui window that drives the running SolidCraft over its
+`plugin/plugin.json`), its toolpath and G-code core (`crates/fcam-core`), and FCam-Window
+(`crates/fcam-window`), a native egui window that drives the running SolidCraft over its
 control channel. Generated G-code moves a real machine: **safety-critical**. A change that can
 alter a toolpath or a program needs a test that pins the motion, not only the text.
 
@@ -23,8 +23,8 @@ alter a toolpath or a program needs a test that pins the motion, not only the te
 
 - Code, comments, identifiers, commit messages from now on, `README.md` and the user guide:
   **English**.
-- FCam-Fenster's UI text is English in the code, always through `t!("…")` (or `n!("…")` in a
-  `const`, shown with `i18n::tr`); `crates/fcam-fenster/locales/<lang>.json` maps each English text
+- FCam-Window's UI text is English in the code, always through `t!("…")` (or `n!("…")` in a
+  `const`, shown with `i18n::tr`); `crates/fcam-window/locales/<lang>.json` maps each English text
   to its translation. The test `every_catalog_translates_exactly_the_texts_of_the_code...` fails
   for a text without translation, so add the German with every new or changed text.
 - The plugin speaks English (manifest titles, descriptions, messages). See
@@ -45,8 +45,8 @@ git diff --check
 `plugin test target\package\fcam --require-cases` (every entry needs a case in `plugin/tests/`).
 If you cannot run a step, say so in the handoff.
 
-- A running `target\release\fcam-fenster.exe` is locked: move it aside
-  (`fcam-fenster.altN.exe`) before `cargo build --release -p fcam-fenster`.
+- A running `target\release\fcam-window.exe` is locked: move it aside
+  (`fcam-window.altN.exe`) before `cargo build --release -p fcam-window`.
 - SolidCraft gives a dialog hook no file grants: never read files from a hook (see `NoFiles` in
   `crates/fcam-plugin/src/dialog.rs`).
 

@@ -1,6 +1,6 @@
 //! The catalogs against the code, and how the language is found.
 
-use super::{LANGUAGES, catalogs, fill, index, language_in, tr_for};
+use super::{LANGUAGES, catalogs, fill, index, language_in, settings_in, tr_for};
 use std::collections::BTreeSet;
 
 /// Every `t!("…")` text in the window's source files (not their tests).
@@ -95,4 +95,19 @@ fn solidcrafts_language_is_read_from_its_escaped_settings() {
     assert_eq!(language_in(r#"{"language": "system"}"#).as_deref(), Some("system"));
     assert_eq!(language_in(r#"{"language": ""}"#), None);
     assert_eq!(language_in("nothing here"), None);
+}
+
+#[test]
+fn settings_kept_as_fenster_json_are_taken_over_once() {
+    let dir = std::env::temp_dir().join(format!("fcam-window-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fenster.json"), r#"{"language":"de"}"#).unwrap();
+    let path = settings_in(&dir);
+    assert_eq!(path, dir.join("window.json"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"language":"de"}"#);
+    // Once there, window.json wins; the old file is left alone.
+    std::fs::write(&path, r#"{"language":"en"}"#).unwrap();
+    assert_eq!(std::fs::read_to_string(settings_in(&dir)).unwrap(), r#"{"language":"en"}"#);
+    let _ = std::fs::remove_dir_all(&dir);
 }

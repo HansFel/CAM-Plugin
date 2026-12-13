@@ -3,7 +3,7 @@
 //! `{name}` placeholders. A text a catalog lacks stays English.
 //!
 //! The language is chosen in the window ("Automatic" by default): SolidCraft's own language when
-//! it has one set, else the system's, else English. The choice is kept in FCam-Fenster's settings
+//! it has one set, else the system's, else English. The choice is kept in FCam-Window's settings
 //! file (see [`settings_file`]).
 
 use std::collections::HashMap;
@@ -163,15 +163,28 @@ fn solidcraft_settings() -> Vec<PathBuf> {
     out
 }
 
-/// FCam-Fenster's own settings file: `%APPDATA%\FCam\fenster.json`, or
-/// `$XDG_CONFIG_HOME/fcam/fenster.json` (`~/.config/...`).
+/// FCam-Window's own settings file: `%APPDATA%\FCam\window.json`, or
+/// `$XDG_CONFIG_HOME/fcam/window.json` (`~/.config/...`). Settings kept under the old name
+/// `fenster.json` (FCam-Fenster up to 0.60) are taken over once.
 pub fn settings_file() -> Option<PathBuf> {
-    if let Some(d) = std::env::var_os("APPDATA") {
-        return Some(PathBuf::from(d).join("FCam").join("fenster.json"));
+    let dir = if let Some(d) = std::env::var_os("APPDATA") {
+        PathBuf::from(d).join("FCam")
+    } else {
+        let config =
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+        config.join("fcam")
+    };
+    Some(settings_in(&dir))
+}
+
+/// `window.json` in `dir`, copied from `fenster.json` there first when only that one exists.
+fn settings_in(dir: &std::path::Path) -> PathBuf {
+    let path = dir.join("window.json");
+    let old = dir.join("fenster.json");
+    if !path.exists() && old.exists() {
+        let _ = std::fs::copy(&old, &path);
     }
-    let config =
-        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("fcam").join("fenster.json"))
+    path
 }
 
 /// The language the window is set to (`auto` when nothing is saved).
@@ -192,7 +205,7 @@ pub fn saved_setting(key: &str) -> Option<String> {
 
 /// Keeps the text setting `key` in [`settings_file`]; the other settings in the file stay.
 pub fn save_setting(key: &str, value: &str) -> Result<(), String> {
-    let path = settings_file().ok_or_else(|| "no folder for FCam-Fenster's settings".to_owned())?;
+    let path = settings_file().ok_or_else(|| "no folder for FCam-Window's settings".to_owned())?;
     let mut settings = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())

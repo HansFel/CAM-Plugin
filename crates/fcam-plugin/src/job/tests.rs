@@ -1668,7 +1668,7 @@ fn a_job_runs_on_a_machine_of_the_list_and_its_programs_are_checked_against_it()
     assert_eq!(listed["machine"], "Routron", "by its own spelling");
     assert_eq!(listed["setup"]["post"], "grbl", "every setup takes its control");
     assert!(listed["tree"][0].as_str().unwrap().ends_with("Maschine Routron"), "{}", listed["tree"]);
-    // Its ending, its folder for FCam-Fenster.
+    // Its ending, its folder for FCam-Window.
     let posted = run(&mut folder, "job", json!({"job": "Platte", "kind": "post", "save": false})).unwrap();
     assert_eq!(posted["program_file"], "Platte.nc");
     assert_eq!(posted["machine"], "Routron");
@@ -1726,7 +1726,7 @@ fn a_machine_with_its_own_folder_gets_the_program_and_the_sheet_there_too() {
     assert!(written.contains(&"Fräse/Platte.ngc".to_owned()) && written.contains(&"Platte.ngc".to_owned()), "{written:?}");
     assert_eq!(folder.files[&("cam".into(), "Fräse/Platte.ngc".into())], folder.files[&("cam".into(), "Platte.ngc".into())], "the same text");
     assert!(posted.get("sheet_html").is_none() && posted.get("copy_to").is_none(), "nothing internal in the reply");
-    // A whole path is outside the grant: the reply carries the sheet for FCam-Fenster.
+    // A whole path is outside the grant: the reply carries the sheet for FCam-Window.
     folder.files.retain(|(g, p), _| g != "cam" || !p.starts_with("Fräse/"));
     a_machine(&mut folder, "Routron", "linuxcnc", 300.0);
     run(&mut folder, "job", json!({"job": "Platte", "kind": "machine", "machine": "Routron"})).unwrap();

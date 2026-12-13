@@ -2,7 +2,7 @@
 
 FCam starts as a 2.5D CAM plugin for SolidCraft. The aim is to grow it into a complete CAM
 environment that lives inside SolidCraft as far as SolidCraft's plugin interface allows, and
-beside it (FCam-Fenster) where the interface does not reach yet.
+beside it (FCam-Window) where the interface does not reach yet.
 
 This page says where the project wants to go. It is not a promise and not a schedule. What FCam
 does **today** is described in `README.md`, in "FCam Hilfe" inside the app and in `docs/HISTORY.md`.
@@ -17,7 +17,7 @@ does **today** is described in `README.md`, in "FCam Hilfe" inside the app and i
 - Every program is read back against the toolpaths it was written from, and a height-field
   simulation shows the material that is left.
 - A setup sheet per program.
-- FCam-Fenster: a native window beside SolidCraft that shows the jobs as a tree and drives the
+- FCam-Window: a native window beside SolidCraft that shows the jobs as a tree and drives the
   plugin over SolidCraft's control channel. It speaks English and German.
 
 ## Where it is going
@@ -41,13 +41,13 @@ does **today** is described in `README.md`, in "FCam Hilfe" inside the app and i
 - Toolpaths and the simulated stock drawn in SolidCraft's viewport.
 - Picking edges, faces and sketches for an operation directly in the model.
 - A CAM workspace with its own tree and panels inside SolidCraft, once the plugin interface offers
-  that; until then FCam-Fenster fills the gap.
+  that; until then FCam-Window fills the gap.
 - Everything else FCam needs from SolidCraft is asked for upstream as a proposal, not patched into
   a fork.
 
 ### Open and multilingual
 
-- English as the base language of code, plugin and documentation; FCam-Fenster translated into
+- English as the base language of code, plugin and documentation; FCam-Window translated into
   the languages SolidCraft supports, starting with German.
 - A user guide that a new user can follow from installation to the first program.
 - Contributions welcome (see `CONTRIBUTING.md`).

@@ -28,6 +28,8 @@ fn isolated_window() -> FcamWindow {
         tool_query: String::new(),
         tool_target: None,
         language: "en".into(),
+        starting: None,
+        found: None,
     }
 }
 

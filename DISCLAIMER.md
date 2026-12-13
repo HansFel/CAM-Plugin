@@ -37,10 +37,10 @@ Code and artwork taken from other projects, and their licences, are listed in `N
 
 - The FCam plugin runs inside SolidCraft's sandbox. It reads and writes only the folders that
   SolidCraft grants it (the design's `cam` folder). It sends nothing over the network.
-- FCam-Fenster talks only to the SolidCraft running on the same computer, over its local control
+- FCam-Window talks only to the SolidCraft running on the same computer, over its local control
   channel. It writes programs and setup sheets into the folder you give a machine, and it stores
   your language choice in a settings file in your user profile
-  (`%APPDATA%\FCam\fenster.json` on Windows, `~/.config/fcam/fenster.json` elsewhere).
+  (`%APPDATA%\FCam\window.json` on Windows, `~/.config/fcam/window.json` elsewhere).
 - FCam collects no telemetry and has no user accounts.
 - Update checks for the plugin, if you enable them, are done by SolidCraft against the project's
   GitHub releases; GitHub's own privacy terms apply to that.

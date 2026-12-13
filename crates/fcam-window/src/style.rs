@@ -1,4 +1,4 @@
-//! FCam-Fenster's look: a calm CAD-style theme of its own, so the window sits well beside
+//! FCam-Window's look: a calm CAD-style theme of its own, so the window sits well beside
 //! SolidCraft without taking SolidCraft's brand material (its theme, UI kit and look are under the
 //! SolidCraft Brand and Interface Licence; nothing of them is used here). Neutral graphite or paper
 //! surfaces, thin borders, small radii, one blue accent for focus and selection, and IBM Plex Sans

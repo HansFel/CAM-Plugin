@@ -92,7 +92,7 @@ fn an_unknown_fcam_command_runs_the_entry_from_the_installed_folder() {
 }
 #[test]
 fn the_port_and_token_files_are_read_and_checked() {
-    let dir = std::env::temp_dir().join(format!("fcam-fenster-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("fcam-window-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     assert!(find_port(&dir, None).unwrap_err().contains("no running SolidCraft"));
     std::fs::write(dir.join("current.port"), "27882\n").unwrap();

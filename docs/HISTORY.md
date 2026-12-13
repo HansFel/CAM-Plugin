@@ -4,6 +4,32 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.61.0 — FCam-Window, and SolidCraft started from it
+
+- **FCam-Fenster is now FCam-Window**, so it reads the same in every language: the crate
+  `crates/fcam-window`, the program `fcam-window.exe` (release file
+  `fcam-window-<version>-windows-x64.exe`, `fcam-window.exe` in `FCAM_ABLAGE`), the title bar,
+  the plugin's texts and the docs. `scripts\window-shortcut.ps1` (was
+  `fenster-verknuepfung.ps1`) makes the shortcut "FCam-Window" and removes an old "FCam-Fenster"
+  one. `package.ps1 -Window` builds it; `-Fenster` still works. The window's settings move from
+  `fenster.json` to `window.json` in the same folder; an existing `fenster.json` is taken over
+  once.
+- **"SolidCraft starten"**: while no SolidCraft is connected, the window's top bar has a button
+  that starts it, as its own shortcut does (no `--control`: the channel opens as the app's
+  setting says, and the window connects as usual). It finds SolidCraft on the system itself:
+  `SOLIDCRAFT_EXE` when set, else every `solidcraft.exe` Windows' registry knows (programs
+  started from Explorer, portable ones too: MuiCache and the compatibility assistant's store;
+  Uninstall and App Paths entries; the program `.sc` opens with), the installer's
+  `%ProgramFiles%\SolidCraft`, `%LOCALAPPDATA%\Programs\SolidCraft`, beside FCam-Window, on
+  `PATH`, and the one last chosen with "…". Of those still there, the highest file version wins
+  (read from the program's version resource without loading it), then the newest file; copies
+  in the temp folder are left out. The button's tooltip names the version and path it starts.
+  Only when none is found does it ask for `solidcraft.exe`. It waits 45 s for the app.
+  **"Konstruktion öffnen …"** beside it picks a design (`.sc`, also STEP) and starts SolidCraft
+  with it open; the dialog starts in the folder of the last design opened from here (setting
+  `design_folder`). New dependency on Windows: `winreg` (MIT).
+- Checked with SolidCraft 0.63.0, which changes nothing in the plugin interface.
+
 ## 0.60.1 — Fixes from the acceptance test in SolidCraft 0.62
 
 Found running 0.60.0 in the SolidCraft 0.62 app (a plate with a sketch pocket, a rectangle and

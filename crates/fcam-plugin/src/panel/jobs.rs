@@ -2,7 +2,7 @@
 //! with their operations, the job's tools), and the entries its toolbar and rows run.
 //!
 //! The panel holds no state of its own. Each entry reads FCam's design document, acts through
-//! the same `job` entry functions as a script or FCam-Fenster ([`crate::job::job`]), and sets the
+//! the same `job` entry functions as a script or FCam-Window ([`crate::job::job`]), and sets the
 //! table again. A row id names what the row shows; an operation's id carries a stamp of its
 //! content, so an action on a panel that shows an older state finds nothing and is refused
 //! instead of acting on the operation that now stands at that place.

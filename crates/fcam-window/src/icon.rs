@@ -1,8 +1,8 @@
-//! FCam-Fenster's icon, drawn here at any size: a rounded square from the job blue to the setup
+//! FCam-Window's icon, drawn here at any size: a rounded square from the job blue to the setup
 //! teal, a light workpiece with a pocket cut into it and an amber end mill going down into the
 //! pocket, its flutes striped. The window uses it in the title bar and the taskbar;
-//! `fcam-fenster --icon DATEI.ico` writes it as a Windows icon for a desktop shortcut
-//! (`scripts/fenster-verknuepfung.ps1`).
+//! `fcam-window --icon DATEI.ico` writes it as a Windows icon for a desktop shortcut
+//! (`scripts/window-shortcut.ps1`).
 
 use std::io::Write;
 

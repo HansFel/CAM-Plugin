@@ -1,6 +1,6 @@
 # Preview and output workflow
 
-The FCam plugin stores the job in the SolidCraft design. FCam-Fenster is the optional detailed
+The FCam plugin stores the job in the SolidCraft design. FCam-Window is the optional detailed
 viewer. Use matching plugin and window versions; SolidCraft 0.59.0 or later is required.
 Existing setup/tool command labels may still be German while the plugin translation work is
 completed; the preview/output actions described here use the labels below.
@@ -18,7 +18,7 @@ completed; the preview/output actions described here use the labels below.
 4. Inspect the sketch on the model. The ribbon's **Paths** / menu's **Toolpath preview sketch**
    form also accepts explicit job, setup and operation fields; **Include rapids** adds rapid
    segments, but the sketch does not color them differently from feed moves.
-5. Use FCam-Fenster for direction arrows, colored operations/rapids, 2D/3D views and the optional
+5. Use FCam-Window for direction arrows, colored operations/rapids, 2D/3D views and the optional
    height-field material simulation. Its warnings are useful checks, not a fixture/holder
    collision guarantee. Paths show planned tool centres, not every machine macro in posted NC.
 6. Select a setup or operation and click **Write program…**. The output form names the owning
@@ -27,7 +27,7 @@ completed; the preview/output actions described here use the labels below.
    against its planned motion before writing it and its setup sheet.
 7. Follow [SAFETY.md](../../SAFETY.md) before running any program on a real machine.
 
-## Prerequisite messages in FCam-Fenster
+## Prerequisite messages in FCam-Window
 
 Setup warnings appear beside the machine selector: choose or add an unknown machine, add the
 first operation, or include an operation if all are skipped. Tool warnings appear beside the
@@ -36,7 +36,7 @@ tool to the job or machine tool set. A warning on a skipped operation explains w
 including it; it does not mean that the skipped operation will be machined.
 
 The jobs panel can report **Missing T…** when no machine is assigned and the job lacks that tool.
-With a machine assigned, the full overview in FCam-Fenster and the planner check its tool set;
+With a machine assigned, the full overview in FCam-Window and the planner check its tool set;
 an empty panel status alone does not confirm that all prerequisites are satisfied.
 
 The window's drawing limit and the material simulation have separate status. A drawing can
@@ -63,7 +63,7 @@ model history. Individual legacy previews must be selected by operation number.
 
 The sketch backend allows at most 20,000 points across the selected operations, with 0.01 mm
 arc sampling tolerance. If it exceeds the budget, it reports the limit and leaves the previous
-preview intact. Select one operation or use FCam-Fenster; no partial sketch is presented as complete.
+preview intact. Select one operation or use FCam-Window; no partial sketch is presented as complete.
 
 ## Program snapshots and machine output
 
@@ -99,7 +99,7 @@ job `Platte`, setup `Aufspannung 1`, T1 and a rectangle contour. The automated h
 1. Select the setup and use **Preview sketch**. The reply identifies `Platte` and `Aufspannung 1`.
 2. Repeat the preview: it replaces its recorded sketch. Create your own same-name sketch and
    repeat: your sketch must remain. In **Paths**, choose **Remove preview sketch**, then undo in SolidCraft.
-3. In FCam-Fenster choose **Show program**, change the operation depth in its existing form,
+3. In FCam-Window choose **Show program**, change the operation depth in its existing form,
    and observe the snapshot become out of date. **Make again** must show the revised motion.
 4. Switch to another design with a same-name job. The previous snapshot must not be written
    as current output for that other design. Saving it explicitly as a snapshot remains possible.
@@ -107,6 +107,6 @@ job `Platte`, setup `Aufspannung 1`, T1 and a rectangle contour. The automated h
 The host cases and Rust tests automate context/motion/ownership checks. The visual steps above
 are a manual smoke-test recipe; passing headless tests alone does not certify screen layout.
 
-For verification, `scripts/package.ps1 -Test -Fenster` creates only local artifacts. Test mode
+For verification, `scripts/package.ps1 -Test -Window` creates only local artifacts. Test mode
 never copies to `FCAM_ABLAGE`, even if that variable is set. Do not install a test package into a
 running production session merely to inspect the panel.

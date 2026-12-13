@@ -4,11 +4,11 @@
 # (plugin\tests); the zip has no tests.
 # -Test runs them afterwards with `solidcraft-cli plugin test --require-cases`
 # (path in $env:SOLIDCRAFT_CLI, or on PATH).
-# -Fenster also builds FCam-Fenster as target\package\fcam-fenster-<version>-windows-x64.exe, the
+# -Window (old name: -Fenster) also builds FCam-Window as target\package\fcam-window-<version>-windows-x64.exe, the
 # second file of a release (an .exe, not a .zip: "Install from URL…" takes the only plugin zip).
-# With $env:FCAM_ABLAGE set, non-test builds copy the zip and FCam-Fenster there.
+# With $env:FCAM_ABLAGE set, non-test builds copy the zip and FCam-Window there.
 # -Test always keeps artifacts local, even when FCAM_ABLAGE is inherited.
-param([switch]$Test, [switch]$Fenster)
+param([switch]$Test, [Alias('Fenster')][switch]$Window)
 $ErrorActionPreference = 'Stop'
 $copyToAblage = -not $Test -and -not [string]::IsNullOrWhiteSpace($env:FCAM_ABLAGE)
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -50,7 +50,7 @@ try {
     $archive.Dispose()
 }
 "package: $zip"
-# $env:FCAM_ABLAGE: a folder that gets the plugin zip and fcam-fenster.exe after every package.
+# $env:FCAM_ABLAGE: a folder that gets the plugin zip and fcam-window.exe after every package.
 # Each is copied under a temporary name and renamed, so a sync client never sees half a file;
 # Unblock-File drops a Zone.Identifier (downloaded mark), so Windows opens it without a prompt.
 function Copy-ToAblage([string]$from, [string]$name) {
@@ -67,14 +67,14 @@ function Copy-ToAblage([string]$from, [string]$name) {
     "ablage: $target"
 }
 if ($copyToAblage) { Copy-ToAblage $zip "fcam-$version.zip" }
-if ($Fenster -or $copyToAblage) {
-    cargo build --release -p fcam-fenster
+if ($Window -or $copyToAblage) {
+    cargo build --release -p fcam-window
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    $exe = "target\package\fcam-fenster-$version-windows-x64.exe"
-    Copy-Item target\release\fcam-fenster.exe $exe -Force
-    "fenster: $exe"
+    $exe = "target\package\fcam-window-$version-windows-x64.exe"
+    Copy-Item target\release\fcam-window.exe $exe -Force
+    "window: $exe"
 }
-if ($copyToAblage) { Copy-ToAblage target\release\fcam-fenster.exe 'fcam-fenster.exe' }
+if ($copyToAblage) { Copy-ToAblage target\release\fcam-window.exe 'fcam-window.exe' }
 if ($Test) {
     $cli = if ($env:SOLIDCRAFT_CLI) { $env:SOLIDCRAFT_CLI } else { 'solidcraft-cli' }
     & $cli plugin check $zip

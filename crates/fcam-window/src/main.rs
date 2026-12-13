@@ -1,11 +1,11 @@
-//! FCam-Fenster: FCam's jobs as a tree beside SolidCraft, until the app has docked plugin panels
+//! FCam-Window: FCam's jobs as a tree beside SolidCraft, until the app has docked plugin panels
 //! (RFC 0015). It talks to the running app over its control channel, as an agent's MCP bridge
 //! does: every click is an ordinary FCam call (`fcam.job`) or the app's own edit form
 //! (`ui.start` `plugin.edit`), so undo, the checks and the read-back stay exactly as in the app.
 //!
-//! `fcam-fenster [--port N] [--bahnen JOB/AUFSPANNUNG] [--programm JOB/AUFSPANNUNG]`: by default
+//! `fcam-window [--port N] [--bahnen JOB/AUFSPANNUNG] [--programm JOB/AUFSPANNUNG]`: by default
 //! the most recently started SolidCraft; `--bahnen` opens that setup's toolpath view at once,
-//! `--programm` its G-code program. `fcam-fenster --icon DATEI.ico` writes the window's icon as a
+//! `--programm` its G-code program. `fcam-window --icon DATEI.ico` writes the window's icon as a
 //! Windows icon file and ends (for a desktop shortcut). `--lang CODE` (`en`, `de`, `auto`) shows the
 //! window in that language for this start; otherwise the language chosen in the window, by default
 //! "automatic" (SolidCraft's language, else the system's, else English).
@@ -16,6 +16,7 @@ mod app;
 mod control;
 mod i18n;
 mod icon;
+mod launch;
 mod layout;
 mod model;
 mod palette;
@@ -41,14 +42,14 @@ fn main() -> eframe::Result {
     let program = setup_arg("--programm", std::env::args().skip(1));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title(format!("FCam-Fenster {}", version::VERSION))
+            .with_title(format!("FCam-Window {}", version::VERSION))
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([320.0, 240.0])
             .with_icon(std::sync::Arc::new(icon::window())),
         ..Default::default()
     };
     eframe::run_native(
-        "FCam-Fenster",
+        "FCam-Window",
         options,
         Box::new(move |cc| {
             style::install(&cc.egui_ctx);

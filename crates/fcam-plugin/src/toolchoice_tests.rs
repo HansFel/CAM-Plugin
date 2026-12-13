@@ -122,7 +122,7 @@ fn a_chosen_tool_that_does_not_suit_stays_and_warns_and_a_scripts_number_is_foll
 #[test]
 fn the_hook_offers_the_library_from_its_copy_and_a_read_entry_keeps_the_copy() {
     let mut app = platte();
-    // FCam-Fenster changed the file; a read entry reads it but may not save the copy.
+    // FCam-Window changed the file; a read entry reads it but may not save the copy.
     let mut lib = crate::library::load(&mut app).unwrap();
     lib.tools.retain(|t| t.number != 7);
     app.files.insert(crate::library::TOOLS_FILE.into(), serde_json::to_vec(&lib).unwrap());
