@@ -1,4 +1,4 @@
-# Legt eine Verknüpfung „FCam-Window“ mit dem FCam-Symbol auf dem Desktop und im Startmenü an
+﻿# Legt eine Verknüpfung „FCam-Window“ mit dem FCam-Symbol auf dem Desktop und im Startmenü an
 # und entfernt dort eine alte „FCam-Fenster“-Verknüpfung (der Name bis FCam 0.60).
 # Vorher bauen: cargo build --release -p fcam-window
 # Das Symbol schreibt das Programm selbst (fcam-window --icon) neben die exe.
