@@ -4,6 +4,20 @@ Notes per FCam version: what changed, why, and how FCam uses SolidCraft's plugin
 were the project's README until FCam 0.49.5; the README now describes FCam for its users. New
 versions add a paragraph here (`AGENTS.md`).
 
+## 0.62.0 — "Aus Skizze" opens with its rarely used sections folded
+
+- **The "Aus Skizze" dialog (`fcam.sketch`) folds**: its sections can be opened and closed
+  (`"x-solidcraft-sections": "collapsible"`, as "Aufspannung" already does). Contour, kind, side
+  and entry stay on top without a heading; "Boden", "Start", "Schnitt" (was a plain divider),
+  "Werkzeug" and "Job" open as before. **"Ecken und Restmaterial"** (overmill bores, dog bone,
+  rest material), **"Ein- und Ausfahren"** (ramp, lead-in arc) and **"Haltestege"** start
+  closed (`"x-solidcraft-section-open": false`, SolidCraft 0.65, #27079). A folded field keeps
+  its value and is sent; a field with an error is still shown. The manifest test allows the
+  key only as `false`, on a field that opens a named section, in a dialog that folds.
+- **Needs SolidCraft 0.65.0** (`min_host_version`; older hosts refuse the new key). The help's
+  first row, the README and the plugin's description say so. Checked with SolidCraft 0.64.0,
+  0.65.0, 0.66.0 and 0.67.0, which change nothing else in the plugin interface.
+
 ## 0.61.0 — FCam-Window, and SolidCraft started from it
 
 - **FCam-Fenster is now FCam-Window**, so it reads the same in every language: the crate

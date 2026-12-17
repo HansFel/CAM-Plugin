@@ -61,7 +61,7 @@ its window says when the installed plugin does not fit.
 
 ## Requirements
 
-- SolidCraft **0.62.0 or later**, desktop version. Package tests use CLI 0.62.0.
+- SolidCraft **0.65.0 or later**, desktop version. Package tests use CLI 0.67.0.
 - Windows 10 or 11, x64, for the release files. Building from source works where SolidCraft and
   Rust do, but only Windows is tested.
 
@@ -153,7 +153,7 @@ current machine output. Assign a machine to the setup/job before writing into it
 `https://github.com/HansFel/CAM-Plugin` einfügen, `fcam-<version>.zip` wählen. Beim Installieren
 einen Ordner für `cam` wählen (Lesen und Schreiben): Dort liegen Werkzeugbibliothek,
 Maschinenliste und geschriebene Programme. Oder die Zip von den Releases laden und mit *Install
-plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.62.
+plugin…* installieren (nicht entpacken). Mindestens SolidCraft 0.65.
 
 **FCam-Window** ist ein eigenes Fenster neben SolidCraft. Es zeigt Werkzeugbahnen in 2D und 3D,
 die Abtragssimulation und den G-Code, schreibt Programme auch direkt in den Programmordner einer

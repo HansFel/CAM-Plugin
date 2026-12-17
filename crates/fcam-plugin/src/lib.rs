@@ -2638,8 +2638,18 @@ mod tests {
         const MANIFEST: &str = include_str!("../../../plugin/plugin.json");
         // `x-solidcraft-section`: a heading above the field (SolidCraft 0.50).
         // `x-solidcraft-enabled-when`: greyed, but kept and sent (SolidCraft 0.53).
-        const NOTES: &[&str] =
-            &["type", "title", "description", "default", "unit", "x-solidcraft-visible-when", "x-solidcraft-enabled-when", "x-solidcraft-section"];
+        // `x-solidcraft-section-open`: a folding section starts closed (SolidCraft 0.65, #27079).
+        const NOTES: &[&str] = &[
+            "type",
+            "title",
+            "description",
+            "default",
+            "unit",
+            "x-solidcraft-visible-when",
+            "x-solidcraft-enabled-when",
+            "x-solidcraft-section",
+            "x-solidcraft-section-open",
+        ];
         let manifest: Value = serde_json::from_str(MANIFEST).unwrap();
         for entry in manifest["runtime"]["entries"].as_array().unwrap() {
             let name = entry["name"].as_str().unwrap();
@@ -2815,6 +2825,15 @@ mod tests {
                 };
                 for k in p.as_object().unwrap().keys() {
                     assert!(NOTES.contains(&k.as_str()) || allowed.contains(&k.as_str()), "{name}.{key}: the dialog can't check `{k}`");
+                }
+                // A section that starts closed (SolidCraft 0.65): the host refuses the manifest
+                // unless the value is a boolean, the field opens a named section, and the dialog
+                // folds. Only `false` says anything; open is the default.
+                if let Some(open) = p.get("x-solidcraft-section-open") {
+                    assert_eq!(open, &json!(false), "{name}.{key}: x-solidcraft-section-open");
+                    let head = p.get("x-solidcraft-section").and_then(Value::as_str).unwrap_or_default();
+                    assert!(!head.trim().is_empty(), "{name}.{key}: x-solidcraft-section-open without a heading");
+                    assert_eq!(schema.get("x-solidcraft-sections"), Some(&json!("collapsible")), "{name}.{key}: folds in a dialog that doesn't");
                 }
                 // A shown-when condition (SolidCraft 0.46) names another field of this entry that
                 // is a choice, and only values it offers.
